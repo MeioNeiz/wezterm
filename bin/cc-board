@@ -987,6 +987,17 @@ set_done() {
 	fi
 }
 
+# Into CLOCK: "Thu 19 Nov 17:42" for an epoch, fork-free (bash 3.2 has no %()T)
+CLOCK=""
+set_clock() {
+	local secs=$(($1 + TZOFF)) day hh mm
+	day=$((secs / 86400))
+	civil_from_days "$day"
+	printf -v hh '%02d' $((secs % 86400 / 3600))
+	printf -v mm '%02d' $((secs % 3600 / 60))
+	CLOCK="${DAYNAME[(day + 4) % 7]} ${CD} ${MONNAME[CM - 1]} ${hh}:${mm}"
+}
+
 # The hook epoch, else statusUpdatedAt. Nothing while working: it has not finished.
 DONE_AT=0
 done_at() {
@@ -1640,7 +1651,8 @@ emit_expansion() {
 	fi
 	cache_left_of "${E_ID[i]}"
 	if ((CACHE_LEFT >= 60)); then
-		seg=" · cache $((CACHE_LEFT / 60))m left"
+		set_clock $((NOW + CACHE_LEFT))
+		seg=" · warm till ${CLOCK}"
 		((${#meta} + ${#seg} <= w)) && meta="${meta}${seg}"
 	elif ((CACHE_LEFT >= 0)); then
 		seg=" · cache gone"
@@ -2436,8 +2448,10 @@ while :; do
 		fi
 		# A cold session is never woken: its successor reads it from disk.
 		cache_left_of "${E_ID[i]}"
-		back="claude --resume brings it back"
+		set_clock $((NOW + CACHE_LEFT))
+		back="claude --resume brings it back while warm (till ${CLOCK})"
 		((CACHE_LEFT == 0)) && back="cold, so cc-handover --new picks it up"
+		((CACHE_LEFT < 0)) && back="cache state unknown, so treat it as cold: cc-handover --new"
 		build_frame "close ${E_NAME[i]:-pane ${E_PANE[i]}}? the chat survives, $back.  y/n"
 		printf '%s' "$FRAME"
 		painted=$FRAME

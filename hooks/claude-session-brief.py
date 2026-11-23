@@ -104,7 +104,8 @@ def footer(mode, cold_at):
         return "Enter starts a fresh session from a handover (cache cold %s; resuming " \
             "would pay for the whole context again)" % span(now - cold_at)
     if mode == "warm" and cold_at:
-        return "Enter to resume (cache warm, %s left)" % span(cold_at - now)
+        until = time.strftime("%a %d %b %H:%M", time.localtime(cold_at))
+        return "Enter to resume (cache warm till %s, %s left)" % (until, span(cold_at - now))
     return "Enter to resume"
 
 
