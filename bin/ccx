@@ -108,6 +108,15 @@ type_rename() {
 		wzcli send-text --no-paste --pane-id "$1" -- $'\r'
 }
 
+# The pane (- if none) of a live session whose current name is NAME, other than SID and
+# SID2. Two live sessions sharing a name take each other's messages and cc-roster resolves
+# the name to neither: two successors of one source both took it (smart-numbers-2f,
+# 2026-11-23)
+holder_of() {
+	cc-roster 2>/dev/null | awk -F'\t' -v n="$1" -v a="$2" -v b="${3:-}" \
+		'$2 == n && $1 != a && $1 != b { print ($5 == "" ? "-" : $5); exit }'
+}
+
 # Into ROW: status and name of a session, from a fresh roster
 ROW_STATUS="" ROW_NAME=""
 row_of() {
@@ -124,6 +133,7 @@ give_name() {
 	[[ $ROW_NAME == "$took" ]] || return 1
 	[[ $ROW_STATUS == asking || $ROW_STATUS == waiting ]] && return 1
 	prompt_empty "$pane" || return 1
+	[[ -n $to && -n $(holder_of "$to" "$sid") ]] && return 1
 	if [[ -z $to ]]; then
 		to=$took-old
 		n=2
@@ -183,7 +193,7 @@ shell_may_close() {
 # it meanwhile (meiolol-meio-truth, 2026-11-04). The source goes to <name>-old first, so
 # the two never share it; a former name resolves only while no live session has it as
 # its current one. cc-handover does this before spawning when it can, and then nothing
-# is left to move here
+# is left to move here. Never taken while a third session holds it: checked by the caller
 hand_name() {
 	local took=$1 pane sid
 	IFS=$'\x1f' read -r pane sid < <(awk -F'\t' \
@@ -242,6 +252,25 @@ done < <(awk -F'\t' '{ printf "%s\x1f%s\x1f%s\x1f%s\n", $1, $2, $3, $4 }' "$list
 # what is still working stays listed, so a later ccx closes it once it has stopped
 took=""
 [[ -s $list.name ]] && { IFS= read -r took <"$list.name"; } 2>/dev/null
+# Held by a session that is neither this one nor the source (a second successor of the
+# same source): the claim is dropped for good, and said where Jacob sees it, since this
+# runs detached
+clash=""
+if [[ -n $took ]]; then
+	me_sid="" src_sid=""
+	{ IFS= read -r me_sid <"$MAP/$me"; } 2>/dev/null
+	[[ -n $left ]] && src_sid=$(printf '%s' "$left" | awk -F'\t' 'NR == 1 { print $2 }')
+	holder=$(holder_of "$took" "$me_sid" "$src_sid")
+	if [[ -n $holder ]]; then
+		rm -f "$list.name"
+		me_name=$(printf '%s\n' "$roster" | awk -F'\t' -v p="$me" '$5 == p { print $2; exit }')
+		clash="; $took is held by pane $holder, so this session stays ${me_name:-as it is}"
+		"$HOME/.claude/bin/wz" notify --quiet --pane "$me" -- "Name not taken" \
+			"${me_name:-pane $me} stays as it is: $took is held by another live session \
+(pane $holder)" >/dev/null 2>&1
+		took=""
+	fi
+fi
 if [[ -n $left ]]; then
 	printf '%s' "$left" >"$list"
 	# the name moves now; until it has, a later ccx tries again
@@ -255,7 +284,7 @@ else
 	# its source has gone, or never gave the name up (asking the whole time, closed by hand)
 	[[ -n $took ]] && { type_rename "$me" "$took" || took=""; }
 fi
-took=${took:+; this session is now $took}
+took=${took:+; this session is now $took}$clash
 # Claude answers a bash-mode command with a turn of its own, so the line says what it means
 if [[ -n $left ]]; then
 	printf 'ccx closed %d:%s; kept%s, mid-turn: ccx again once stopped%s. %s\n' \

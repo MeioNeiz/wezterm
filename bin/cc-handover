@@ -13,6 +13,9 @@ readonly OUT="$FLEET/handover"
 # the receiving pane: `pane\tsid\tname` per line. ccx reads it to close them: a gather's
 # once Jacob is satisfied, a plain --new's at once
 readonly GATHERED="$FLEET/gathered"
+# Who took over from whom, so a source's toasts follow it to its successor once it closes
+readonly SUCCESSION="$FLEET/succession"
+readonly SUCCESSION_KEEP=200
 # What is typed, unsent, into the receiver: Enter on it closes the sources
 readonly PREFILL='!ccx'
 # A fresh session is polled until it is busy on the brief; typing before its prompt is up
@@ -63,6 +66,9 @@ cc-handover - hand a session's work to a fresh one
                                      closes 10 min after he last did (!ccx in the new
                                      one closes it sooner)
   cc-handover [T] --new --in <pane>  open it split from that pane, in that pane's tab
+  cc-handover [T] --new --again      hand over a session that already did (a --keep
+                                     source) to a second successor; without it, refused
+                                     and pointed at the first
   cc-handover [T] --to <pane>        paste the brief into a session already open
   cc-handover .tab --to <pane>       gather: send it, then type !ccx there (unsent) to
                                      close the sources once you are satisfied; refused
@@ -124,6 +130,7 @@ turns=3
 why=""
 dry=false
 keep=false
+again=false
 account=""
 workspace=""
 new_name=""
@@ -133,6 +140,7 @@ while (($#)); do
 	--fork) action=fork ;;
 	--dry-run) dry=true ;;
 	--keep) keep=true ;;
+	--again) again=true ;;
 	--save) action=save ;;
 	--to) shift; to=${1:-}; action=to; [[ -n $to ]] || die "--to needs a pane" ;;
 	--in) shift; in_pane=${1:-}; [[ $in_pane =~ ^[0-9]+$ ]] || die "--in needs a pane id" ;;
@@ -411,11 +419,12 @@ cache_note() {
 	if [[ -n $expires ]] && ((expires > now)); then
 		CACHE_WARM=warm
 		left=$(((expires - now + 59) / 60))
-		CACHE_NOTE="prompt cache warm for ${left}m more: resuming is cheap"
+		CACHE_NOTE="prompt cache warm till $(date -r "$expires" '+%a %d %b %H:%M' 2>/dev/null ||
+			date -d "@$expires" '+%a %d %b %H:%M') (${left}m more): resuming is cheap"
 	elif [[ -n $expires ]]; then
 		CACHE_WARM=cold
-		CACHE_NOTE="prompt cache cold since $(date -r "$expires" '+%a %H:%M' 2>/dev/null ||
-			date -d "@$expires" '+%a %H:%M')"
+		CACHE_NOTE="prompt cache cold since $(date -r "$expires" '+%a %d %b %H:%M' 2>/dev/null ||
+			date -d "@$expires" '+%a %d %b %H:%M')"
 		CACHE_NOTE+="${CACHE_COST:+: a resume would re-read $CACHE_COST}; hand over instead"
 	elif [[ -n $CACHE_COST ]]; then
 		CACHE_NOTE="cache state unknown; a cold resume re-reads $CACHE_COST"
@@ -515,14 +524,37 @@ if [[ $action == fork ]]; then
 	exit 0
 fi
 
-# The sources, minus the receiver, for ccx
+# The sources, minus the receiver, for ccx; and for SUCCESSION, every source with a sid
 write_gathered() {
-	local receiver=$1 row
+	local receiver=$1 receiver_sid=${2:-} row now
+	now=$(date +%s)
 	mkdir -p "$GATHERED" 2>/dev/null
 	for row in "${rows[@]}"; do
 		printf '%s\n' "$row"
-	done | awk -F'\t' -v r="$receiver" -v now="$(date +%s)" '$5 != r && $5 != "-" && $5 != "" {
+	done | awk -F'\t' -v r="$receiver" -v now="$now" '$5 != r && $5 != "-" && $5 != "" {
 		print $5 "\t" $1 "\t" $2 "\t" now }' >"$GATHERED/$receiver"
+	[[ -n $receiver_sid ]] || return 0
+	for row in "${rows[@]}"; do
+		printf '%s\n' "$row"
+	done | awk -F'\t' -v r="$receiver" -v rs="$receiver_sid" -v now="$now" \
+		-v readf="$HOME/.claude/cache/pane-read" '
+	BEGIN {
+		while ((getline line < readf) > 0) {
+			split(line, f, "\t")
+			if (f[1] == "focus") { if (f[3] == 1) focus = f[2]; continue }
+			left[f[1]] = f[2]
+		}
+	}
+	$1 != rs && $1 != "-" && $1 != "" {
+		pane = ($5 == "" ? "-" : $5)
+		seen = (pane == focus) ? now : (pane in left ? left[pane] : 0)
+		print now "\t" $1 "\t" pane "\t" rs "\t" r "\t" seen
+	}' >>"$SUCCESSION"
+	if (($(wc -l <"$SUCCESSION") > 2 * SUCCESSION_KEEP)); then
+		tail -n "$SUCCESSION_KEEP" "$SUCCESSION" >"$SUCCESSION.$$" &&
+			mv "$SUCCESSION.$$" "$SUCCESSION"
+	fi
+	return 0
 }
 
 # Detached: once the receiver is busy on the brief, type PREFILL into its prompt as keys,
@@ -593,6 +625,37 @@ if [[ $action == to ]]; then
 	fi
 fi
 
+# --new of a source already handed over: a --keep source stays open, and LEADER+H in it
+# made a second successor, both claiming the name (smart-numbers-2f, 2026-11-23). Its
+# successor is the receiver of a `gathered` list naming it, while that pane holds the
+# session it was given to. Prints `pane name epoch`, \x1f-separated
+successor_of() {
+	local sid=$1 g recv rsid at row
+	for g in "$GATHERED"/*; do
+		[[ -f $g && $g != *.name ]] || continue
+		at=$(awk -F'\t' -v s="$sid" '$2 == s { print $4; exit }' "$g")
+		[[ -n $at ]] || continue
+		recv=${g##*/}
+		rsid=""
+		{ IFS= read -r rsid <"$HOME/.claude/wezterm-sessions/$recv"; } 2>/dev/null
+		[[ -n $rsid ]] || continue
+		row=$(cc-roster 2>/dev/null | awk -F'\t' -v s="$rsid" -v p="$recv" \
+			'$1 == s && $5 == p { print $2; exit }')
+		[[ -n $row ]] || continue
+		printf '%s\x1f%s\x1f%s\n' "$recv" "$row" "$at"
+		return 0
+	done
+	return 1
+}
+if [[ $action == new ]] && ! $gather && ! $again; then
+	if IFS=$'\x1f' read -r s_pane s_name s_at < <(successor_of "${rows[0]%%$'\t'*}"); then
+		s_when=$(date -r "$s_at" '+%H:%M' 2>/dev/null || date -d "@$s_at" '+%H:%M' 2>/dev/null)
+		die "$(printf '%s\n' "${rows[0]}" | cut -f2) already handed over to pane $s_pane" \
+			"($s_name)${s_when:+ at $s_when}: carry on there, its brief names this transcript" \
+			"for anything since; --again for a second successor"
+	fi
+fi
+
 mkdir -p "$OUT" 2>/dev/null
 stamp=$(date '+%Y%m%d-%H%M%S')
 first_name=$(printf '%s\n' "${rows[0]}" | cut -f2)
@@ -653,7 +716,9 @@ to)
 		# chosen as the receiver on purpose, so sent: the prefill needs an empty prompt
 		sleep 0.3
 		wzcli send-text --no-paste --pane-id "$pane_to" -- $'\r'
-		write_gathered "$pane_to"
+		to_sid=""
+		{ IFS= read -r to_sid <"$HOME/.claude/wezterm-sessions/$pane_to"; } 2>/dev/null
+		write_gathered "$pane_to" "$to_sid"
 		prefill_later "$pane_to"
 		echo "gathered ${#rows[@]} sessions into pane $pane_to; $PREFILL there closes them"
 	else
@@ -693,15 +758,19 @@ new)
 	# the source <name>-old and then it <name>, however long a task holds the source open.
 	# A source with no pane is live outside wezterm and nothing types into it, so its
 	# successor stays -next. A gather's receiver stands for several sessions, so it keeps
-	# a name of its own
+	# a name of its own. A name another live session holds too (they share it) is never
+	# taken: cc-spawn would refuse it, so the successor stays -next for good
 	take_name=""
 	succ_name=""
 	gave=""
+	clash=""
 	src_sid=${rows[0]%%$'\t'*}
 	if [[ -n $new_name ]]; then
 		succ_name=$new_name
 	elif ! $gather && [[ $name != "$src_sid" ]]; then
-		if [[ $pane != "-" ]] && ! $dry; then
+		clash=$(cc-roster 2>/dev/null | awk -F'\t' -v n="$name" -v s="$src_sid" \
+			'$2 == n && $1 != s { print ($5 == "" ? "-" : $5); exit }')
+		if [[ -z $clash && $pane != "-" ]] && ! $dry; then
 			gave=$(ccx --give-name "$pane" "$src_sid" "$name" 2>/dev/null) && succ_name=$name
 		fi
 		if [[ -z $succ_name ]]; then
@@ -712,9 +781,10 @@ new)
 				succ_name=$name-next$n
 				n=$((n + 1))
 			done
-			[[ $pane != "-" ]] && take_name=$name
+			[[ $pane != "-" && -z $clash ]] && take_name=$name
 		fi
 	fi
+	[[ -n $clash ]] && clash=" (not $name: pane $clash holds it too)"
 	spawn+=(--name "${succ_name:-auto}")
 	$dry && spawn+=(--dry-run)
 	if ! new=$("${spawn[@]}" -- "$brief"); then
@@ -735,11 +805,11 @@ new)
 		[[ -n $gave ]] && ccx --give-name "$pane" "$src_sid" "$gave" "$name" >/dev/null
 		die "could not open a pane for the handover"
 	fi
-	write_gathered "$new"
+	write_gathered "$new" "$new_sid"
 	[[ -s $GATHERED/$new && -n $take_name ]] && printf '%s\n' "$take_name" >"$GATHERED/$new.name"
 	if $keep && [[ -s $GATHERED/$new ]]; then
 		keep_later "$new"
-		echo "handed $name over to pane $new as ${succ_name:-auto}; $name stays open while \
+		echo "handed $name over to pane $new as ${succ_name:-auto}$clash; $name stays open while \
 Jacob uses it and closes 10 min after he last typed there"
 	elif $gather; then
 		prefill_later "$new"
@@ -754,10 +824,10 @@ on the brief ($name becomes $name-old); $name closes itself once it has stopped"
 closes itself once it has stopped"
 	elif [[ -s $GATHERED/$new ]]; then
 		close_later "$new"
-		echo "handed $name over to pane $new as $succ_name; $name closes itself once it has \
-stopped"
+		echo "handed $name over to pane $new as $succ_name$clash; $name closes itself once it \
+has stopped"
 	else
-		echo "handed $name over to pane $new${succ_name:+ as $succ_name}"
+		echo "handed $name over to pane $new${succ_name:+ as $succ_name}$clash"
 	fi
 	echo "brief: $file"
 	;;

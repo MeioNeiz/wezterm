@@ -117,14 +117,17 @@ was make it cheap enough to reach for mid-task. The parts worth knowing:
 
 `wz notify` is the one way anything here reaches you off screen: the stop-asks and drift
 hooks, cc-watch and wezterm.lua all go through it. On macOS it raises **cc-toast**, a
-panel of its own at the top right of the WezTerm window, for `--for` seconds (20 by
-default) or until you are on its pane: a Notification Centre banner leaves
+panel of its own at the top right of the WezTerm window, under any app in front of it, and
+hidden while WezTerm's workspace is not showing. While a native notification may be up
+(Notification Centre's window is on screen, about 100s from a banner) the stack moves one
+column left of the banner column on that screen, so it is never under one. It stays for
+`--for` seconds (20 by default) or until you are on its pane: a Notification Centre banner leaves
 after about five whatever it is told, and there is no API that changes that. Its own
 corner because native banners draw into one full-screen window, so there is no stacking
 below them. Toasts stack in LEADER+t's order (below), so the top toast is where LEADER+t
 goes and pressing it again walks down the stack; one that matters more pushes in above and
-the rest glide down. Hovering holds the countdown, the countdown holds while another app is
-in front, and one closes itself once you are on its pane. The countdown also holds once nothing has been touched for 60s (walked away, locked, display asleep;
+the rest glide down. Hovering holds the countdown, the countdown holds while WezTerm is
+not in front, and one closes itself once you are on its pane. The countdown also holds once nothing has been touched for 60s (walked away, locked, display asleep;
 `CC_TOAST_AWAY` overrides the 60), and on your return the toast gets at least 8s more.
 A click with `--pane` runs `wz go <pane>` and brings WezTerm forward. It plays the sound
 unless `--quiet`.
@@ -138,12 +141,17 @@ every toast sticky, except a reply Kev ranks below 0.4 that is not blocked: that
 pill for 8 + 40 x rank seconds. Kev down, it stays. Arrivals spring in, a toast ranked 0.5
 or more shimmers once, and a sticky one at 0.6 or more breathes (dot and edge). The stack
 holds five: past that the last in the order goes, non-sticky first (still in `wz toasts`),
-and a toast whose pane has closed dismisses itself within about 10s.
+and a toast whose pane has closed dismisses itself within about 10s, unless its session
+handed over: then it moves to the successor (`fleet/succession`, followed through any
+chain), its title gains `→ <name>`, and a click, LEADER+t/T and being on it all go there.
+It keeps the source's hue, which the successor usually inherits.
 
 Every notify is logged to `~/.claude/cache/notify-log` with its pane, session, `--rank`
 and body, so the toasts can be followed after they have gone: `wz toasts [<target>] [-n
 N]` lists them with the time and whether you have been on the pane since. A stop on the
-pane you are looking at raises no toast, so it is not there either. stop-asks' body is the
+pane you are looking at raises no toast, so it is not there either. A handed-over
+session's toasts list as `src>dst` and under the successor's name, seen if you were on the
+source before the handover or on the successor since. stop-asks' body is the
 reply's labelled caveat ("One thing to know:", "Not tested yet:") if it has one, else its
 first sentence of six words or more; the toast shows about 90 characters of it.
 **LEADER+t** is Kev's pick, and the one ranking for the toast stack too: each pane scores
@@ -347,6 +355,17 @@ loop held open for the whole grace taking its successor's messages (meiolol-meio
 2026-11-04). Until both have landed, each later ccx tries again, and a source that never
 gave the name up hands it over when it closes. A source with no pane runs outside wezterm
 and nothing types into it, so its successor keeps `-next`.
+
+A name is never moved onto one a third live session already holds: two successors of one
+source both took `smart-numbers-2f` (2026-11-23), the second given it before spawning, the
+first by ccx once the source had closed. cc-handover checks the roster first and, when
+another session shares the source's name, hands over anyway with the successor as
+`-next` for good; ccx drops a pending claim the same way and says so in a toast, since it
+runs detached. A source still listed in a `gathered` file whose receiver pane holds the
+session it was given to has a successor already (a `--keep` source stays open, and
+LEADER+H there made the second one): `--new` refuses and names it, LEADER+H jumps there,
+and `--again` makes a second successor anyway. A failed LEADER+H or LEADER+G toasts the
+last stderr line, the die; the first is the cache note, which read as advice.
 
 Enter on it runs **ccx**, which closes each source whose pane still holds the same session
 and is not busy, asking or waiting, and keeps the rest listed for a later `ccx`. One whose

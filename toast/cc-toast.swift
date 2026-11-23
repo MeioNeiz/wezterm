@@ -2,10 +2,10 @@
 // changes that, so this draws its own, styled like a native one but living in WezTerm:
 // top right of its frontmost window under the tab bar, ordered just above that window so
 // an app in front covers it, stacked by rank, highest on top. No WezTerm window on screen:
-// top right of the main screen. The countdown waits while WezTerm is not frontmost, and while nothing
-// has been touched for AWAY_SECONDS (walked away, locked, asleep).
+// hidden until there is one. The countdown waits while WezTerm is not frontmost, and while
+// nothing has been touched for AWAY_SECONDS (walked away, locked, asleep).
 //
-//   cc-toast --title T --body B [--seconds 20 | --sticky] [--pane P] [--colour #hex]
+//   cc-toast --title T --body B [--seconds 20 | --sticky] [--pane P [--sid S]] [--colour #hex]
 //            [--rank R] [--compact] [--quiet]
 //
 // Click: `wz go <pane>`, then WezTerm to the front. Hover holds the countdown and shows
@@ -22,6 +22,7 @@ struct Options {
 	var body = ""
 	var seconds = 20.0
 	var pane = ""
+	var sid = ""
 	var quiet = false
 	var sticky = false
 	var compact = false
@@ -46,6 +47,7 @@ func parse() -> Options {
 		case "--body": o.body = args.next() ?? ""
 		case "--seconds": o.seconds = Double(args.next() ?? "") ?? o.seconds
 		case "--pane": o.pane = args.next() ?? ""
+		case "--sid": o.sid = args.next() ?? ""
 		case "--quiet": o.quiet = true
 		case "--sticky": o.sticky = true
 		case "--compact": o.compact = true
@@ -53,7 +55,7 @@ func parse() -> Options {
 		case "--colour": o.colour = hexColour(args.next() ?? "")
 		default:
 			FileHandle.standardError.write(
-				("usage: cc-toast --title T --body B [--seconds S | --sticky] [--pane P] "
+				("usage: cc-toast --title T --body B [--seconds S | --sticky] [--pane P [--sid S]] "
 					+ "[--colour #hex] [--rank R] [--compact] [--quiet]\n")
 					.data(using: .utf8)!)
 			exit(2)
@@ -70,7 +72,6 @@ let ICON: CGFloat = 32
 let TEXT_X: CGFloat = PAD + ICON + 13
 let RADIUS: CGFloat = 18
 let RIGHT: CGFloat = 16
-let TOP: CGFloat = 8
 let GAP: CGFloat = 8
 // inside a WezTerm window: the fancy tab bar is 26pt (measured), then this inset
 let TAB_BAR: CGFloat = 26
@@ -139,6 +140,8 @@ let PANE_CHECK_SECONDS = 10.0
 // A check wezterm has not answered by then is killed: a hung `cli list` holds a mux
 // subscription whose queue grows without bound, and hundreds of them wedged the GUI
 let PANE_CHECK_TIMEOUT = 3.0
+// wz successor: one wezterm cli list (its own 5s deadline) and a jq
+let SUCCESSOR_TIMEOUT = 6.0
 // No input for this long counts as walked away: past a pause to read or think, short of
 // the screensaver. CC_TOAST_AWAY overrides it, for testing
 let AWAY_SECONDS = Double(ProcessInfo.processInfo.environment["CC_TOAST_AWAY"] ?? "") ?? 60
@@ -318,6 +321,35 @@ func paneExists(_ pane: String) -> Bool {
 	return list.contains { "\($0["pane_id"] ?? "")" == pane }
 }
 
+/// The session the pane map says a pane holds, "" for none
+func heldBy(_ pane: String) -> String {
+	let path = NSString(string: "~/.claude/wezterm-sessions/\(pane)").expandingTildeInPath
+	let text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+	return String(text.split(separator: "\n").first ?? "")
+}
+
+/// The live session that took over from `sid` once it handed over (`wz successor`)
+func successor(_ sid: String) -> (pane: String, sid: String, name: String)? {
+	guard !sid.isEmpty else { return nil }
+	let p = Process()
+	let out = Pipe()
+	p.executableURL = URL(
+		fileURLWithPath: NSString(string: "~/.claude/bin/wz").expandingTildeInPath)
+	p.arguments = ["successor", sid]
+	p.standardOutput = out
+	p.standardError = FileHandle.nullDevice
+	guard (try? p.run()) != nil else { return nil }
+	let kill = DispatchWorkItem { if p.isRunning { p.terminate() } }
+	DispatchQueue.global().asyncAfter(deadline: .now() + SUCCESSOR_TIMEOUT, execute: kill)
+	let data = out.fileHandleForReading.readDataToEndOfFile()
+	p.waitUntilExit()
+	kill.cancel()
+	let f = (String(data: data, encoding: .utf8) ?? "")
+		.trimmingCharacters(in: .newlines).split(separator: "\t").map(String.init)
+	guard p.terminationStatus == 0, f.count >= 2, !f[0].isEmpty else { return nil }
+	return (f[0], f[1], f.count > 2 && f[2] != "-" ? f[2] : "")
+}
+
 // wezterm.lua's mirror of where you are: `focus\t<pane|->\t<looking 0|1>` on line one.
 // Once you are on the toast's pane, by its key, a click or any other way, it has been seen
 let paneRead = NSString(string: "~/.claude/cache/pane-read").expandingTildeInPath
@@ -331,7 +363,9 @@ func lookingAt(_ pane: String) -> Bool {
 	return f.count >= 3 && f[0] == "focus" && f[1] == pane && f[2] == "1"
 }
 
-/// The frontmost on-screen WezTerm window: its number and frame in Cocoa coordinates
+/// The frontmost on-screen WezTerm window: its number and frame in Cocoa coordinates.
+/// AeroSpace parks a hidden workspace's windows in a screen corner, still "on screen" to
+/// CGWindowList, so a window whose centre is on no screen does not count
 func wezHost() -> (number: Int, frame: NSRect)? {
 	guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: WEZTERM)
 		.first?.processIdentifier,
@@ -347,9 +381,43 @@ func wezHost() -> (number: Int, frame: NSRect)? {
 			let x = b["X"], let y = b["Y"], let wd = b["Width"], let h = b["Height"],
 			wd > WIDTH + 2 * INSET, h > 120
 		else { continue }
-		return (n, NSRect(x: x, y: primary.maxY - y - h, width: wd, height: h))
+		let r = NSRect(x: x, y: primary.maxY - y - h, width: wd, height: h)
+		let centre = NSPoint(x: r.midX, y: r.midY)
+		guard NSScreen.screens.contains(where: { $0.frame.contains(centre) }) else { continue }
+		return (n, r)
 	}
 	return nil
+}
+
+/// Where native notifications may be, in Cocoa coordinates. Notification Centre draws
+/// banners into one full-screen window, on screen from a banner until about 100s after it
+/// goes, and their positions cannot be read (AX gives nothing usable): while it is up, its
+/// screen's top-right banner column is taken. Teams draws its own window; its bounds are
+func bannerZones() -> [NSRect] {
+	guard
+		let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+			as? [[String: Any]],
+		let primary = NSScreen.screens.first?.frame
+	else { return [] }
+	var zones: [NSRect] = []
+	for w in list {
+		let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+		let name = w[kCGWindowName as String] as? String ?? ""
+		guard owner.contains("Notification") || name.contains("Notification"),
+			owner != "cc-toast",
+			let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+			let x = b["X"], let y = b["Y"], let wd = b["Width"], let h = b["Height"]
+		else { continue }
+		let r = NSRect(x: x, y: primary.maxY - y - h, width: wd, height: h)
+		let full = NSScreen.screens.contains { $0.frame.width * 0.9 <= r.width }
+		zones.append(
+			full
+				? NSRect(
+					x: r.maxX - RIGHT - WIDTH - GAP, y: r.minY, width: RIGHT + WIDTH + GAP,
+					height: r.height)
+				: r)
+	}
+	return zones
 }
 
 /// Whether our panel already sits above `host` with nothing but other toasts between
@@ -461,15 +529,16 @@ final class CloseButton: NSButton {
 }
 
 final class Toast: NSObject {
-	let o: Options
+	var o: Options
 	let panel: Panel
 	let fullHeight: CGFloat
 	var height: CGFloat
-	let screen: NSScreen
 	let close = CloseButton(frame: NSRect(x: 0, y: 0, width: 20, height: 20))
 	// the full toast and the pill's one line; a compact toast fades between them on hover
 	let full = NSView()
 	let pill = NSView()
+	var titleField: NSTextField?
+	var pillField: NSTextField?
 	var opened = false
 	var shimmer: CALayer?
 	var left: Double
@@ -481,6 +550,7 @@ final class Toast: NSObject {
 	var lastPaneCheck = Date()
 	var paneCheckRunning = false
 	var host: (number: Int, frame: NSRect)?
+	var zones: [NSRect] = []
 	var ticks = 0
 	var away = false
 	var lastIdle = 0.0
@@ -497,8 +567,6 @@ final class Toast: NSObject {
 	init(_ o: Options) {
 		self.o = o
 		left = o.seconds
-		// the fallback when no WezTerm window is on screen
-		screen = NSScreen.screens.first ?? NSScreen.main!
 
 		let textW = WIDTH - TEXT_X - PAD
 		let title = label(o.title, titleFont, 0.9, lines: 1)
@@ -624,6 +692,7 @@ final class Toast: NSObject {
 		title.frame = NSRect(x: TEXT_X, y: top - titleH, width: textW, height: titleH)
 		body.frame = NSRect(x: TEXT_X, y: top - titleH - bodyH, width: textW, height: bodyH)
 		full.addSubview(title)
+		titleField = title
 		if bodyH > 0 { full.addSubview(body) }
 		root.addSubview(full)
 
@@ -666,6 +735,7 @@ final class Toast: NSObject {
 			let h = ceil(one.cell!.cellSize.height)
 			one.frame = NSRect(x: x, y: (COMPACT_H - h) / 2, width: WIDTH - x - PAD - 4, height: h)
 			pill.addSubview(one)
+			pillField = one
 			root.addSubview(pill)
 			full.alphaValue = 0
 		}
@@ -785,41 +855,46 @@ final class Toast: NSObject {
 
 	func frameFor(offset: CGFloat) -> NSRect {
 		let size = NSSize(width: WIDTH + 2 * BLEED, height: height + 2 * BLEED)
-		if let h = host?.frame {
-			return NSRect(
-				origin: NSPoint(
-					x: h.maxX - INSET - WIDTH - BLEED,
-					y: h.maxY - TAB_BAR - INSET - offset - height - BLEED), size: size)
-		}
-		let vf = screen.visibleFrame
-		return NSRect(
+		// no host: hidden, so where it sits does not matter
+		guard let h = host?.frame else { return panel.frame }
+		var f = NSRect(
 			origin: NSPoint(
-				x: vf.maxX - RIGHT - WIDTH - BLEED, y: vf.maxY - TOP - offset - height - BLEED),
-			size: size)
+				x: h.maxX - INSET - WIDTH - BLEED,
+				y: h.maxY - TAB_BAR - INSET - offset - height - BLEED), size: size)
+		// left of any native notification it would land on, never under it
+		for z in zones where z.intersects(f.insetBy(dx: BLEED, dy: BLEED)) {
+			f.origin.x = min(f.origin.x, z.minX - GAP - WIDTH - BLEED)
+		}
+		return f
 	}
 
 	/// Every 0.2s: find WezTerm's window, follow it, stay just above it in the stack
 	func place(animated: Bool) {
 		var moved = false
+		// a banner coming or going: glide aside rather than jump
+		var dodged = false
 		if ticks % 2 == 0 {
 			let found = wezHost()
+			let z = bannerZones()
+			dodged = z != zones
 			moved = found?.frame != host?.frame || found?.number != host?.number
 			host = found
+			zones = z
 			if let h = host {
 				if !orderedAbove(panel.windowNumber, h.number) {
 					panel.order(.above, relativeTo: h.number)
 				}
-			} else if !panel.isVisible || moved {
-				panel.orderFrontRegardless()
+			} else if panel.isVisible {
+				panel.orderOut(nil)
 			}
 		}
 		ticks += 1
 		let off = offsetAbove()
-		if off == placedAt && !moved { return }
+		if off == placedAt && !moved && !dodged { return }
 		let stackOnly = !moved
 		placedAt = off
 		if animated && stackOnly {
-			// a higher one pushing in above, or a gap closing: glide there and settle
+			// a higher one pushing in above, a gap closing, a banner: glide there and settle
 			glide(to: frameFor(offset: off))
 		} else {
 			snap(to: frameFor(offset: off))
@@ -828,7 +903,7 @@ final class Toast: NSObject {
 
 	/// Out of sight while another app is in front: hold the countdown so it gets its time
 	var unseen: Bool {
-		host != nil && NSWorkspace.shared.frontmostApplication?.bundleIdentifier != WEZTERM
+		host == nil || NSWorkspace.shared.frontmostApplication?.bundleIdentifier != WEZTERM
 	}
 
 	func show() {
@@ -840,11 +915,7 @@ final class Toast: NSObject {
 		snap(to: end.offsetBy(dx: 56, dy: 0))
 		sa.snap(0)
 		apply()
-		if let h = host {
-			panel.order(.above, relativeTo: h.number)
-		} else {
-			panel.orderFrontRegardless()
-		}
+		if let h = host { panel.order(.above, relativeTo: h.number) }
 		panel.invalidateShadow()
 		glide(to: end, response: 0.5, damping: 0.72)
 		sa.aim(1, response: 0.28, damping: 1)
@@ -873,17 +944,42 @@ final class Toast: NSObject {
 			{
 				self.lastPaneCheck = Date()
 				self.paneCheckRunning = true
-				let pane = self.o.pane
+				let (pane, sid) = (self.o.pane, self.o.sid)
 				DispatchQueue.global(qos: .utility).async {
 					let exists = paneExists(pane)
+					// handed over: the pane closed, or holds another session now
+					let heir = !exists || (!sid.isEmpty && heldBy(pane) != sid) ? successor(sid) : nil
 					DispatchQueue.main.async {
 						self.paneCheckRunning = false
-						if !exists { self.dismiss() }
+						if let heir { self.follow(heir) } else if !exists { self.dismiss() }
 					}
 				}
 			}
 			if self.o.sticky || self.hovering || self.unseen { return }
 			self.tick()
+		}
+	}
+
+	/// The session went to a successor: its pane is where a click, LEADER+t and being on
+	/// it now lead, and the title says who
+	func follow(_ heir: (pane: String, sid: String, name: String)) {
+		if closing || heir.pane == o.pane { return }
+		o.pane = heir.pane
+		o.sid = heir.sid
+		mine.pane = heir.pane
+		rewriteSlot()
+		announce()
+		let first = o.title.split(separator: " ").first.map(String.init) ?? ""
+		guard !heir.name.isEmpty, first != heir.name, !o.title.hasSuffix("→ \(heir.name)")
+		else { return }
+		let old = o.title
+		o.title += " → \(heir.name)"
+		titleField?.stringValue = o.title
+		if let line = pillField?.attributedStringValue.mutableCopy() as? NSMutableAttributedString,
+			line.string.hasPrefix(old)
+		{
+			line.replaceCharacters(in: NSRange(location: 0, length: old.utf16.count), with: o.title)
+			pillField?.attributedStringValue = line
 		}
 	}
 

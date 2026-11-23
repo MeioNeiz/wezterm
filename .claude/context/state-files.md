@@ -156,7 +156,15 @@ pruned after 8 days.
   `cc-roster --digest`. Beside it, a plain `--new`'s `<receiver pane>.name`, only when
   cc-handover could not move the name before spawning: the source's name, which ccx
   moves to the receiver once it is busy (source to `-old`
-  first), then deletes; `ccx --held` reads the lists for cc-fleet --brief
+  first), then deletes, or drops when a third live session holds the name; `ccx --held`
+  reads the lists for cc-fleet --brief; cc-handover --new reads them for a source's live
+  successor, refusing a second without `--again`
+- **`fleet/succession`** `epoch, src_sid, src_pane, dst_sid, dst_pane, src_seen` per
+  source, by cc-handover beside `gathered` (--new, and a gather --to), trimmed to 200.
+  `src_seen` is when Jacob last left the source (now if he is on it), since pane-read
+  forgets a closed pane. Once a source's pane closes or holds another session, its toasts
+  go to the furthest live successor: cc-toast (via `wz successor`), wezterm.lua's
+  `recent_toasts` (LEADER+t/T), `wz toasts`
 - **`fleet/handover/<name>-<stamp>.md`** cc-handover's briefs, each source's screen
   beside it as `<name>-<stamp>.<source>.scrollback.txt` (cc-handovers globs `*.md`, so
   keep that suffix off it). Reaped by `cc-roster --digest`: screens after 3 days, briefs

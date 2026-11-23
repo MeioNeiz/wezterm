@@ -20,8 +20,9 @@ Each was tried and measured on this machine. Do not go looking again without new
 - **WezTerm toasts, and OSC 9 through wezterm, are invisible on macOS**: wezterm is not
   registered with Notification Centre. Anything that must be seen goes through `wz notify`
 - **Notification Centre banners leave after about five seconds whatever they are told**,
-  and draw into one full-screen window, so their positions cannot be read either. Hence
-  cc-toast, inside WezTerm
+  and draw into one full-screen window, so their positions cannot be read either (nor
+  through Accessibility: NC's tree loops on itself). Only that the window is on screen,
+  from a banner until ~100s after. Hence cc-toast, which steps left of that column
 - **`claude agents --json` is not a second source of state.** For interactive sessions it
   is the registry: byte-identical on status, waitingFor, name, cwd, pid over three runs, at
   120-180ms against under 10ms for one jq. Background sessions are `~/.claude/jobs/`

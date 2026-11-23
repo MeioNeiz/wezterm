@@ -11,8 +11,13 @@ Behaviour and flags: `docs/tools.md` § notify, and cc-toast.
   is newer). `bin/cc-toast` is gitignored; both links point at it
 - **Never steal focus.** A non-activating panel, accessory app; check the frontmost app
   before and after a test
-- It sits inside WezTerm on purpose: Notification Centre draws every banner into one
-  full-screen window, so there is no measuring where native banners are to stack below them
+- It lives on WezTerm's window, covered by any app in front: Jacob's call, settled. Floating
+  it over other apps was tried and reverted. AeroSpace parks a hidden workspace's windows in
+  a corner CGWindowList still calls on screen, so `wezHost()` skips a window whose centre
+  is on no screen, and with none left the toast hides
+- Native banners: `bannerZones()`. Positions cannot be read (NC's AX tree loops on
+  itself), only that NC's full-screen window is on screen, which lasts ~100s past a
+  banner. Testing one is `osascript -e 'display notification ...'`: Jacob sees it too
 - **Jacob sees every test toast.** One, with obviously fake text, then stop. Verify by
   `screencapture` to the scratchpad and reading the crop
 - Slots are `~/.claude/cache/cc-toast/<n>`, `<pid> <height> <sticky> <started_ms> <rank>

@@ -82,6 +82,8 @@ cc-handover --new                  # fresh session in a pane to the right, seede
 cc-handover --new --tab            # also --window, --down
 cc-handover --new --keep           # source stays open while Jacob types in it, closes 10 min after;
                                    # only when handing over unasked: when he asks, plain --new
+                                   # its later --new is refused, naming the first successor:
+                                   # send Jacob there; --again only if he wants a second
 cc-handover d5-lca-48 --new --in 12     # split from pane 12, landing in that pane's tab
 cc-handover d5-lca-48 --new        # a different session
 cc-handover d5-lca-08 d5-lca-65 --new   # two sessions' work continuing as one

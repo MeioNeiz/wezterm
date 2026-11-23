@@ -2974,6 +2974,16 @@ local function typed_title(t)
 	return t
 end
 
+-- Why cc-handover failed: its last stderr line, the die. The first is its cache note,
+-- which was all a failed LEADER+H showed and read as advice (2026-11-23)
+local function handover_why(stderr)
+	local why
+	for line in tostring(stderr or ""):gmatch("[^\n]+") do
+		why = line
+	end
+	return why or "cc-handover exited non-zero"
+end
+
 local function run_handover(window, pane_id, args)
 	-- cc-handover calls cc-roster, cc-spawn and jq by name; the GUI's PATH has none of them
 	local cmd = string.format(
@@ -2982,8 +2992,15 @@ local function run_handover(window, pane_id, args)
 	local ok, ran, stdout, stderr = pcall(wezterm.run_child_process, { LOGIN_SHELL, "-lc", cmd })
 	if ok and ran then
 		notify(window, "Handed over", stdout:match("[^\n]+") or "")
+		return
+	end
+	local why = handover_why(stderr)
+	-- handed over already (a --keep source): to its successor rather than a second one
+	local successor = tonumber(why:match("already handed over to pane (%d+)"))
+	if successor then
+		fleet_jump(window, window:active_pane(), successor)
+		notify(window, "Already handed over", why:gsub("^cc%-handover: ", ""), true)
 	else
-		local why = tostring(stderr or ""):match("[^\n]+") or "cc-handover exited non-zero"
 		notify(window, "Handover failed", why, true)
 	end
 end
@@ -3106,8 +3123,7 @@ do
 		if ok and ran then
 			notify(window, "Gathered", stdout:match("[^\n]+") or "")
 		else
-			local why = tostring(stderr or ""):match("[^\n]+") or "cc-handover exited non-zero"
-			notify(window, "Gather failed", why, true)
+			notify(window, "Gather failed", handover_why(stderr), true)
 		end
 	end
 
@@ -3187,13 +3203,50 @@ local NOTIFY_RECENT = 3 * 3600 -- older toasts are history, not news
 local NOTIFY_RANK_DEFAULT = 0.5 -- a toast raised without Kev's say
 local NOTIFY_STEP_SECONDS = 8 -- LEADER+T pressed again within this walks further back
 
----@return table toasts with a live pane, newest first: { at, pane, rank, title }
+---@return table toasts with a live pane, newest first: { at, pane, rank, title, seen_at }.
+--- A toast whose session handed over is on its furthest live successor's pane, seen_at
+--- being when you were last on the source before the handover
 local function recent_toasts()
 	local out, now = {}, os.time()
+	local succession
 	-- get_pane raises for a pane that has closed, rather than returning nil
 	local function alive(id)
 		local ok, p = pcall(wezterm.mux.get_pane, id)
 		return ok and p ~= nil
+	end
+	-- cc-handover's `epoch, src_sid, src_pane, dst_sid, dst_pane, src_seen`, as src sid ->
+	-- the last handover from it
+	local function read_succession()
+		local map = {}
+		local file = io.open(wezterm.home_dir .. "/.claude/fleet/succession", "r")
+		if not file then
+			return map
+		end
+		for line in file:lines() do
+			local src, dst, pane, seen =
+				line:match("^%d+\t([^\t]+)\t[^\t]*\t([^\t]+)\t(%d+)\t?(%d*)")
+			if src then
+				map[src] = { sid = dst, pane = tonumber(pane), seen = tonumber(seen) or 0 }
+			end
+		end
+		file:close()
+		return map
+	end
+	local function heir(sid)
+		succession = succession or read_succession()
+		local found, seen
+		local hop = succession[sid]
+		seen = hop and hop.seen or 0
+		for _ = 1, 8 do
+			if not hop then
+				break
+			end
+			if alive(hop.pane) and read_session_id(hop.pane) == hop.sid then
+				found = hop.pane
+			end
+			hop = succession[hop.sid]
+		end
+		return found, seen
 	end
 	local file = io.open(NOTIFY_LOG, "r")
 	if not file then
@@ -3203,20 +3256,27 @@ local function recent_toasts()
 		local at, pane, rank, title, sid =
 			line:match("^(%d+)\t(%d+)\t([^\t]*)\t([^\t]*)\t?([^\t]*)")
 		at = tonumber(at)
-		-- a pane id outlives its session: one now holding another is not that toast's
-		local moved = at and sid ~= "" and sid ~= "-" and read_session_id(tonumber(pane)) ~= sid
-		if
-			at
-			and now - at <= NOTIFY_RECENT
-			and not moved
-			and alive(tonumber(pane))
-		then
-			table.insert(out, 1, {
-				at = at,
-				pane = tonumber(pane),
-				rank = tonumber(rank) or NOTIFY_RANK_DEFAULT,
-				title = title,
-			})
+		pane = tonumber(pane)
+		local seen_at = 0
+		if at and now - at <= NOTIFY_RECENT then
+			local known = sid ~= "" and sid ~= "-"
+			-- a pane id outlives its session: one now holding another is not that toast's
+			if not alive(pane) or (known and read_session_id(pane) ~= sid) then
+				if known then
+					pane, seen_at = heir(sid)
+				else
+					pane = nil
+				end
+			end
+			if pane then
+				table.insert(out, 1, {
+					at = at,
+					pane = pane,
+					rank = tonumber(rank) or NOTIFY_RANK_DEFAULT,
+					title = title,
+					seen_at = seen_at,
+				})
+			end
 		end
 	end
 	file:close()
@@ -3258,7 +3318,7 @@ do
 		-- than the state does, and one from a pane with no session still counts
 		local toast = {}
 		for _, t in ipairs(recent_toasts()) do
-			local seen = (left_at[tostring(t.pane)] or 0) > t.at
+			local seen = (left_at[tostring(t.pane)] or 0) > t.at or t.seen_at >= t.at
 			if not seen and (toast[t.pane] == nil or t.rank > toast[t.pane].rank) then
 				toast[t.pane] = t
 			end
