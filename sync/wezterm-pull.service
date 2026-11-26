@@ -1,0 +1,6 @@
+[Unit]
+Description=Pull wezterm and rerun its setup.sh
+
+[Service]
+Type=oneshot
+ExecStart=%h/personal/wezterm/sync/pull.sh

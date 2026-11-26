@@ -45,6 +45,17 @@ if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
 	link "$repo/wsl/wezterm" "$HOME/.claude/bin/wezterm"
 	link "$HOME/.claude/bin/wezterm" "$HOME/.local/bin/wezterm"
 fi
+# sync: each commit pushes itself; on systemd an hourly pull reruns this script (sync/)
+link "$repo/sync/post-commit" "$repo/.git/hooks/post-commit"
+if [ "$(uname)" = Linux ] && systemctl --user show-environment >/dev/null 2>&1; then
+	units="$HOME/.config/systemd/user"
+	mkdir -p "$units"
+	for u in "$repo"/sync/*.service "$repo"/sync/*.timer; do
+		cmp -s "$u" "$units/${u##*/}" || cp "$u" "$units/"
+	done
+	systemctl --user daemon-reload
+	systemctl --user enable --now -q wezterm-pull.timer
+fi
 # Every other account's config folder is links back into ~/.claude (cc-account); new
 # entries Claude has made there since are linked on each run. Nothing without
 # ~/.claude/accounts

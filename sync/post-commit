@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Installed by setup.sh: push each commit so the other machines' timers can pull it
+git push -q origin HEAD >/dev/null 2>&1 &
