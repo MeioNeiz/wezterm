@@ -445,22 +445,30 @@ task_outputs() {
 	done
 }
 
-# Detached: close_later, but only once Jacob has left the source alone for KEEP_IDLE
+# Detached: close_later, but only once Jacob has left the source alone for KEEP_IDLE. The
+# name moves as soon as close_later's would, with the source left open: polled every
+# CLOSE_POLL till then
 keep_later() {
-	local receiver=$1 sid typed
+	local receiver=$1 sid typed end busy=false
 	(
 		for ((i = 0; i < PREFILL_TRIES; i++)); do
-			receiver_busy "$receiver" && break
+			receiver_busy "$receiver" && { busy=true; break; }
 			sleep "$PREFILL_POLL"
 		done
-		for ((i = 0; i < KEEP_TRIES; i++)); do
+		end=$(($(date +%s) + KEEP_TRIES * KEEP_POLL))
+		while (($(date +%s) < end)); do
 			[[ -s $GATHERED/$receiver ]] || exit 0
+			$busy && [[ -e $GATHERED/$receiver.name ]] && WEZTERM_PANE=$receiver ccx --take-name
 			sid=$(cut -f2 "$GATHERED/$receiver" | head -1)
 			typed=0
 			[[ -r $TYPED/$sid.typed ]] && read -r typed <"$TYPED/$sid.typed"
 			[[ $typed =~ ^[0-9]+$ ]] || typed=0
 			(($(date +%s) - typed >= KEEP_IDLE)) && WEZTERM_PANE=$receiver ccx
-			sleep "$KEEP_POLL"
+			if $busy && [[ -e $GATHERED/$receiver.name ]]; then
+				sleep "$CLOSE_POLL"
+			else
+				sleep "$KEEP_POLL"
+			fi
 		done
 	) </dev/null >/dev/null 2>&1 &
 	disown 2>/dev/null
@@ -809,8 +817,11 @@ new)
 	[[ -s $GATHERED/$new && -n $take_name ]] && printf '%s\n' "$take_name" >"$GATHERED/$new.name"
 	if $keep && [[ -s $GATHERED/$new ]]; then
 		keep_later "$new"
-		echo "handed $name over to pane $new as ${succ_name:-auto}$clash; $name stays open while \
-Jacob uses it and closes 10 min after he last typed there"
+		took=""
+		[[ -n $take_name ]] && took=", which takes the name once it is on the brief ($name \
+becomes $name-old)"
+		echo "handed $name over to pane $new as ${succ_name:-auto}$clash$took; $name stays \
+open while Jacob uses it and closes 10 min after he last typed there"
 	elif $gather; then
 		prefill_later "$new"
 		echo "gathered ${#rows[@]} sessions into pane $new; $PREFILL is typed there to close them"

@@ -156,7 +156,7 @@ pruned after 8 days.
   `cc-roster --digest`. Beside it, a plain `--new`'s `<receiver pane>.name`, only when
   cc-handover could not move the name before spawning: the source's name, which ccx
   moves to the receiver once it is busy (source to `-old`
-  first), then deletes, or drops when a third live session holds the name; `ccx --held`
+  first; `ccx --take-name` for a `--keep` source, which stays open), then deletes, or drops when a third live session holds the name; `ccx --held`
   reads the lists for cc-fleet --brief; cc-handover --new reads them for a source's live
   successor, refusing a second without `--again`
 - **`fleet/succession`** `epoch, src_sid, src_pane, dst_sid, dst_pane, src_seen` per

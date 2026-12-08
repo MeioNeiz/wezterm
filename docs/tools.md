@@ -350,7 +350,10 @@ self-handover renames itself while running cc-handover. Nothing is typed over a 
 into a dialog, nor into a source that is asking or waiting; if the source refuses, the new
 session starts as `<name>-next` (`-next2`.. while an earlier successor holds that) and
 ccx's first run once it is on the brief does both renames, source first, however long the
-source stays open. Waiting for the close instead left a source that a stuck background
+source stays open. With `--keep` nothing closes then, so the loop runs `ccx --take-name`
+(the renames only) every 2s until they land, then waits out Jacob's 10 idle minutes: tying
+the name to the close left rs-build-74's successor messaging teammates as `-next`
+(2026-12-08). Waiting for the close instead left a source that a stuck background
 loop held open for the whole grace taking its successor's messages (meiolol-meio-truth,
 2026-11-04). Until both have landed, each later ccx tries again, and a source that never
 gave the name up hands it over when it closes. A source with no pane runs outside wezterm
