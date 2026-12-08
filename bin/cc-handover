@@ -493,11 +493,14 @@ write_gathered() {
 		print $5 "\t" $1 "\t" $2 "\t" now }' >"$GATHERED/$receiver"
 }
 
+# Both loops ignore SIGHUP: run from a wezterm key on Windows, cc-handover is under
+# wsl.exe, whose exit hangs up every job it left, disowned or not (source never closed)
 # Detached: once the receiver is busy on the brief, type PREFILL into its prompt as keys,
 # so the leading ! switches it to bash mode. Gives up silently
 prefill_later() {
 	local receiver=$1
 	(
+		trap '' HUP
 		for ((i = 0; i < PREFILL_TRIES; i++)); do
 			if receiver_busy "$receiver"; then
 				wzcli send-text --no-paste --pane-id "$receiver" -- "$PREFILL"
@@ -523,6 +526,7 @@ receiver_busy() {
 close_later() {
 	local receiver=$1
 	(
+		trap '' HUP
 		for ((i = 0; i < PREFILL_TRIES; i++)); do
 			receiver_busy "$receiver" && break
 			sleep "$PREFILL_POLL"

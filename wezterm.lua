@@ -2,6 +2,56 @@ local wezterm = require("wezterm")
 local act = wezterm.action
 local config = wezterm.config_builder()
 
+-- TEMP-RT: reload timing, remove once the Ctrl+Shift+R freeze is found
+RT = { on = wezterm.on }
+function RT.clock()
+	return tonumber(wezterm.time.now():format("%s%.6f"))
+end
+function RT.log(what, since)
+	wezterm.log_info(string.format("RT %s %.0fms", what, (RT.clock() - since) * 1000))
+end
+RT.t0 = RT.clock()
+wezterm.on = function(name, fn)
+	if type(fn) ~= "function" then
+		return RT.on(name, fn)
+	end
+	return RT.on(name, function(...)
+		local tick = name == "update-right-status"
+		if tick then
+			RT.acc, RT.share, RT.share_n, RT.hit = {}, 0, 0, 0
+		end
+		local start = RT.clock()
+		local r = table.pack(fn(...))
+		local now = RT.clock()
+		RT.tot = RT.tot or {}
+		local t = RT.tot[name] or { 0, 0 }
+		t[1], t[2] = t[1] + now - start, t[2] + 1
+		RT.tot[name] = t
+		RT.dumped = RT.dumped or now
+		if now - RT.dumped >= 10 then
+			local parts = {}
+			for k, v in pairs(RT.tot) do
+				table.insert(parts, string.format("%s %.0fms/%d", k, v[1] * 1000, v[2]))
+			end
+			wezterm.log_info("RT 10s " .. table.concat(parts, ", "))
+			RT.tot, RT.dumped = {}, now
+		end
+		if now - start > 0.05 then
+			RT.log("event " .. name, start)
+			if tick then
+				local parts = { string.format("share %.0fms/%d hit %d", RT.share * 1000,
+					RT.share_n, RT.hit) }
+				for k, a in pairs(RT.acc) do
+					table.insert(parts, string.format("%s %.0fms/%d", k, a[1] * 1000, a[2]))
+				end
+				wezterm.log_info("RT parts " .. table.concat(parts, ", "))
+			end
+		end
+		return table.unpack(r, 1, r.n)
+	end)
+end
+-- /TEMP-RT
+
 -- config_builder() raises on unknown field and a raise discards the whole config. Field
 -- names vary by version, so optional ones go through here.
 -- Check: `wezterm --config-file wezterm.lua ls-fonts 2>&1 | grep ERROR`
@@ -15,11 +65,189 @@ end
 
 local is_windows = wezterm.target_triple:find("windows") ~= nil
 local is_macos = wezterm.target_triple:find("darwin") ~= nil
--- Every shell-out here (the cc-* scripts, /bin/sh, the login shell) is POSIX. Off on
--- Windows, where the rest of the config still runs: see setup-windows.ps1
-local POSIX = not is_windows
--- the board needs a login shell for PATH; Linux has no /bin/zsh to count on
-local LOGIN_SHELL = is_macos and "/bin/zsh" or os.getenv("SHELL") or "/bin/sh"
+-- Every shell-out here (the cc-* scripts, /bin/sh, the login shell) is POSIX. On Windows
+-- they run in WSL, below. False would leave the fleet out and run the rest of the config
+local POSIX = true
+-- the board needs a login shell for PATH; Linux has no /bin/zsh to count on. WSL's is zsh
+-- (claude-config/wsl/zshrc)
+local LOGIN_SHELL = (is_macos or is_windows) and "/bin/zsh" or os.getenv("SHELL") or "/bin/sh"
+
+-- Windows: the fleet lives in WSL (~/.claude, the scripts, the hooks), one home as on the
+-- Mac, and only the GUI is Windows. So every path in this config is a Linux one: files are
+-- read through the distro's share, and a command whose program is a Linux path runs through
+-- wsl.exe (no console window, ~170ms a call). Windows paths pass through untouched
+if is_windows then
+	local SHARE = "//wsl.localhost/Ubuntu"
+	wezterm.home_dir = "/home/jmu"
+	local function on_share(path)
+		if type(path) == "string" and path:match("^/[^/]") then
+			return SHARE .. path
+		end
+		return path
+	end
+	local function off_share(paths)
+		for i, path in ipairs(paths) do
+			if path:sub(1, #SHARE) == SHARE then
+				paths[i] = path:sub(#SHARE + 1)
+			end
+		end
+		return paths
+	end
+	local function via_wsl(argv)
+		if not (type(argv[1]) == "string" and argv[1]:match("^/[^/]")) then
+			return argv
+		end
+		local out = { "wsl.exe", "-d", "Ubuntu", "--cd", "~", "--exec" }
+		for _, arg in ipairs(argv) do
+			table.insert(out, arg)
+		end
+		return out
+	end
+	local open, glob, read_dir = io.open, wezterm.glob, wezterm.read_dir
+	local run, background = wezterm.run_child_process, wezterm.background_child_process
+
+	-- Every share read blocks the GUI thread, and the status tick and format-tab-title make
+	-- dozens a second: ~0.4s a tick idle, and 49s once WSL was loaded (18 sessions, 1 GB
+	-- free), which hung the GUI until it died (30 Nov). So share reads get a wall-clock
+	-- budget per second; past it, and for a while after any one slow read, a path read
+	-- before is served from its last copy. A path never read still reads for real.
+	-- At 200ms a second typing and scrolling stuttered: ~4ms a file even idle, 370ms for one
+	-- listing with 11 busy sessions (1 Dec). Stale tab dots are the cheaper failure
+	local SHARE_BUDGET, SHARE_SLOW, SHARE_BACKOFF = 0.05, 0.25, 30
+	local share_cache, share_second, share_spent, share_calm_at = {}, 0, 0, 0
+	local share_logged_at, share_entries = 0, 0
+	local function clock()
+		return tonumber(wezterm.time.now():format("%s%.3f"))
+	end
+	local function share_throttled()
+		local now = os.time()
+		if now ~= share_second then
+			share_second, share_spent = now, 0
+		end
+		return share_spent >= SHARE_BUDGET or now < share_calm_at
+	end
+	local function share_charge(start, what)
+		local took = clock() - start
+		share_spent = share_spent + took
+		RT.share, RT.share_n = (RT.share or 0) + took, (RT.share_n or 0) + 1 -- TEMP-RT
+		if took >= SHARE_SLOW then
+			share_calm_at = os.time() + SHARE_BACKOFF
+		end
+		if (took >= SHARE_SLOW or share_spent >= SHARE_BUDGET) and os.time() - share_logged_at >= 60 then
+			share_logged_at = os.time()
+			wezterm.log_warn(string.format("wsl share slow: %s %.0fms, %.0fms this second; serving cached reads",
+				what, took * 1000, share_spent * 1000))
+		end
+	end
+	---In-memory stand-in for a read handle: what the callers here use of one
+	local function cached_file(text)
+		local pos = 1
+		local file = {}
+		function file:read(fmt)
+			if fmt == 0 then
+				return pos <= #text and "" or nil
+			end
+			if pos > #text then
+				return (fmt == "*a" or fmt == "a") and "" or nil
+			end
+			if fmt == "*a" or fmt == "a" then
+				local rest = text:sub(pos)
+				pos = #text + 1
+				return rest
+			end
+			local stop = text:find("\n", pos, true)
+			local line = text:sub(pos, (stop or #text + 1) - 1)
+			pos = stop and stop + 1 or #text + 1
+			return line
+		end
+		function file:lines()
+			return function()
+				return self:read("*line")
+			end
+		end
+		function file:close()
+			return true
+		end
+		return file
+	end
+
+	io.open = function(path, mode, ...)
+		local real = on_share(path)
+		if real == path then
+			return open(path, mode, ...)
+		end
+		if mode ~= nil and mode ~= "r" then
+			share_cache[path] = nil
+			return open(real, mode, ...)
+		end
+		local hit = share_cache[path]
+		if hit ~= nil and share_throttled() then
+			RT.hit = (RT.hit or 0) + 1 -- TEMP-RT
+			return hit and cached_file(hit) or nil
+		end
+		local start = clock()
+		local file, err = open(real, "r")
+		local text = file and file:read("a")
+		if file then
+			file:close()
+		end
+		share_charge(start, path)
+		if file and text == nil then
+			-- a directory or unreadable: callers probe for that, so hand them the real handle
+			return open(real, "r")
+		end
+		share_entries = share_entries + 1
+		if share_entries > 2000 then
+			share_cache, share_entries = {}, 0
+		end
+		share_cache[path] = text or false
+		if text then
+			return cached_file(text)
+		end
+		return nil, err
+	end
+	-- a stale copy of a claimed action file would run its actions again
+	local remove, rename = os.remove, os.rename
+	os.remove = function(path)
+		share_cache[path] = nil
+		return remove(path)
+	end
+	os.rename = function(from, to)
+		share_cache[from], share_cache[to] = nil, nil
+		return rename(from, to)
+	end
+	local function cached_listing(key, list)
+		local hit = share_cache[key]
+		if hit ~= nil and share_throttled() then
+			return table.move(hit, 1, #hit, 1, {})
+		end
+		local start = clock()
+		local ok, got = pcall(list)
+		share_charge(start, key)
+		if not ok then
+			error(got)
+		end
+		share_cache[key] = table.move(got, 1, #got, 1, {})
+		return got
+	end
+	wezterm.glob = function(pattern, ...)
+		local extra = table.pack(...)
+		return cached_listing("glob\0" .. tostring(pattern), function()
+			return off_share(glob(on_share(pattern), table.unpack(extra, 1, extra.n)))
+		end)
+	end
+	wezterm.read_dir = function(path)
+		return cached_listing("dir\0" .. tostring(path), function()
+			return off_share(read_dir(on_share(path)))
+		end)
+	end
+	wezterm.run_child_process = function(argv)
+		return run(via_wsl(argv))
+	end
+	wezterm.background_child_process = function(argv)
+		return background(via_wsl(argv))
+	end
+end
 
 local wz_script = wezterm.home_dir .. "/.claude/bin/wz"
 ---A message you will see. toast_notification shows nothing on macOS (wezterm is not
@@ -63,8 +291,9 @@ config.audible_bell = "Disabled"
 config.scrollback_lines = 50000
 -- OpenGL (the default) goes through glium, which panics on a drawable over
 -- GL_MAX_VIEWPORT_DIMS; inside macOS draw_rect that cannot unwind and aborts the GUI with
--- every pane in it (2026-09-28, wezterm#2760). WebGpu is Metal here and never calls glium
-config.front_end = "WebGpu"
+-- every pane in it (2026-09-28, wezterm#2760). WebGpu is Metal here and never calls glium.
+-- Windows: WebGpu presents FIFO with 2 frames queued (~32ms of input lag, no setting for it)
+config.front_end = is_windows and "OpenGL" or "WebGpu"
 
 -- Tab bar. fancy_tab_bar.rs caps every tab at `pixel_width / num_tabs - 1.5 cells`,
 -- unconditionally. Cap is in PIXELS, so more characters means a narrower frame font
@@ -177,8 +406,9 @@ end
 try_set("show_close_tab_button_in_tabs", false)
 
 -- tab, divider and picker colours: frame_colours, after the identity palette
--- also the tab bar's pane-state re-read rate, see update-right-status
-config.status_update_interval = 1000
+-- also the tab bar's pane-state re-read rate, see update-right-status. Slower on Windows:
+-- each tick's reads cross the WSL share on the GUI thread
+config.status_update_interval = is_windows and 2000 or 1000
 
 -- Invisible mark on a title pinned by the save layer (vs typed via LEADER+,), so live
 -- pane topics can win over a stale pin.
@@ -189,10 +419,26 @@ local AUTO_TITLE_MARK = "\u{2063}"
 local TAB_GROUP_SEP = "\\"
 
 -- Windows: panes open in WSL. PowerShell 7 if installed, else the Windows PowerShell every
--- install has, for the local domain: CTRL+ALT+P or the launcher
-local WSL_DOMAIN = "WSL:Ubuntu"
+-- install has, for the local domain: CTRL+ALT+P or the launcher. WSL:Ubuntu (ConPTY) stays
+-- as the fallback when sshd is not up at startup
+local WSL_DOMAIN = "WSL-SSH"
 if is_windows then
+	-- a reload in a GUI started without WSL-SSH (domains register at start only). No mux
+	-- yet means this is the start, which registers it
+	local ok, domains = pcall(wezterm.mux.all_domains)
+	if ok then
+		local live = false
+		for _, domain in ipairs(domains) do
+			live = live or domain:name() == WSL_DOMAIN
+		end
+		if not live then
+			WSL_DOMAIN = "WSL:Ubuntu"
+		end
+	end
+	-- the MSI install, or the Store one's alias
+	local aliases = (os.getenv("LOCALAPPDATA") or ""):gsub("\\", "/") .. "/Microsoft/WindowsApps"
 	local pwsh = #wezterm.glob("C:/Program Files/PowerShell/*/pwsh.exe") > 0
+		or #wezterm.glob(aliases .. "/pwsh.exe") > 0
 	local shell = { pwsh and "pwsh.exe" or "powershell.exe", "-NoLogo" }
 	config.default_prog = shell
 	config.default_domain = WSL_DOMAIN
@@ -202,17 +448,57 @@ if is_windows then
 	config.set_environment_variables = { WSLENV = "WEZTERM_PANE" }
 	config.launch_menu = {
 		{ label = "PowerShell", args = shell, domain = { DomainName = "local" } },
-		{ label = "CMD", args = { "cmd.exe" }, domain = { DomainName = "local" } },
 	}
 	-- 0 also overrides the blinking style TUIs like Claude Code request
 	config.cursor_blink_rate = 0
+	-- WSL over wezterm's own ssh client: no ConPTY, which mangles scrollback and is ~8x
+	-- slower on output (wezterm#740). No mux server, so pane ids stay the GUI's, which every
+	-- hook and cc-* script keys on. sshd in WSL on 2222; the key is from 127.0.0.1 only.
+	-- sshd refuses passed-in variables: WEZTERM_PANE comes from WEZTERM_REMOTE_PANE, in
+	-- ~/.zshenv and, for a command wezterm cli spawns, in wsl/wezterm. Domains register at
+	-- GUI start only, not on a reload
+	config.ssh_domains = {
+		{
+			name = "WSL-SSH",
+			remote_address = "127.0.0.1:2222",
+			username = "jmu",
+			multiplexing = "None",
+			assume_shell = "Posix",
+			ssh_option = {
+				identityfile = (os.getenv("USERPROFILE") or ""):gsub("\\", "/") .. "/.ssh/id_ed25519",
+			},
+		},
+	}
 end
 
 -- ============================================================
 -- Session persistence: resurrect.wezterm, every workspace plus each pane's Claude session.
 -- Not the plugin's periodic_save: it only snapshots the active workspace.
 -- ============================================================
+RT.log("before plugin", RT.t0) -- TEMP-RT
 local resurrect = wezterm.plugin.require("https://github.com/MLFlexer/resurrect.wezterm")
+RT.log("after plugin", RT.t0) -- TEMP-RT
+-- Saved panes name their domain, so states from before WSL-SSH would come back on ConPTY.
+-- Mapped to whichever WSL domain gui-startup found ready (GLOBAL.restore_domain)
+if is_windows then
+	local load_state = resurrect.state_manager.load_state
+	local function remap(node, to)
+		if type(node) ~= "table" then
+			return
+		end
+		if node.domain == "WSL:Ubuntu" or node.domain == "WSL-SSH" then
+			node.domain = to
+		end
+		for _, child in pairs(node) do
+			remap(child, to)
+		end
+	end
+	resurrect.state_manager.load_state = function(...)
+		local state = load_state(...)
+		remap(state, wezterm.GLOBAL.restore_domain or WSL_DOMAIN)
+		return state
+	end
+end
 
 local session_map_dir = wezterm.home_dir .. "/.claude/wezterm-sessions"
 -- cc-tint's paint record; only here to be wiped with the other pane-keyed state
@@ -337,7 +623,11 @@ local function live_claude_panes()
 		for _, mux_tab in ipairs(mux_win:tabs()) do
 			for _, pane in ipairs(mux_tab:panes()) do
 				local ok, info = pcall(pane.get_foreground_process_info, pane)
-				if ok and info and is_claude(info.argv) then
+				-- Windows sees only wsl.exe in a WSL pane: Claude is there if the registry
+				-- puts a live session in it
+				local claude_here = ok and info and (is_claude(info.argv)
+					or (is_windows and digest_rows()[tostring(pane:pane_id())] ~= nil))
+				if claude_here then
 					local id = read_session_id(pane:pane_id())
 					if id then
 						live[process_key(info.cwd, info.start_time)] = {
@@ -380,16 +670,15 @@ local function tag_claude_panes(node, live)
 	end
 	local title = nil
 	local proc = node.process
-	if proc and is_claude(proc.argv) then
-		local found = live[process_key(proc.cwd, proc.start_time)]
-		if found then
-			local argv = strip_resume_flags(proc.argv)
-			table.insert(argv, 2, "--resume")
-			table.insert(argv, 3, found.session_id)
-			proc.argv = argv
-			node.claude_session = found.session_id
-			title = found.title
-		end
+	-- live holds Claude panes only; on Windows proc is the pane's wsl.exe, so the argv is new
+	local found = proc and live[process_key(proc.cwd, proc.start_time)]
+	if found then
+		local argv = is_claude(proc.argv) and strip_resume_flags(proc.argv) or { "claude" }
+		table.insert(argv, 2, "--resume")
+		table.insert(argv, 3, found.session_id)
+		proc.argv = argv
+		node.claude_session = found.session_id
+		title = found.title
 	end
 	-- walk both subtrees, no short-circuit
 	local right = tag_claude_panes(node.right, live)
@@ -480,8 +769,126 @@ function closed_ws.list(live)
 	return names
 end
 
+-- cwd by session id, from every registry file, reread at most once a second. On Windows
+-- the only way to a Claude pane's folder: Claude sends no OSC 7 (cc-spawn starts it with no
+-- shell, a shell's is its last before claude), and wezterm sees wsl.exe for the process
+function digest.session_cwd(sid)
+	local now = os.time()
+	if digest.cwd_at ~= now then
+		digest.cwd_at, digest.cwds = now, {}
+		for _, path in ipairs(wezterm.glob(wezterm.home_dir .. "/.claude/sessions/*.json")) do
+			local file = io.open(path, "r")
+			if file then
+				local text = file:read("*a") or ""
+				file:close()
+				local id = text:match('"sessionId"%s*:%s*"([%x%-]+)"')
+				if id then
+					digest.cwds[id] = text:match('"cwd"%s*:%s*"([^"]+)"')
+				end
+			end
+		end
+	end
+	return sid and digest.cwds[sid]
+end
+
+---@return string|nil the folder of the Claude session in a pane
+function digest.claude_cwd(pane)
+	local id = pane:pane_id()
+	if digest_rows()[tostring(id)] then
+		return digest.session_cwd(read_session_id(id))
+	end
+end
+
+---@return string|nil the pane's folder: its Claude session's, else its shell's (OSC 7)
+function digest.pane_dir(pane)
+	local dir = digest.claude_cwd(pane)
+	if dir then
+		return dir
+	end
+	local ok, url = pcall(function()
+		return pane:get_current_working_dir()
+	end)
+	if ok and url then
+		return url.file_path or (tostring(url):gsub("^file://[^/]*", ""))
+	end
+end
+
+-- Folder a workspace's new tabs open in, "name<TAB>dir" a line; LEADER+h sets it to the
+-- pane's. A workspace without one opens tabs where the pane is. Splits always do
+digest.home_path = resurrect.state_manager.save_state_dir .. "workspace_homes"
+
+function digest.homes()
+	local homes = {}
+	for _, line in ipairs(closed_ws.read_lines(digest.home_path)) do
+		local name, dir = line:match("^([^\t]+)\t(.+)$")
+		if name then
+			homes[name] = dir
+		end
+	end
+	return homes
+end
+
+---dir nil drops the workspace's home
+function digest.set_home(name, dir)
+	local homes = digest.homes()
+	homes[name] = dir
+	local lines = {}
+	for n, d in pairs(homes) do
+		table.insert(lines, n .. "\t" .. d)
+	end
+	table.sort(lines)
+	closed_ws.write_lines(digest.home_path, lines)
+end
+
+-- A tab ("tab") opening in the workspace's home, else where the pane is; a split ("right",
+-- "down") where the pane is. Windows: in WSL even from PowerShell, and a Claude pane's
+-- folder given, as wezterm cannot find it
+function digest.spawn_here(kind)
+	return wezterm.action_callback(function(window, pane)
+		local home = kind == "tab" and digest.homes()[window:active_workspace()]
+		local spawn = { domain = "CurrentPaneDomain", cwd = home or nil }
+		if is_windows then
+			spawn = { domain = "DefaultDomain", cwd = home or digest.claude_cwd(pane) }
+		end
+		local action = kind == "tab" and act.SpawnCommandInNewTab(spawn)
+			or kind == "right" and act.SplitHorizontal(spawn) or act.SplitVertical(spawn)
+		window:perform_action(action, pane)
+	end)
+end
+
 local function save_all_workspaces()
 	local live = live_claude_panes()
+	-- resurrect saves the process of a pane in domain "local" only, and a WSL pane is in
+	-- WSL:<distro>: without one tag_claude_panes has no Claude to resume. Nodes keep their
+	-- left/top, which find the live pane. The cwd is the session's: --resume looks only in
+	-- its project
+	local function fill_wsl_claude(window_state, mux_win)
+		local tabs = mux_win:tabs_with_info()
+		for i, tab_state in ipairs(window_state.tabs) do
+			local at = {}
+			for _, p in ipairs(tabs[i] and tabs[i].tab:panes_with_info() or {}) do
+				at[p.left .. "," .. p.top] = p.pane
+			end
+			local function walk(node)
+				if node == nil then
+					return
+				end
+				local pane = at[node.left .. "," .. node.top]
+				if pane and not node.process and digest_rows()[tostring(pane:pane_id())] then
+					local ok, info = pcall(pane.get_foreground_process_info, pane)
+					if ok and info then
+						node.alt_screen_active = true
+						node.process = { name = info.name, argv = info.argv, cwd = info.cwd,
+							executable = info.executable, start_time = info.start_time }
+						node.cwd = digest.claude_cwd(pane) or node.cwd
+					end
+				end
+				walk(node.right)
+				walk(node.bottom)
+			end
+			walk(tab_state.pane_tree)
+		end
+	end
 	local saved = 0
 	local live_names = {}
 	local is_live = {}
@@ -502,7 +909,11 @@ local function save_all_workspaces()
 		local state = { workspace = name, window_states = {} }
 		for _, mux_win in ipairs(wezterm.mux.all_windows()) do
 			if mux_win:get_workspace() == name then
-				table.insert(state.window_states, resurrect.window_state.get_window_state(mux_win))
+				local window_state = resurrect.window_state.get_window_state(mux_win)
+				if is_windows then
+					fill_wsl_claude(window_state, mux_win)
+				end
+				table.insert(state.window_states, window_state)
 			end
 		end
 
@@ -627,7 +1038,9 @@ local function on_pane_restore(pane_tree)
 			local brief = { "/usr/bin/python3", brief_script, sid,
 				warm and "warm" or "cold", tostring(cold_at or 0) }
 			when_settled(function()
-				if (pane:get_foreground_process_name() or ""):match("zsh$") then
+				-- Windows: a just-restored WSL pane is its default program, zsh, seen as wsl.exe
+				local fg = pane:get_foreground_process_name() or ""
+				if fg:match("zsh$") or (is_windows and fg:match("wsl%w*%.exe$")) then
 					-- leading space: hist_ignore_space keeps it out of history
 					pane:send_text(" clear; " .. wezterm.shell_join_args(brief)
 						.. "; print -rz -- " .. wezterm.shell_quote_arg(cmd) .. "\r")
@@ -700,6 +1113,14 @@ local function saved_workspace_names()
 end
 
 wezterm.on("gui-startup", function()
+	-- An ssh connect does not boot WSL as wsl.exe does, so after a Windows restart wezterm
+	-- can be up before sshd. Waits up to 10s, else restores on WSL:Ubuntu this once
+	if is_windows then
+		local ok, ready = pcall(wezterm.run_child_process, { "wsl.exe", "-d", "Ubuntu", "--exec",
+			"/bin/sh", "-c",
+			"for i in $(seq 100); do ss -ltn | grep -q ':2222 ' && exit 0; sleep 0.1; done; exit 1" })
+		wezterm.GLOBAL.restore_domain = (ok and ready) and WSL_DOMAIN or "WSL:Ubuntu"
+	end
 	-- pane ids restart from 0 with a new mux, so every pane-keyed file would mis-attribute
 	-- (a stale paint record makes a new session avoid the old pane's colour). Needed ids
 	-- are in the saved states.
@@ -783,8 +1204,9 @@ config.keys = {
 	{ key = "Space", mods = "LEADER|CTRL", action = act.SendKey({ key = "Space", mods = "CTRL" }) },
 
 	-- ---- Panes: split the current pane ----
-	{ key = "\\", mods = "LEADER", action = act.SplitHorizontal({ domain = "CurrentPaneDomain" }) }, -- right
-	{ key = "-", mods = "LEADER", action = act.SplitVertical({ domain = "CurrentPaneDomain" }) }, -- down
+	-- Windows: always WSL; PowerShell is CTRL+ALT+P
+	{ key = "\\", mods = "LEADER", action = digest.spawn_here("right") },
+	{ key = "-", mods = "LEADER", action = digest.spawn_here("down") },
 
 	-- ---- Panes: move focus (vim hjkl): LEADER+hjkl, defined with the nvim helpers ----
 
@@ -800,7 +1222,14 @@ config.keys = {
 	{ key = "r", mods = "LEADER", action = act.ActivateKeyTable({ name = "resize_pane", one_shot = false }) },
 
 	-- ---- Tabs (a tab = a full screen of panes) ----
-	{ key = "c", mods = "LEADER", action = act.SpawnTab("CurrentPaneDomain") },
+	{ key = "c", mods = "LEADER", action = digest.spawn_here("tab") },
+	{ key = "h", mods = "LEADER", action = wezterm.action_callback(function(window, pane)
+		local name, dir = window:active_workspace(), digest.pane_dir(pane)
+		if dir then
+			digest.set_home(name, dir)
+			notify(window, "wezterm", "New tabs in " .. name .. " open in " .. dir)
+		end
+	end) }, -- this pane's folder is the workspace's home
 	{
 		key = ",",
 		mods = "LEADER",
@@ -840,6 +1269,11 @@ config.keys = {
 					local old = window:active_workspace()
 					wezterm.mux.rename_workspace(old, line)
 					closed_ws.forget(old)
+					local home = digest.homes()[old]
+					if home then
+						digest.set_home(old, nil)
+						digest.set_home(line, home)
+					end
 				end
 			end),
 		}),
@@ -926,6 +1360,164 @@ config.mouse_bindings = {
 	{ event = { Down = { streak = 1, button = "Left" } }, mods = LINK_MODS, action = act.Nop },
 }
 
+-- Fast scrolling that reaches Claude Code too: fullscreen Claude Code is on the alternate
+-- screen with the mouse reported to it, so ScrollBy* moves nothing there and the wheel is
+-- its own. A binding with mouse_reporting = true matches only while an app has the mouse,
+-- and takes the event from it.
+-- ALT+wheel: half a screen a notch (PageUp/PageDown into an alt-screen app).
+-- Middle-click: autoscroll. Lua never sees where the mouse is, so Chrome's speed by
+-- distance is impossible; the wheel is the throttle: each notch adds speed its way, past
+-- zero reverses, any click stops. While it runs, the wheel is overridden on that window.
+-- Middle-click paste from the primary selection moves to ALT+middle.
+do
+	-- after set_config_overrides an event can run in a fresh Lua state: state lives here
+	local G = wezterm.GLOBAL
+	local TICK = 1 / 30
+	local MAX_LEVEL = 12
+	-- one wheel event moves Claude Code about this many lines (CLAUDE_CODE_SCROLL_SPEED)
+	local APP_LINES = 3
+	local PAGE = { WheelUp = { "PageUp", -0.5 }, WheelDown = { "PageDown", 0.5 } }
+	local function down(button)
+		return { Down = { streak = 1, button = button } }
+	end
+	local function bind(list, event, mods, reporting, action, alt_screen)
+		table.insert(list, { event = event, mods = mods, mouse_reporting = reporting,
+			alt_screen = alt_screen, action = action })
+	end
+
+	for _, reporting in ipairs({ false, true }) do
+		local mb = config.mouse_bindings
+		bind(mb, down("Middle"), "NONE", reporting,
+			act.EmitEvent(reporting and "autoscroll-app" or "autoscroll"))
+		bind(mb, down("Middle"), "ALT", reporting, act.PasteFrom("PrimarySelection"))
+		for dir, page in pairs(PAGE) do
+			local key = act.SendKey({ key = page[1] })
+			if reporting then
+				bind(mb, down({ [dir] = 1 }), "ALT", true, key)
+			else
+				bind(mb, down({ [dir] = 1 }), "ALT", false, act.ScrollByPage(page[2]), false)
+				bind(mb, down({ [dir] = 1 }), "ALT", false, key, true)
+			end
+		end
+	end
+	-- else the app gets the release of a press it never saw
+	bind(config.mouse_bindings, { Up = { streak = 1, button = "Middle" } }, "NONE", true,
+		act.Nop)
+
+	local function throttle_bindings()
+		local list = {}
+		for _, b in ipairs(config.mouse_bindings) do
+			table.insert(list, b)
+		end
+		for _, reporting in ipairs({ false, true }) do
+			bind(list, down({ WheelUp = 1 }), "NONE", reporting, act.EmitEvent("autoscroll-up"))
+			bind(list, down({ WheelDown = 1 }), "NONE", reporting,
+				act.EmitEvent("autoscroll-down"))
+			bind(list, down("Left"), "NONE", reporting, act.EmitEvent("autoscroll-stop"))
+			bind(list, down("Right"), "NONE", reporting, act.EmitEvent("autoscroll-stop"))
+		end
+		return list
+	end
+
+	local function set_throttle(window, on)
+		pcall(function()
+			local o = window:get_config_overrides() or {}
+			if (o.mouse_bindings ~= nil) ~= on then
+				o.mouse_bindings = on and throttle_bindings() or nil
+				window:set_config_overrides(o)
+			end
+		end)
+	end
+
+	local function stop(window)
+		G.autoscroll_gen = (G.autoscroll_gen or 0) + 1
+		G.autoscroll_pane = -1
+		G.autoscroll_window = -1
+		set_throttle(window, false)
+	end
+
+	-- n lines (wheel events in an app); negative is up
+	local function scroll(window, pane, n, app)
+		if not pane:is_alt_screen_active() then
+			window:perform_action(act.ScrollByLine(n), pane)
+		elseif app then
+			-- what the wheel itself sends there: SGR (Claude Code sets ?1006h), mid-pane
+			local d = pane:get_dimensions()
+			local ev = string.format("\27[<%d;%d;%dM", n < 0 and 64 or 65,
+				math.max(1, d.cols // 2), math.max(1, d.viewport_rows // 2))
+			pane:send_text(ev:rep(math.abs(n)))
+		else
+			local key = act.SendKey({ key = n < 0 and "UpArrow" or "DownArrow" })
+			for _ = 1, math.abs(n) do
+				window:perform_action(key, pane)
+			end
+		end
+	end
+
+	local function tick(window, pane, gen, acc)
+		if G.autoscroll_gen ~= gen then
+			-- restarted in another window: this one gets its wheel back
+			local ok, id = pcall(window.window_id, window)
+			if ok and G.autoscroll_window ~= id then
+				set_throttle(window, false)
+			end
+			return
+		end
+		local ok = pcall(function()
+			if window:active_pane():pane_id() ~= pane:pane_id() then
+				error("left the pane")
+			end
+			local level = G.autoscroll_level or 0
+			local app = G.autoscroll_app and pane:is_alt_screen_active()
+			if level ~= 0 then
+				-- 2 lines/s, x1.5 a notch: 173 lines/s at the top
+				local rate = 2 * 1.5 ^ (math.abs(level) - 1) * (level < 0 and -1 or 1)
+				acc = acc + rate * TICK / (app and APP_LINES or 1)
+			end
+			local n = acc < 0 and math.ceil(acc) or math.floor(acc)
+			acc = acc - n
+			if n ~= 0 then
+				scroll(window, pane, n, app)
+			end
+		end)
+		if not ok then
+			return stop(window)
+		end
+		wezterm.time.call_after(TICK, function()
+			tick(window, pane, gen, acc)
+		end)
+	end
+
+	local function toggle(window, pane, app)
+		if G.autoscroll_pane == pane:pane_id() then
+			return stop(window)
+		end
+		G.autoscroll_gen = (G.autoscroll_gen or 0) + 1
+		G.autoscroll_pane = pane:pane_id()
+		G.autoscroll_window = window:window_id()
+		G.autoscroll_level = 0
+		G.autoscroll_app = app
+		set_throttle(window, true)
+		tick(window, pane, G.autoscroll_gen, 0)
+	end
+
+	wezterm.on("autoscroll", function(window, pane)
+		toggle(window, pane, false)
+	end)
+	wezterm.on("autoscroll-app", function(window, pane)
+		toggle(window, pane, true)
+	end)
+	wezterm.on("autoscroll-up", function()
+		G.autoscroll_level = math.max(-MAX_LEVEL, (G.autoscroll_level or 0) - 1)
+	end)
+	wezterm.on("autoscroll-down", function()
+		G.autoscroll_level = math.min(MAX_LEVEL, (G.autoscroll_level or 0) + 1)
+	end)
+	wezterm.on("autoscroll-stop", function(window)
+		stop(window)
+	end)
+end
+
 -- OSC 9 / toasts from the pane you are looking at are noise; from any other pane, not
 config.notification_handling = "SuppressFromFocusedPane"
 
@@ -944,17 +1536,30 @@ if is_macos then
 	end) })
 end
 
--- Windows: CTRL+ALT+P a PowerShell tab outside WSL, CTRL+SHIFT+L the launcher
+-- Windows: CTRL+ALT+P a PowerShell tab outside WSL, CTRL+SHIFT+L the launch menu alone
+-- (the full launcher also lists every domain and default keys)
 if is_windows then
 	local shell = config.launch_menu[1].args
 	table.insert(config.keys, { key = "p", mods = "CTRL|ALT", action = act.SpawnCommandInNewTab({
 		args = shell,
 		domain = { DomainName = "local" },
 	}) })
-	table.insert(config.keys, { key = "l", mods = "CTRL|SHIFT", action = act.ShowLauncher })
+	table.insert(config.keys, { key = "l", mods = "CTRL|SHIFT",
+		action = act.ShowLauncherArgs({ flags = "FUZZY|LAUNCH_MENU_ITEMS" }) })
+	local tab_here = digest.spawn_here("tab")
+	table.insert(config.keys, { key = "t", mods = "CTRL|SHIFT", action = tab_here })
+	wezterm.on("new-tab-button-click", function(window, pane, button)
+		if button == "Left" then
+			window:perform_action(tab_here, pane)
+			return false
+		end
+	end)
 	-- Kitty keyboard is off, so Shift+Enter would send a bare CR and submit. ESC CR is what
 	-- Claude Code and most TUIs read as a newline
 	table.insert(config.keys, { key = "Enter", mods = "SHIFT", action = act.SendString("\x1b\r") })
+	-- ConPTY turns Ctrl+Enter into LF, which Claude Code reads as a newline. Send its other
+	-- chat:sendNow key, Ctrl+X Ctrl+S: plain control bytes survive ConPTY, a CSI u may not
+	table.insert(config.keys, { key = "Enter", mods = "CTRL", action = act.SendString("\x18\x13") })
 end
 
 -- Resize mode: LEADER r, then hjkl to resize, Esc/Enter to exit
@@ -1033,7 +1638,9 @@ do
 					-- nvim config's lazygit-smart: a free window, else a new nvim tab
 					local expr = string.format("v:lua.LazygitSmartEdit('%s', %s)",
 						file:gsub("'", "''"), line)
-					wezterm.background_child_process({ "/opt/homebrew/bin/nvim", "--server",
+					local nvim = is_macos and "/opt/homebrew/bin/nvim"
+						or wezterm.home_dir .. "/.local/bin/nvim"
+					wezterm.background_child_process({ nvim, "--server",
 						sock, "--remote-expr", expr })
 					p:activate()
 					return true
@@ -1321,8 +1928,7 @@ end)
 local rate = {
 	read_at = 0,
 	globbed_at = 0,
-	-- on Windows Claude runs in WSL, so the files are in the distro's home, not C:\Users
-	DIR = (is_windows and "//wsl.localhost/Ubuntu/home/jmu" or wezterm.home_dir) .. "/.claude/cache/",
+	DIR = wezterm.home_dir .. "/.claude/cache/",
 	GLOB_EVERY = 30,
 }
 
@@ -1477,7 +2083,11 @@ wezterm.on("update-right-status", function(window, pane)
 		window:set_right_status(memo.text)
 		return
 	end
-	drain_actions(window, pane)
+	-- Windows: a read_dir over the WSL share per window per tick; fast_tick drains for the
+	-- focused window and wz's poke drains at once
+	if not is_windows then
+		drain_actions(window, pane)
+	end
 	digest_refresh()
 	if unread_tick then
 		pcall(unread_tick, window)
@@ -1631,6 +2241,9 @@ local UNINFORMATIVE = {
 	pwsh = true,
 	powershell = true,
 	cmd = true,
+	-- Windows: a WSL pane's process, whatever runs in it
+	wsl = true,
+	wslhost = true,
 	-- cc-board overlay, before and after strip_glyph
 	["▤ board"] = true,
 	["board"] = true,
@@ -1983,8 +2596,10 @@ end
 -- and pane-read (a toast closes once you are on its pane). Both are a read_dir or a pane id
 -- compare. Started from the status handler, not at load: a reload evaluates the config
 -- twice and only the state that gets events is live, so a loop started at load can be the
--- dead one. GLOBAL names the live loop's owner and any older loop stops on seeing another
-local FAST_TICK = 0.1
+-- dead one. GLOBAL names the live loop's owner and any older loop stops on seeing another.
+-- Windows: a read_dir over the WSL share every 0.1s stalled input; wz's poke drains a queued
+-- action at once, so this is only the fallback for a lost poke
+local FAST_TICK = is_windows and 1 or 0.1
 local fast_owner = tostring({})
 local fast_started = false
 
@@ -3522,8 +4137,13 @@ local function fleet_scan()
 			for _, tab in ipairs(mux_window:tabs()) do
 				for _, p in ipairs(tab:panes()) do
 					local id = p:pane_id()
-					-- via pane_status so counts cannot disagree with the tab bar
-					local status = pane_status({ pane_id = id }, is_working(p:get_title() or ""))
+					-- via pane_status so counts cannot disagree with the tab bar. Windows titles
+					-- an untitled pane by snapshotting every process (~7ms a pane, 370ms a
+					-- scan at 53 panes), and only a Claude pane has a spinner to read
+					local claude = not is_windows or digest_rows()[tostring(id)] ~= nil
+						or read_pane_state(id) ~= nil
+					local title = claude and p:get_title() or ""
+					local status = pane_status({ pane_id = id }, is_working(title))
 					-- an error on a cold session can never clear (it is never resumed), so it
 					-- stops alarming from elsewhere; its own tab still shows it. Unknown = cold
 					local stuck = false
@@ -4188,6 +4808,9 @@ local function tab_has_live_claude(tab)
 		if ok and info and is_claude(info.argv or {}) then
 			return true
 		end
+		if is_windows and digest_rows()[tostring(p:pane_id())] then
+			return true
+		end
 	end
 	return false
 end
@@ -4221,6 +4844,12 @@ fleet_key({
 			CC_BOARD_ORIGIN = tostring(pane:pane_id()),
 			CC_BOARD_TITLE = BOARD_TITLE,
 		}
+		-- Windows: the board is a WSL command, and variables reach WSL only through WSLENV
+		local domain = nil
+		if is_windows then
+			env.WSLENV = "WEZTERM_PANE:CC_BOARD_ORIGIN:CC_BOARD_TITLE"
+			domain = { DomainName = WSL_DOMAIN }
+		end
 
 		if not tab_has_live_claude(tab) then
 			-- typed at the prompt, not spawned: the shell is not ours to replace
@@ -4243,7 +4872,8 @@ fleet_key({
 			local moved = false
 			pcall(function()
 				moved = wezterm.run_child_process({
-					wezterm.executable_dir .. "/wezterm", "cli", "split-pane",
+					wezterm.executable_dir .. (is_windows and "/wezterm.exe" or "/wezterm"),
+					"cli", "split-pane",
 					"--pane-id", tostring(host:pane_id()),
 					"--move-pane-id", tostring(elsewhere:pane_id()),
 					"--left",
@@ -4274,6 +4904,7 @@ fleet_key({
 				direction = "Left",
 				args = { LOGIN_SHELL, "-lc", board_script },
 				set_environment_variables = env,
+				domain = domain,
 			})
 		end)
 		-- leftmost may be too narrow to halve
@@ -4283,6 +4914,7 @@ fleet_key({
 					direction = "Left",
 					args = { LOGIN_SHELL, "-lc", board_script },
 					set_environment_variables = env,
+					domain = domain,
 				})
 			end)
 		end
@@ -4324,4 +4956,41 @@ wezterm.on("augment-command-palette", function()
 	return out
 end)
 
+-- TEMP-RT: where the status tick's time goes, per helper (nested ones count twice)
+do
+	local function wrap(name, fn)
+		if type(fn) ~= "function" then
+			return fn
+		end
+		return function(...)
+			local start = RT.clock()
+			local r = table.pack(fn(...))
+			if RT.acc then
+				local a = RT.acc[name] or { 0, 0 }
+				a[1], a[2] = a[1] + RT.clock() - start, a[2] + 1
+				RT.acc[name] = a
+			end
+			return table.unpack(r, 1, r.n)
+		end
+	end
+	drain_actions = wrap("drain_actions", drain_actions)
+	digest_refresh = wrap("digest_refresh", digest_refresh)
+	unread_tick = wrap("unread_tick", unread_tick)
+	chime_overdue = wrap("chime_overdue", chime_overdue)
+	attention_elsewhere = wrap("attention_elsewhere", attention_elsewhere)
+	rate_parts = wrap("rate_parts", rate_parts)
+	ws_git_refresh = wrap("ws_git_refresh", ws_git_refresh)
+	ws_touch = wrap("ws_touch", ws_touch)
+	focused_identity = wrap("focused_identity", focused_identity)
+	fast_tick_start = wrap("fast_tick_start", fast_tick_start)
+	fleet_scan = wrap("fleet_scan", fleet_scan)
+	pane_status = wrap("pane_status", pane_status)
+	read_session_id = wrap("read_session_id", read_session_id)
+	pane_flagged = wrap("pane_flagged", pane_flagged)
+	load_notes = wrap("load_notes", load_notes)
+	cache_cold_at = wrap("cache_cold_at", cache_cold_at)
+end
+-- /TEMP-RT
+
+RT.log("eval", RT.t0) -- TEMP-RT
 return config

@@ -64,7 +64,9 @@ pruned after 8 days.
     Claude resumes it then (`autoContinueAtUsageLimit`). Notification writes
     `rate_limit_stale` (slept through the reset, waits for Enter) or `rate_limit_disabled`
     when it will not, which stay errored. Rule in wezterm.lua's `rate.resume_at`,
-    cc-roster, cc-board
+    cc-roster, cc-board. cc-roster reports it busy with that detail; the switch watcher
+    reads that as idle, and `cc-limits.sh failed` (StopFailure) moves such a session to
+    its fallback when that has room
   - an **asking** record is dropped once the registry has moved past it: Esc on a dialog
     ends the turn with no Stop
   - `detail` is the tool for asking, the error kind for errored, the task type for parked,
@@ -87,7 +89,8 @@ pruned after 8 days.
 - **`cache/context-nag/<sid>`** one number, the last threshold (thousands of tokens) the
   context nag told this session about, so each is said once. cc-context-nag only.
   `<sid>.typed` epoch of Jacob's last prompt there (its `prompt` mode; 30 min = attended),
-  `<sid>.told` the `.typed` stamp its one attended warning went with
+  `<sid>.told` the `.typed` stamp its one attended warning went with, `<sid>.spawned` left by
+  cc-spawn so the opening prompt is not counted as Jacob's (removed on that prompt)
 - **`cache/rate-limits`** `epoch, 5h_pct, 5h_resets, 7d_pct, 7d_resets, spend`, for
   `~/.claude`'s login; **`rate-limits-<name>`** the same for each other account
   (cc-account), the statusLine picking by its `CLAUDE_CONFIG_DIR`. `rate-limits.<pid>` is a
@@ -97,7 +100,10 @@ pruned after 8 days.
   its figures changed since its own last render (a new response), else at most every 5s
   refreshes the epoch only if it agrees with the file: an idle pane re-renders its last
   response's, maybe another login's. Never merge on "later reset wins": another account's
-  window can reset later and sticks.
+  window can reset later and sticks. One other writer: `cc-limits.sh failed`, when a turn
+  dies on the usage limit, writes that window as 100 with the server's reset
+  (`rate_limit_info.resetsAt`), the rest kept. A statusLine overwrites it only with a
+  newer response's figures, as it does any other.
   Right status: `5h N% HH:MM`, hidden once 10 minutes old or past its reset; `▲ out
   <when>` once a window is 10 points ahead of an even burn (not in its first tenth) or,
   from 75%, on any burn that runs out before the reset; red when that is under a quarter

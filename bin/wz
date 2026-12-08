@@ -749,6 +749,37 @@ notify_log() {
 	return 0
 }
 
+# WSL: WSLg forwards no Linux notifications, so a Windows toast. Encoded, so no quote in a
+# title meets the Windows command line; shown as from PowerShell, an app Windows knows.
+# It plays the sound itself, as cc-toast does, so a ding never comes without its banner
+# (paplay through WSLg did, and Do Not Disturb could not silence it). Distinct from Windows'
+# default ding; sticky stays up until dismissed
+win_toast() {
+	local ps title=${1//\'/\'\'} body=${2//\'/\'\'} sound=${3:-true} sticky=${4:-false}
+	ps="[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,"
+	ps+="ContentType=WindowsRuntime];\$m=[Windows.UI.Notifications.ToastNotificationManager];"
+	ps+="\$x=\$m::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+	ps+="\$t=\$x.GetElementsByTagName('text');"
+	ps+="[void]\$t.Item(0).AppendChild(\$x.CreateTextNode('$title'));"
+	ps+="[void]\$t.Item(1).AppendChild(\$x.CreateTextNode('$body'));"
+	ps+="\$r=\$x.DocumentElement;\$u=\$x.CreateElement('audio');"
+	if $sound; then
+		ps+="\$u.SetAttribute('src','ms-winsoundevent:Notification.IM');"
+	else
+		ps+="\$u.SetAttribute('silent','true');"
+	fi
+	ps+="[void]\$r.AppendChild(\$u);"
+	# a reminder stays on screen, and Windows wants a button on one
+	$sticky && ps+="\$r.SetAttribute('scenario','reminder');\$a=\$x.CreateElement('actions');\
+\$b=\$x.CreateElement('action');\$b.SetAttribute('activationType','system');\
+\$b.SetAttribute('arguments','dismiss');\$b.SetAttribute('content','');\
+[void]\$a.AppendChild(\$b);[void]\$r.AppendChild(\$a);"
+	ps+="\$app='{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
+	ps+="\$m::CreateToastNotifier(\$app).Show([Windows.UI.Notifications.ToastNotification]::new(\$x))"
+	/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive \
+		-EncodedCommand "$(printf %s "$ps" | iconv -t UTF-16LE | base64 -w0)"
+}
+
 cmd_notify() {
 	local sound=true speak=false secs=20 pane="" rank="" sticky=false compact=false
 	while (($#)); do
@@ -793,6 +824,13 @@ cmd_notify() {
 	elif [[ $OSTYPE == darwin* ]]; then
 		osascript -e "display notification \"$(osa_quote "$body")\" \
 			with title \"$(osa_quote "$title")\"" 2>/dev/null
+	elif grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+		# not nohup: it runs programs, and win_toast is a function, so no toast ever showed
+		(
+			trap '' HUP
+			win_toast "$title" "$body" "$sound" "$sticky" </dev/null >/dev/null 2>&1 &
+		)
+		sound=false
 	elif wzcli list --format json >/dev/null 2>&1; then
 		queue_action toast "$title" "$body"
 	else

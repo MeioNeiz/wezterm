@@ -1,7 +1,7 @@
 #!/bin/bash
 # PostToolUse: tells a session to hand over as its context fills, by tokens, not %: recall
 # drops with token count whatever the window. A fresh session starts at 31-40k (system
-# prompt, tools, CLAUDE.md), so SOFT leaves about 110k of work: finish the task, start no
+# prompt, tools, CLAUDE.md), so SOFT leaves about 160k of work: finish the task, start no
 # other. Research (agent-handover-threshold): 150-250k on 1M windows; the old 70-100k
 # figures assumed 200k windows.
 # FIRM, hand over now, then every 25k: Codex compacts its 1M models at about 200k. Past
@@ -9,8 +9,9 @@
 # Tokens = used_pct x window from the statusLine's cache/context/<sid>; silent without it
 # and in subagents, which can't hand over. Builtins only below SOFT: runs on every tool call.
 # Attended (Jacob typed into it within ATTENDED s; arg `prompt`, UserPromptSubmit, records
-# when): he watches the context and decides, so nothing below HARD, then one line asking
-# the session to tell him. Levels said while attended are not recorded: once he leaves, the
+# when): nothing below HARD, then hand over at the next break, telling him in one line; he
+# never wants to be asked. cc-spawn leaves <sid>.spawned so its opening prompt (also
+# cc-handover's) is not taken for his typing. Levels said while attended are not recorded: once he leaves, the
 # nag picks up where the session is.
 # Test: hooks/cc-context-nag.sh --test
 if [[ ${1:-} == --test ]]; then
@@ -32,25 +33,30 @@ if [[ ${1:-} == --test ]]; then
 		[[ -z $1 && -z $got ]] || [[ -n $1 && $got == "$1"* ]] ||
 			{ echo "at $2% of $3: want '$1' got '$got'"; fails=1; }
 	}
-	check "" 14 1000000
-	check "Context at 150k (15%)." 15 1000000
 	check "" 19 1000000
-	check "" 21 1000000 ',"agent_id":"a1"'
-	check "Context at 210k (21%):" 21 1000000
+	check "Context at 200k (20%)." 20 1000000
 	check "" 22 1000000
+	check "" 23 1000000 ',"agent_id":"a1"'
 	check "Context at 230k (23%):" 23 1000000
+	check "" 24 1000000
 	check "Context at 250k (25%)," 25 1000000
 	check "" 25 1000000
 	check "Context at 260k (26%)," 26 1000000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
-	check "" 40 200000
-	check "Context at 150k (75%)." 75 200000
+	check "" 99 200000
+	check "Context at 200k (100%)." 100 200000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
 	typed '<cross-session-message from=x>hi'
-	check "Context at 150k (15%)." 15 1000000
+	check "Context at 200k (20%)." 20 1000000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
 	typed 'carry on'
-	check "" 15 1000000
+	check "" 20 1000000
+	rm -f "$HOME/.claude/cache/context-nag/s1"*
+	: >"$HOME/.claude/cache/context-nag/s1.spawned"
+	typed 'spawned task'
+	check "Context at 200k (20%)." 20 1000000
+	typed 'carry on'
+	check "" 24 1000000
 	check "" 24 1000000
 	check "Context at 250k (25%), Jacob" 25 1000000
 	check "" 26 1000000
@@ -61,7 +67,7 @@ if [[ ${1:-} == --test ]]; then
 	exit $fails
 fi
 
-SOFT=150 FIRM=200 HARD=250 ATTENDED=1800
+SOFT=200 FIRM=225 HARD=250 ATTENDED=3600
 state=$HOME/.claude/cache/context-nag
 read -r -d '' in
 
@@ -76,6 +82,7 @@ if [[ ${1:-} == prompt ]]; then
 		"[Cross-session"* | "Another Claude session sent"* | "") exit 0 ;;
 	esac
 	[[ -n $sid ]] || exit 0
+	if [[ -e $state/$sid.spawned ]]; then rm -f "$state/$sid.spawned"; exit 0; fi
 	mkdir -p "$state" 2>/dev/null
 	date +%s >"$state/$sid.typed"
 	exit 0
@@ -112,9 +119,9 @@ if $attended; then
 	# once per attended stretch, not per 10k: he can see the number himself
 	[[ -r $state/$sid.told && $(<"$state/$sid.told") == "$typed" ]] && exit 0
 	echo "$typed" >"$state/$sid.told"
-	msg="$at, Jacob is in this session and decides when it hands over. In your next reply, \
-say in one line that context is past ${HARD}k and a handover would help; then carry on \
-with what he asked, and do not hand over unless he says so."
+	msg="$at, Jacob is in this session; past ${HARD}k recall measurably degrades. Finish \
+the step in hand, write the state to your notes, then hand over with cc-handover --new \
+(fleet skill) and tell him in one line. Do not ask him first: he wants it done."
 	jq -n --arg m "$msg" '{hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: $m}}'
 	exit 0
 fi

@@ -159,7 +159,11 @@ and on a `pick` action, which each new toast queues and waits 0.25s on so it lan
 place; cc-toast falls back to `--rank` for a pane not listed or a file 10s stale. **LEADER+T** goes to the newest toast, and pressed again
 within 8s to the one before it, pane by pane. cc-toast is Swift, built by setup.sh from
 `toast/cc-toast.swift` into the gitignored `bin/cc-toast`; without it notify falls back to
-osascript (Script Editor's banner), and on Linux to notify-send.
+osascript (Script Editor's banner), and on Linux to notify-send. On WSL it is a Windows
+toast shown as from Windows PowerShell, carrying its own sound (Notification.IM, or silent
+with `--quiet`; sticky as a reminder with a dismiss button) as cc-toast does. It used to
+paplay through WSLg beside the toast: a ding with no banner, which Do Not Disturb (on by
+default while a game runs) could not silence.
 
 Not built, and why: there is no `swap-pane` or `respawn-pane` because wezterm has no
 primitive for either. There is no status/notes store because nothing would render it; that
@@ -402,9 +406,17 @@ says what stays apart), so all sessions share settings, hooks, skills, `projects
 registry and every state file, and nothing in the fleet has to know there are two.
 
 The map is `~/.claude/accounts`, out of the repo: `<name> <folder> <email> <dirs>...`, `*`
-for the default. The account is fixed when a session starts:
+for the default. The account is fixed when a session starts (`acct_start`): the folder's,
+or its fallback while that is at a cap and the fallback is not. A **fresh** session
+(`cc-spawn` without `--resume`/`--fork`, so `cc-handover --new`; `cc-account for`; `env
+--new`) goes to the fallback already at the folder's account's **warn**, if the fallback is
+below its own warn: the cache lags a response, so personal at 99% of a 100% stop started
+wow-tooling (2026-11-25), whose first turn died on the server's limit. Warn, not a margin
+of its own, because it is per account and window in account-limits already. A resume or
+fork keeps the stop rule: it reads its context warm only on its own account.
 
-- the zsh `claude` function asks `cc-account env --cwd $PWD`; `claude --<name>` overrides
+- the zsh `claude` function asks `cc-account env --cwd $PWD` (stop rule: it cannot tell a
+  resume from a new session); `claude --<name>` overrides
 - `cc-spawn` always sets it, from `--account` or `--cwd`, since a spawned session would
   otherwise inherit its parent's folder. cc-handover passes `--account` through
 - `~/.claude` is reached by **unsetting** `CLAUDE_CONFIG_DIR`, never by setting it to
@@ -451,7 +463,8 @@ says `unlocked to 90% till Mon 10:00`. `hooks/cc-limits.sh` runs on UserPromptSu
 PreToolUse: under the cap it prints nothing (no tokens, ~11ms); at warn it toasts once a
 window; at stop it blocks the prompt or denies the tool call, toasts sticky, and ends an
 override lending the folder to that account. Usage is the statusLine's cache, so it lags by
-at most one response. `cc-account limits [dir]` shows where each account stands, and `use`
+at most one response; a turn that dies on the server's usage limit writes the truth in
+(below). `cc-account limits [dir]` shows where each account stands, and `use`
 refuses to lend a folder already over its cap.
 
 **Fallback**: `<name|*> <folder|*> fallback <account>`. At a cap there the hook moves the
@@ -459,9 +472,20 @@ session rather than stopping it: `cc-account switch --force --then`, resumed in 
 its turn ends. A refused prompt is resent on the new account as the `--then`, and a turn cut
 off at a tool call gets "carry on". Only to an account below its own caps, so a session
 never bounces between two; one move per session (`cache/limits/moving-<sid>`, 15 min); a
-switch that fails stops it as before. Jacob's rule (2026-10-29) is `work * fallback
-personal`: work can always move to personal, personal stops at its caps and never takes
-work.
+switch that fails stops it as before. Jacob's rule was `work * fallback personal` only
+(2026-10-29); now each falls back to the other, personal spent to 100% first, work to 90%.
+
+**A turn that dies on the usage limit** fires StopFailure (`error: rate_limit`) and no
+prompt or tool hook, so the refusals above never see it: Claude just waits for the reset
+(readers show parked "resumes HH:MM"). `cc-limits.sh failed`, on StopFailure, checks it
+was the usage limit (the transcript's last API error is `apiError: usage_limit_reached`
+with `rate_limit_info` `{rateLimitType, resetsAt}`; else the message "You've hit your
+... limit"; a throttle or an org switch-off shares `rate_limit` and is left alone), writes
+that window as 100% to its reset into the account's `cache/rate-limits*`, so every other
+session there and every new one sees the stop now, and then moves the session to the
+fallback as above if that is below its caps, `--then` "carry on". No room anywhere: the
+wait for the reset stands. The switch watcher treats a busy "resumes HH:MM" row as idle
+(nothing runs while Claude waits), else a switch queued for it waited till the reset.
 
 The statusLine names the account once there are two, as a peach badge when it is not the
 folder's own (`personal, not work`, or `work till 18:00` under an override, with the

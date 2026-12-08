@@ -37,7 +37,7 @@ only for a field it does not carry, and prefer `--tsv` to `--json` when you do.
 
 `cc-fleet --brief` also names any session past 200k tokens of context, fullest first
 (`cc-handover --new` is what to do about it; hooks/cc-context-nag.sh tells the session
-itself from 80k), the idle sessions whose prompt cache has gone
+itself from 200k, or 250k while Jacob is in it), the idle sessions whose prompt cache has gone
 cold with what resuming them would re-read, and background jobs (`claude --bg`, no pane)
 that have finished unseen; `cc-fleet --job <id>` shows what one ended with. It lists
 servers no session, pane or launchd job owns, up over an hour and with no outside client
@@ -153,11 +153,12 @@ conversation, first reply at full price (refused cold); `cc-handover --new --acc
 on that login. Signing a folder in is Jacob's: `! cc-account login <name>`.
 `cc-account use <name> [dir] --until 18:00` lends a folder to an account for a while;
 `cc-account limits` shows usage against the caps in `~/.claude/account-limits`, which a hook
-enforces by refusing prompts and tool calls. At a work cap the hook moves the session to
-personal itself (a `fallback` line): end the turn with a one-line status when told to, and
-it resumes in place on personal and carries on. A refusal that does not say it is moving
-is final: stop and tell Jacob, never switch account or retry to get round it, and never
-move a personal session to work.
+enforces by refusing prompts and tool calls. At a cap the hook moves the session to the
+other account itself (a `fallback` line, each way): end the turn with a one-line status
+when told to, and it resumes in place there and carries on. A turn that dies on the usage
+limit moves the same way, and a new session starts on the other account once the folder's
+is at its warning. A refusal that does not say it is moving is final: stop and tell
+Jacob, never switch account or retry to get round it.
 
 **Claude panes go side by side, not stacked.** A session reads down: its output, diffs
 and scrollback want height. So split `--right` (the default), never `--bottom`. cc-spawn

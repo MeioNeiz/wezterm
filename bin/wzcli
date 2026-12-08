@@ -4,7 +4,9 @@
 # bound: ~400 of them took the GUI to 18GB and wedged it. `timeout` around a caller does
 # not help, it kills the caller and orphans the cli. WZCLI_TIMEOUT overrides the 5s.
 # --no-auto-start: a cli that finds no GUI must not start a headless mux server.
-PATH="$PATH:/opt/homebrew/bin:/Applications/WezTerm.app/Contents/MacOS"
+# ~/.claude/bin first: on WSL that is the wezterm.exe wrapper, and /usr/bin/wezterm (the
+# Linux wezterm-nightly package) finds no GUI
+PATH="$HOME/.claude/bin:$PATH:/opt/homebrew/bin:/Applications/WezTerm.app/Contents/MacOS"
 
 # A workspace lives only while it has a pane, and Jacob always wants his kept: before
 # killing a workspace's last pane, open a shell tab in its window. No shell, no kill.
