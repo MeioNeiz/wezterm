@@ -445,12 +445,15 @@ task_outputs() {
 	done
 }
 
+# The detached loops ignore SIGHUP: run from a wezterm key on Windows, cc-handover is
+# under wsl.exe, whose exit hangs up every job it left, disowned or not (source never closed)
 # Detached: close_later, but only once Jacob has left the source alone for KEEP_IDLE. The
 # name moves as soon as close_later's would, with the source left open: polled every
 # CLOSE_POLL till then
 keep_later() {
 	local receiver=$1 sid typed end busy=false
 	(
+		trap '' HUP
 		for ((i = 0; i < PREFILL_TRIES; i++)); do
 			receiver_busy "$receiver" && { busy=true; break; }
 			sleep "$PREFILL_POLL"
@@ -570,6 +573,7 @@ write_gathered() {
 prefill_later() {
 	local receiver=$1
 	(
+		trap '' HUP
 		for ((i = 0; i < PREFILL_TRIES; i++)); do
 			if receiver_busy "$receiver"; then
 				wzcli send-text --no-paste --pane-id "$receiver" -- "$PREFILL"
@@ -595,6 +599,7 @@ receiver_busy() {
 close_later() {
 	local receiver=$1
 	(
+		trap '' HUP
 		for ((i = 0; i < PREFILL_TRIES; i++)); do
 			receiver_busy "$receiver" && break
 			sleep "$PREFILL_POLL"

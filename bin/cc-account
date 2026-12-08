@@ -51,14 +51,16 @@ acct_load() {
 	ACCT_LOADED=true
 	acct_load_overrides
 	[[ -r $ACCT_FILE ]] || return 0
-	local name dir email rest d dirs home_name=""
+	local name dir email rest d dirs home_name="" folders
 	while read -r name dir email rest; do
 		[[ -n $name && $name != \#* && -n $dir ]] || continue
 		[[ $name =~ ^[A-Za-z0-9_]+$ ]] || continue
 		dir=${dir/#\~/$HOME}
 		dir=${dir%/}
 		dirs=""
-		for d in $rest; do
+		# an array, as a bare $rest globs the `*` against the cwd
+		read -ra folders <<<"$rest"
+		for d in "${folders[@]}"; do
 			if [[ $d == "*" ]]; then
 				ACCT_DEFAULT=$name
 			else
@@ -255,17 +257,23 @@ acct_fallback() {
 	done <"$ACCT_LIM_FILE"
 }
 
-# ACCT for a new session in $1: acct_for's, or its fallback when that account is at a cap
-# there and the fallback is not. Else the session would start on the capped account, only
-# for the limits hook to refuse its first prompt
+# ACCT for a session started in $1: acct_for's, or its fallback when that account is at a
+# cap there and the fallback is not. Else the session would start on the capped account,
+# only for the limits hook to refuse its first prompt. With $2 = new (a fresh session, not
+# a resume or fork) already at the warning, if the fallback is below its own: the cache
+# lags a response, so at 99% of a 100% stop the first turn dies on the server's limit, and
+# a turn that dies fires no hook that could move it (cc-limits.sh failed is too late)
 acct_start() {
+	local stop
 	acct_for "$1"
 	acct_limits "$ACCT" "$1"
-	[[ -n $LIM_STOP ]] || return 0
+	[[ -n $LIM_STOP || ${2:-} == new && -n $LIM_WARN ]] || return 0
+	stop=$LIM_STOP
 	acct_fallback "$ACCT" "$1"
 	[[ -n $ACCT_FALLBACK ]] || return 0
 	acct_limits "$ACCT_FALLBACK" "$1"
-	[[ -n $LIM_STOP ]] || ACCT=$ACCT_FALLBACK
+	[[ -z $LIM_STOP ]] && [[ -n $stop || -z $LIM_WARN ]] && ACCT=$ACCT_FALLBACK
+	return 0
 }
 
 # ACCT: the account this process runs on, from CLAUDE_CONFIG_DIR
@@ -349,8 +357,9 @@ cc-account - which claude.ai account a session runs on
 
   cc-account                 this session's account, and the one this folder defaults to
   cc-account status          every account: its folder and who is signed in there
-  cc-account for [dir]       the account a session started in dir gets (the fallback
-                             while the folder's own is at a cap)
+  cc-account for [dir]       the account a new session started in dir gets: the
+                             fallback while the folder's own is at its warning and the
+                             fallback below its own, or the folder's own at its stop
   cc-account of <T>          the account a live session is on
   cc-account login <name>    sign that account's folder in (from a shell, not /login)
   cc-account switch [T] [--to <name>] [--force] [--then <prompt>] [--until <time>]
@@ -372,9 +381,10 @@ cc-account - which claude.ai account a session runs on
   cc-account use --end [dir] end the override covering dir now
   cc-account limits [dir]    every account's usage and the caps that apply in dir
   cc-account link            make or repair the account folders' links (setup.sh does)
-  cc-account env [name] [--cwd dir]
+  cc-account env [name] [--cwd dir] [--new]
                              env(1) arguments starting claude on that account (default:
-                             the folder's), one per line; the zsh `claude` uses it
+                             the folder's, its fallback at a cap; --new: at a warning, as
+                             `for`), one per line; the zsh `claude` uses it
 
 T is a session name, a session id or a pane id, as for cc-roster.
 
@@ -393,7 +403,8 @@ Caps are ~/.claude/account-limits, one a line, every matching line applying:
 At stop, hooks/cc-limits.sh refuses every prompt and tool call there and ends an override
 lending the folder to that account; at warn it toasts. Once a window, either way. With a
 fallback below its own caps, the session moves to it instead (cc-account switch, resumed
-in place) and carries on.
+in place) and carries on. A turn the server's usage limit kills moves the same way
+(StopFailure). A new session starts on the fallback already at warn, if that is below its.
 USAGE
 }
 
@@ -563,7 +574,7 @@ switch_start_watcher() {
 # session that has gone (closed, handed over) takes its switch with it
 switch_watch() {
 	local lock="$SWITCH_DIR/.watcher" f sid to until name queued roster row status pane cwd
-	local pid now follow tasks stopped spawn line old
+	local pid now follow tasks stopped spawn line old err detail
 	mkdir "$lock" 2>/dev/null || {
 		{ IFS= read -r old <"$lock/pid"; } 2>/dev/null
 		[[ -n $old ]] && kill -0 "$old" 2>/dev/null && return 0
@@ -590,7 +601,8 @@ switch_watch() {
 				rm -f "$f" "$f.then"
 				continue
 			fi
-			IFS=$'\x1f' read -r _ name status _ pane cwd pid _ <<<"${row//$'\t'/$'\x1f'}"
+			IFS=$'\x1f' read -r _ name status detail pane cwd pid _ \
+				<<<"${row//$'\t'/$'\x1f'}"
 			if [[ $until =~ ^[0-9]+$ ]] && ((until && now > until)); then
 				rm -f "$f" "$f.then"
 				switch_toast "Switch to $to dropped: $name" \
@@ -601,6 +613,9 @@ switch_watch() {
 			[[ $ACCT == "$to" ]] && { rm -f "$f" "$f.then"; continue; }
 			[[ $pane =~ ^[0-9]+$ ]] || continue
 			stopped=""
+			# a turn the usage limit killed reads busy "resumes HH:MM" (cc-roster) while
+			# Claude waits for the reset: nothing runs, so it can go now
+			[[ $status == busy && $detail == "resumes "* ]] && status=idle
 			case $status in
 			busy | asking) continue ;;
 			shell)
@@ -625,11 +640,15 @@ $stopped"
 			local doomed=""
 			[[ -n $stopped ]] && doomed=$("$HOME/.claude/bin/ccx" --descendants "$pid")
 			rm -f "$f" "$f.then"
-			if "${spawn[@]}" </dev/null >/dev/null 2>&1; then
+			# its stderr goes in the toast: "could not resume" alone hid a dead GUI socket
+			if err=$("${spawn[@]}" </dev/null 2>&1 >/dev/null); then
 				# shellcheck disable=SC2086 # a pid a word
 				[[ -n $doomed ]] && kill $doomed 2>/dev/null
 			else
-				switch_toast "Switch to $to failed: $name" "cc-spawn could not resume it in pane $pane."
+				err=$(printf '%s\n' "$err" | grep -v '^[[:space:]]*$' | tail -3 |
+					cut -c1-200 | paste -sd'|' -)
+				switch_toast "Switch to $to failed: $name" \
+					"cc-spawn could not resume it in pane $pane: ${err:-no error output}"
 			fi
 		done
 		sleep "$SWITCH_POLL"
@@ -688,7 +707,7 @@ status)
 	;;
 for)
 	need_accounts
-	acct_start "${1:-$PWD}"
+	acct_start "${1:-$PWD}" new
 	echo "$ACCT"
 	;;
 of)
@@ -701,10 +720,11 @@ of)
 	;;
 env)
 	acct_load
-	name="" cwd=$PWD
+	name="" cwd=$PWD new=""
 	while (($#)); do
 		case $1 in
 		--cwd) shift; cwd=${1:-$PWD} ;;
+		--new) new=new ;;
 		*) name=$1 ;;
 		esac
 		shift
@@ -712,7 +732,7 @@ env)
 	# no map: leave the environment as it is
 	[[ -n $ACCT_NAMES ]] || exit 0
 	if [[ -z $name ]]; then
-		acct_start "$cwd"
+		acct_start "$cwd" $new
 		name=$ACCT
 	fi
 	known "$name"

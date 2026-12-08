@@ -833,7 +833,7 @@ if [[ $mode == stale || $mode == reap ]]; then
 	killed=0
 	while IFS="$US" read -r _ _ _ _ pane _ _ _ _ _ _ _ _ _; do
 		[[ $pane == "-" ]] && continue
-		wzcli kill-pane --pane-id "$pane" 2>/dev/null && ((killed++))
+		wzcli kill-pane --pane-id "$pane" </dev/null 2>/dev/null && ((killed++))
 	done <<<"$reapable"
 	printf '%sClosed %s panes.%s\n' "$GREEN" "$killed" "$RESET"
 	exit 0

@@ -64,7 +64,9 @@ pruned after 8 days.
     Claude resumes it then (`autoContinueAtUsageLimit`). Notification writes
     `rate_limit_stale` (slept through the reset, waits for Enter) or `rate_limit_disabled`
     when it will not, which stay errored. Rule in wezterm.lua's `rate.resume_at`,
-    cc-roster, cc-board
+    cc-roster, cc-board. cc-roster reports it busy with that detail; the switch watcher
+    reads that as idle, and `cc-limits.sh failed` (StopFailure) moves such a session to
+    its fallback when that has room
   - an **asking** record is dropped once the registry has moved past it: Esc on a dialog
     ends the turn with no Stop
   - `detail` is the tool for asking, the error kind for errored, the task type for parked,
@@ -98,7 +100,10 @@ pruned after 8 days.
   its figures changed since its own last render (a new response), else at most every 5s
   refreshes the epoch only if it agrees with the file: an idle pane re-renders its last
   response's, maybe another login's. Never merge on "later reset wins": another account's
-  window can reset later and sticks.
+  window can reset later and sticks. One other writer: `cc-limits.sh failed`, when a turn
+  dies on the usage limit, writes that window as 100 with the server's reset
+  (`rate_limit_info.resetsAt`), the rest kept. A statusLine overwrites it only with a
+  newer response's figures, as it does any other.
   Right status: `5h N% HH:MM`, hidden once 10 minutes old or past its reset; `▲ out
   <when>` once a window is 10 points ahead of an even burn (not in its first tenth) or,
   from 75%, on any burn that runs out before the reset; red when that is under a quarter

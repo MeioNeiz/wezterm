@@ -22,8 +22,27 @@ State it reads (the digest, hook records, context, rate limits, pane-read, actio
 
 ## rules
 
-- Every shell-out and cc-* key goes behind `POSIX` (`fleet_key` for bindings): Windows runs
-  the config, not the fleet
+- Every shell-out and cc-* key goes behind `POSIX` (`fleet_key` for bindings)
+- The main chunk is at Lua's 200-local limit (past it the config fails to load and
+  wezterm runs its defaults): a new top-level local goes in a table or a `do` block
+- Windows: paths are Linux ones (`wezterm.home_dir` is `/home/jmu`) and the Windows block
+  maps them: `io.open`, `glob`, `read_dir` through `//wsl.localhost`; a child process whose
+  program starts with `/` through `wsl.exe` (~170ms, blocks the GUI if `run_`). A pane
+  spawned with Linux args needs the WSL domain, and its variables named in WSLENV
+- Windows WSL domain is `WSL-SSH` (wezterm's ssh client to sshd on 2222, no mux): no
+  ConPTY, pane ids stay the GUI's. Over ssh only `WEZTERM_REMOTE_PANE` arrives:
+  `~/.zshenv` and wsl/wezterm's sh wrapper export WEZTERM_PANE from it, and wsl/wezterm
+  does `--cwd` itself (wezterm.exe makes it a Windows path the domain drops). Domains
+  register at GUI start only; a reload in an older GUI falls back to `WSL:Ubuntu`
+- Windows: an untitled pane makes wezterm snapshot every process for its title, ~7ms a
+  `get_title`; WSL zsh titles its pane (`~/.zshrc`), and loops over panes skip non-Claude
+  ones. format-tab-title runs ~250 times a second with Claude spinners: keep it memoised
+- Windows share reads are budgeted (50ms a second, 30s backoff after a 250ms read): past
+  that, a path read before comes from its last copy, so under WSL load a file can read
+  stale. Writes, `os.remove` and `os.rename` drop the copy. Unbudgeted, a loaded WSL made
+  one status tick take 49s and the GUI died (30 Nov)
+- Windows sees `wsl.exe`, not claude, as a WSL pane's process: find Claude through the
+  digest or the session map, not `is_claude`
 - Shell-outs run under launchd's bare PATH: prefix `PATH="$HOME/.claude/bin:$HOME/.local/
   bin:/opt/homebrew/bin:$PATH"`, as `notify()` and the handover call do. Toasts go through
   `notify()` (`wz notify`); wezterm's own toasts are invisible on macOS

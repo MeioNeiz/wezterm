@@ -34,8 +34,10 @@ wezterm.lua and the hooks call the scripts by their `~/.claude/bin` paths.
 the second is on PATH and a missing one fails silently (full-path callers keep working).
 `setup.sh` makes every link, registers the hooks and installs sync (sync/: each commit
 pushes, Linux/WSL pulls hourly), rerunnable on macOS and Linux.
-macOS and Linux run everything; Windows runs the config only (`setup-windows.ps1`), with
-the scripts in WSL: wezterm.lua passes WEZTERM_PANE in through WSLENV.
+macOS and Linux run everything. Windows: only the GUI is Windows (`setup-windows.ps1`);
+the fleet, `~/.claude` and setup.sh are in WSL. wezterm.lua's Windows block makes every
+path Linux, reads files through `//wsl.localhost` and runs commands through `wsl.exe`;
+WEZTERM_PANE reaches WSL through WSLENV. WSL's shell is zsh (`claude-config/wsl/`).
 
 ## rules for every change
 

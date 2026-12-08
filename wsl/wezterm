@@ -4,7 +4,8 @@
 # CLI, and is made up for here:
 # - wezterm.exe resolves --cwd against its own Windows cwd: run from / (the distro's
 #   \\wsl.localhost\<distro>), a Linux path lands in WSL's folder; relative ones are made
-#   absolute first
+#   absolute first. A drive under /mnt goes as C:\...: Windows is refused /mnt through
+#   \\wsl.localhost, so the pane dies at once; wsl.exe maps C:\ back
 # - the new pane runs `wsl.exe --exec`, which keeps none of the caller's environment, so
 #   claude in ~/.local/bin is not found: the caller's PATH goes in front of the command.
 #   Nothing else, since WEZTERM_PANE and WSL_INTEROP must be the new pane's own
@@ -17,18 +18,106 @@ exe="/mnt/c/Program Files/WezTerm/wezterm.exe"
 	echo "wezterm: no $exe" >&2
 	exit 127
 }
-[[ ${1:-} == cli ]] || exec "$exe" "$@"
+# /mnt/c/x as C:\x, anything else as it is
+win_path() {
+	local p=$1
+	if [[ $p =~ ^/mnt/([a-z])(/.*)?$ ]]; then
+		p=${BASH_REMATCH[2]:-/}
+		p="${BASH_REMATCH[1]^}:${p//\//\\}"
+	fi
+	printf '%s' "$p"
+}
+
+# The interop socket (/run/WSL/<pid>_interop) wezterm.exe runs through. Panes are ssh-domain
+# shells with no WSL_INTEROP, and a pane's own socket goes when the pane closes while what
+# it started lives on (cc-account's switch watcher). Wanted: one whose exes run in the
+# desktop session, as the Startup folder's wsl-keepalive.vbs gives. The VM's own (1_, 2_)
+# and a boot task's run them in session 0: enough for cli, which reaches the GUI by its
+# socket path, never for a command that would start a GUI there unseen. A socket's session
+# is the one qwinsta (30ms) marks as its own, cached per socket and mtime
+cache=${XDG_RUNTIME_DIR:-/tmp}/wezterm-interop-sessions
+declare -A session=()
+[[ -r $cache ]] && while read -r key id; do session[$key]=$id; done <"$cache"
+desk="" any="" tested=""
+while read -r mtime s; do
+	[[ -n $s && -S $s && ! -L $s ]] || continue
+	key=$s@$mtime
+	if [[ -z ${session[$key]:-} ]]; then
+		id=$(cd / && WSL_INTEROP=$s timeout 5 /mnt/c/Windows/System32/qwinsta.exe 2>/dev/null |
+			awk '/^>/ { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+\r?$/) { print $i + 0; exit } }')
+		session[$key]=${id:--}
+		tested=1
+	fi
+	id=${session[$key]}
+	[[ $id == - ]] && continue
+	any=${any:-$s}
+	[[ $id != 0 ]] && desk=$s && break
+done < <(
+	[[ -S ${WSL_INTEROP:-} ]] && stat -Lc '%Y %n' "$WSL_INTEROP"
+	stat -Lc '%Y %n' /run/WSL/*_interop 2>/dev/null | sort -rn
+)
+if [[ -n $tested ]]; then
+	for key in "${!session[@]}"; do
+		[[ -S ${key%@*} ]] && printf '%s %s\n' "$key" "${session[$key]}"
+	done >"$cache.$$" && mv -f "$cache.$$" "$cache"
+fi
+[[ -n $any ]] || {
+	echo "wezterm: no socket in /run/WSL runs Windows programs" >&2
+	exit 1
+}
+export WSL_INTEROP=${desk:-$any}
+if [[ ${1:-} != cli ]]; then
+	[[ -n $desk ]] || {
+		echo "wezterm: no WSL interop socket runs programs in the Windows desktop session," \
+			"only in session 0, where 'wezterm $*' would run unseen. Run wsl-keepalive.vbs" \
+			"from the Windows Startup folder (shell:startup) and try again" >&2
+		exit 1
+	}
+	exec "$exe" "$@"
+fi
+
+# wezterm.exe finds the GUI by itself only as the bare name gui-sock-<pid>, resolved against
+# its own cwd, so it never connects from here; a process the GUI started inherits its
+# WEZTERM_UNIX_SOCKET, nothing here does. So it is given: the newest live GUI's. Every call
+# gets --no-auto-start: a cli that finds no GUI starts a mux server, in session 0 too
+mapfile -t socks < <(ls -t /mnt/c/Users/*/.local/share/wezterm/gui-sock-* 2>/dev/null)
+gui=${socks[0]:-}
+if ((${#socks[@]} > 1)); then
+	# a GUI that crashed leaves its socket behind
+	live=$(cd / && timeout 5 /mnt/c/Windows/System32/tasklist.exe /fo csv /nh \
+		/fi "imagename eq wezterm-gui.exe" 2>/dev/null)
+	gui=""
+	for s in "${socks[@]}"; do
+		[[ $live == *\"${s##*-}\"* ]] && gui=$s && break
+	done
+fi
+[[ -n $gui ]] || {
+	echo "wezterm: no wezterm-gui running (no live gui-sock-* in" \
+		"C:\\Users\\*\\.local\\share\\wezterm); not starting a mux server instead" >&2
+	exit 1
+}
+WEZTERM_UNIX_SOCKET=$(win_path "$gui")
+export WEZTERM_UNIX_SOCKET
+[[ :$WSLENV: == *:WEZTERM_UNIX_SOCKET:* ]] || export WSLENV=${WSLENV:+$WSLENV:}WEZTERM_UNIX_SOCKET
+
+# absolute, and /mnt/c/x as C:\x
+cwd_arg() {
+	win_path "$(realpath -ms -- "$1")"
+}
 
 args=("$@")
-sub="" dashdash=""
+sub="" dashdash="" noauto=""
+# a caller in a WSL-SSH pane spawns into that domain: wsl.exe panes have no SSH_CONNECTION
+ssh=${SSH_CONNECTION:+1}
 for ((i = 1; i < ${#args[@]}; i++)); do
 	case ${args[i]} in
 	--) [[ -z $dashdash ]] && dashdash=$i ;;
 	--cwd)
-		[[ -z $dashdash && ${args[i + 1]:-} == [!/]* ]] &&
-			args[i + 1]=$(realpath -m -- "${args[i + 1]}")
+		[[ -z $dashdash && -z $ssh && -n ${args[i + 1]:-} ]] &&
+			args[i + 1]=$(cwd_arg "${args[i + 1]}")
 		;;
-	--cwd=[!/]*) [[ -z $dashdash ]] && args[i]=--cwd=$(realpath -m -- "${args[i]#--cwd=}") ;;
+	--cwd=?*) [[ -z $dashdash && -z $ssh ]] && args[i]=--cwd=$(cwd_arg "${args[i]#--cwd=}") ;;
+	--no-auto-start) [[ -z $sub ]] && noauto=1 ;;
 	-*) ;;
 	*) [[ -z $sub ]] && sub=${args[i]} ;;
 	esac
@@ -37,6 +126,32 @@ if [[ $sub == spawn || $sub == split-pane ]] && [[ -n $dashdash ]] &&
 	((dashdash + 1 < ${#args[@]})); then
 	args=("${args[@]:0:dashdash+1}" /usr/bin/env "PATH=$PATH" "${args[@]:dashdash+1}")
 fi
+# ssh domain: wezterm.exe turns --cwd into a Windows path, which the domain drops, and a
+# command gets the pane id only as WEZTERM_REMOTE_PANE, set after ~/.zshenv ran. A sh in
+# front of the command does the cd and the export
+if [[ -n $ssh ]] && [[ $sub == spawn || $sub == split-pane ]]; then
+	kept=() cwd="" cmd=() past=""
+	for ((i = 0; i < ${#args[@]}; i++)); do
+		if [[ -n $past ]]; then
+			cmd+=("${args[i]}")
+			continue
+		fi
+		case ${args[i]} in
+		--) past=1 ;;
+		--cwd) cwd=$(realpath -ms -- "${args[i + 1]}") && ((i++)) ;;
+		--cwd=?*) cwd=$(realpath -ms -- "${args[i]#--cwd=}") ;;
+		*) kept+=("${args[i]}") ;;
+		esac
+	done
+	if [[ -n $cwd || ${#cmd[@]} -gt 0 ]]; then
+		((${#cmd[@]})) || cmd=("${SHELL:-/usr/bin/zsh}" -l)
+		# shellcheck disable=SC2016 # expanded by the sh in the new pane
+		args=("${kept[@]}" -- /bin/sh -c '[ -z "$1" ] || cd "$1"; shift
+WEZTERM_PANE=${WEZTERM_PANE:-$WEZTERM_REMOTE_PANE}; export WEZTERM_PANE; exec "$@"' \
+			wezterm-ssh "$cwd" "${cmd[@]}")
+	fi
+fi
+[[ -n $noauto ]] || args=(cli --no-auto-start "${args[@]:1}")
 
 cd / || exit 1
 [[ $sub == list ]] || exec "$exe" -n "${args[@]}"

@@ -40,7 +40,8 @@ for f in "$repo"/bin/*; do
 	link "$f" "$HOME/.claude/bin/${f##*/}"
 	link "$HOME/.claude/bin/${f##*/}" "$HOME/.local/bin/${f##*/}"
 done
-# WSL: the GUI is the Windows wezterm.exe, driven through a `wezterm` of our own
+# WSL: the GUI is the Windows wezterm.exe, driven through a `wezterm` of our own. Linux
+# WezTerm through WSLg was tried: soft text and a bare frame
 if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
 	link "$repo/wsl/wezterm" "$HOME/.claude/bin/wezterm"
 	link "$HOME/.claude/bin/wezterm" "$HOME/.local/bin/wezterm"
@@ -98,7 +99,7 @@ def norm: gsub("\""; "") | sub("^~"; "$HOME") | split($home) | join("$HOME");
 	{ key: "Notification", value: { matcher: "permission_prompt|push_notification|worker_permission_prompt|model_refusal_fallback|quota_auto_resume_stale|quota_auto_resume_disabled|auth_storage_failure", hooks: [hook("notify")] } },
 	{ key: "Stop", value: { hooks: [hook("done")] } },
 	{ key: "SessionEnd", value: { hooks: [hook("ended")] } },
-	{ key: "StopFailure", value: { hooks: [hook("errored")] } },
+	{ key: "StopFailure", value: { hooks: [hook("errored"), limits("failed")] } },
 	{ key: "PermissionRequest", value: { hooks: [hook("asking")] } }
 ] as $want
 | reduce $want[] as $e (.;

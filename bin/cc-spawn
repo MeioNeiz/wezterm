@@ -201,6 +201,10 @@ if [[ -z $cwd ]]; then
 	if [[ -n $listing ]]; then
 		cwd=$(jq -r --arg p "$pane" '.[] | select(.pane_id == ($p | tonumber))
 			| .cwd // "" | sub("^file://[^/]*"; "")' <<<"$listing" 2>/dev/null | head -1)
+		# a URL path: Program%20Files; every literal % arrives as %25
+		bs='\'
+		cwd=${cwd//"$bs"/"$bs$bs"}
+		cwd=$(printf '%b' "${cwd//%/"$bs"x}")
 	fi
 	[[ -n $cwd ]] || cwd=$PWD
 fi
@@ -248,14 +252,16 @@ if $worktree && ! git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
 	die "--worktree needs a git repo, and $cwd is not in one"
 fi
 
-# Explicit or by folder (its fallback while the folder's account is capped), always set: a
-# session spawned from another inherits its CLAUDE_CONFIG_DIR, which is the other account's
-# whenever the folders differ
+# Explicit or by folder (its fallback while the folder's account is capped, or for a fresh
+# session already at its warning), always set: a session spawned from another inherits its
+# CLAUDE_CONFIG_DIR, which is the other account's whenever the folders differ
 acct_load
 acct_env_args=()
 if [[ -n $ACCT_NAMES ]]; then
 	if [[ -z $account ]]; then
-		acct_start "$cwd"
+		fresh=new
+		[[ -n $fork$resume ]] && fresh=""
+		acct_start "$cwd" $fresh
 		account=$ACCT
 	fi
 	acct_env "$account" || die "no account \"$account\" in $ACCT_FILE"
