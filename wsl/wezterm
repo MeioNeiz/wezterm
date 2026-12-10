@@ -76,9 +76,10 @@ fi
 
 # wezterm.exe finds the GUI by itself only as the bare name gui-sock-<pid>, resolved against
 # its own cwd, so it never connects from here; a process the GUI started inherits its
-# WEZTERM_UNIX_SOCKET, nothing here does. So it is given: the newest live GUI's. Every call
-# gets --no-auto-start: a cli that finds no GUI starts a mux server, in session 0 too
-mapfile -t socks < <(ls -t /mnt/c/Users/*/.local/share/wezterm/gui-sock-* 2>/dev/null)
+# WEZTERM_UNIX_SOCKET, nothing here does. So it is given: the oldest live GUI's, the
+# primary (a second one quits in gui-startup). Every call gets --no-auto-start: a cli that
+# finds no GUI starts a mux server, in session 0 too
+mapfile -t socks < <(ls -tr /mnt/c/Users/*/.local/share/wezterm/gui-sock-* 2>/dev/null)
 gui=${socks[0]:-}
 if ((${#socks[@]} > 1)); then
 	# a GUI that crashed leaves its socket behind

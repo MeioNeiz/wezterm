@@ -34,6 +34,7 @@ only for a field it does not carry, and prefer `--tsv` to `--json` when you do.
 | organise panes by topic | `cc-sort` (dry), `--apply` after Jacob agrees | 0: Kev |
 | what was handed over yesterday | `cc-handovers` (`-d 0` today) | ~1-2k |
 | what a background job ended with | `cc-fleet --job <id>` | the job's last output |
+| what was open before a shutdown or restart; bring it back | `cc-restore`, then `cc-restore resume <names>\|--all` | ~60 a session |
 
 `cc-fleet --brief` also names any session past 200k tokens of context, fullest first
 (`cc-handover --new` is what to do about it; hooks/cc-context-nag.sh tells the session

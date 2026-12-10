@@ -390,6 +390,24 @@ closes the receiver. Claude answers a bash-mode command with a turn of its own, 
 one line says what it did and that nothing else is needed: without that the session
 guessed at why a source was kept, wrongly.
 
+## after a shutdown: cc-restore
+
+A restart used to bring every closed agent back as an empty zsh (Windows: a WSL-SSH pane
+shows wezterm no process, so nothing can be tagged to resume). Now the save leaves out a
+live Claude pane it could not tag (a leaf; a workspace that loses every tab keeps one bare
+shell in its home), and `cc-restore` holds the sessions instead: each save writes the
+roster for this GUI run (`fleet/restore/`, state-files.md), gui-startup marks the new run
+current and toasts how many the last one left.
+
+- `cc-restore` lists the run before this one: warm (till HH:MM) or cold, account,
+  workspace, folder, what it was doing and its last reply. `--run <id>` for an older one
+- `cc-restore resume <names|sids>|--all [--dry-run]`: a warm one is `cc-spawn --resume` on
+  its account in its workspace, told its pane and background tasks are gone; a cold one is
+  `cc-handover <sid> --new --window` (never resumed, the cache rule). One live again, or
+  whose name a live session holds, is skipped. 3s apart: the GUI choked on 8 at once
+
+The Mac still restores Claude panes armed (its panes are tagged); cc-restore lists them too.
+
 ## Kev's three: cc-sort, cc-watch, cc-handovers
 
 Local Kev (kev-mcp) answers yes/no and choice questions in under a second for no Claude

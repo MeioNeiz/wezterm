@@ -856,26 +856,57 @@ function digest.spawn_here(kind)
 	end)
 end
 
+-- bin/cc-restore: the sessions each save saw, per GUI run (GLOBAL.run_id, one per process,
+-- kept over reloads), so what a shutdown closed can be listed and resumed after it
+closed_ws.restore_bin = wezterm.home_dir .. "/.claude/bin/cc-restore"
+
+---@param args string[] after `--run <id>`
+function closed_ws.roster(args)
+	if not POSIX then
+		return
+	end
+	wezterm.GLOBAL.run_id = wezterm.GLOBAL.run_id or tostring(os.time())
+	local argv = { "/bin/sh", "-c",
+		'PATH="$HOME/.claude/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH" exec "$0" "$@"',
+		closed_ws.restore_bin, "--run", wezterm.GLOBAL.run_id }
+	for _, arg in ipairs(args) do
+		table.insert(argv, arg)
+	end
+	wezterm.background_child_process(argv)
+end
+
 local function save_all_workspaces()
+	if wezterm.GLOBAL.secondary then
+		return 0
+	end
 	local live = live_claude_panes()
+	local homes = digest.homes()
+	-- nodes whose pane holds a live Claude session (digest row), and "pane=workspace" for
+	-- every pane, for cc-restore
+	local claude_nodes, pane_ws = {}, {}
 	-- resurrect saves the process of a pane in domain "local" only, and a WSL pane is in
 	-- WSL:<distro>: without one tag_claude_panes has no Claude to resume. Nodes keep their
 	-- left/top, which find the live pane. The cwd is the session's: --resume looks only in
-	-- its project
-	local function fill_wsl_claude(window_state, mux_win)
+	-- its project. On WSL-SSH there is no process to read at all, so nothing is filled
+	local function mark_claude(window_state, mux_win, name)
 		local tabs = mux_win:tabs_with_info()
 		for i, tab_state in ipairs(window_state.tabs) do
 			local at = {}
 			for _, p in ipairs(tabs[i] and tabs[i].tab:panes_with_info() or {}) do
 				at[p.left .. "," .. p.top] = p.pane
+				table.insert(pane_ws, p.pane:pane_id() .. "=" .. name)
 			end
 			local function walk(node)
 				if node == nil then
 					return
 				end
 				local pane = at[node.left .. "," .. node.top]
-				if pane and not node.process and digest_rows()[tostring(pane:pane_id())] then
-					local ok, info = pcall(pane.get_foreground_process_info, pane)
+				if pane and digest_rows()[tostring(pane:pane_id())] then
+					claude_nodes[node] = true
+					local ok, info = false, nil
+					if is_windows and not node.process then
+						ok, info = pcall(pane.get_foreground_process_info, pane)
+					end
 					if ok and info then
 						node.alt_screen_active = true
 						node.process = { name = info.name, argv = info.argv, cwd = info.cwd,
@@ -883,11 +914,29 @@ local function save_all_workspaces()
 						node.cwd = digest.claude_cwd(pane) or node.cwd
 					end
 				end
+				-- a pane with no OSC 7 (Claude started with no shell) saves cwd "", and
+				-- restores in WSL's ~
+				if is_windows and (node.cwd == nil or node.cwd == "") then
+					node.cwd = homes[name] or (pane and digest.claude_cwd(pane)) or node.cwd
+				end
 				walk(node.right)
 				walk(node.bottom)
 			end
 			walk(tab_state.pane_tree)
 		end
+	end
+	-- A live Claude pane that could not be tagged to resume (every WSL-SSH pane: no
+	-- process to read) would restore as an empty zsh, one per closed agent. It is left out
+	-- and cc-restore offers the session instead. Leaves only, bottom-up: a pane split from
+	-- it needs it. True when node itself goes
+	local function prune(node)
+		if node.right and prune(node.right) then
+			node.right = nil
+		end
+		if node.bottom and prune(node.bottom) then
+			node.bottom = nil
+		end
+		return claude_nodes[node] and not node.claude_session and not node.right and not node.bottom
 	end
 	local saved = 0
 	local live_names = {}
@@ -910,28 +959,50 @@ local function save_all_workspaces()
 		for _, mux_win in ipairs(wezterm.mux.all_windows()) do
 			if mux_win:get_workspace() == name then
 				local window_state = resurrect.window_state.get_window_state(mux_win)
-				if is_windows then
-					fill_wsl_claude(window_state, mux_win)
-				end
+				mark_claude(window_state, mux_win, name)
 				table.insert(state.window_states, window_state)
 			end
 		end
 
 		if #state.window_states > 0 then
+			-- a workspace whose every tab went keeps one bare shell, so it still comes back
+			local bare
+			local kept_windows = {}
 			for _, window_state in ipairs(state.window_states) do
+				local kept_tabs = {}
 				for _, tab_state in ipairs(window_state.tabs) do
 					local title = tag_claude_panes(tab_state.pane_tree, live)
 					-- restored pane title is just "zsh"; pin Claude topic until it resumes
 					if title and (tab_state.title == nil or tab_state.title == "") then
 						tab_state.title = AUTO_TITLE_MARK .. title
 					end
+					if prune(tab_state.pane_tree) then
+						bare = bare or { window = window_state, tab = tab_state }
+					else
+						table.insert(kept_tabs, tab_state)
+					end
+				end
+				window_state.tabs = kept_tabs
+				if #kept_tabs > 0 then
+					table.insert(kept_windows, window_state)
 				end
 			end
+			if #kept_windows == 0 and bare then
+				local root = bare.tab.pane_tree
+				root.process, root.alt_screen_active, root.claude_session, root.text =
+					nil, nil, nil, nil
+				root.cwd = homes[name] or root.cwd
+				bare.tab.title, bare.tab.is_active = "", true
+				bare.window.tabs = { bare.tab }
+				kept_windows = { bare.window }
+			end
+			state.window_states = kept_windows
 			resurrect.state_manager.save_state(state)
 			saved = saved + 1
 			table.insert(live_names, name)
 		end
 	end
+	closed_ws.roster({ "--save", table.unpack(pane_ws) })
 
 	local file = io.open(resurrect.state_manager.save_state_dir .. "last_workspace", "w")
 	if file then
@@ -1112,13 +1183,51 @@ local function saved_workspace_names()
 	return names
 end
 
+-- Windows: a second wezterm-gui.exe started while the first is still in its gui-startup
+-- (10 Dec 22:12, launched twice at login) cannot hand its window to the first, so it
+-- became an instance of its own: a second copy of every workspace, and two save loops on
+-- one state dir. The older live GUI is primary, by its gui-sock's mtime; this one quits
+-- before it restores, saves or wipes the pane maps the primary's sessions use
+closed_ws.older_gui = [[
+me=$1
+socks=$(ls -d /mnt/c/Users/*/.local/share/wezterm/gui-sock-* 2>/dev/null)
+if [ -n "$me" ] && [ "$(printf '%s\n' "$socks" | grep -c .)" -gt 1 ]; then
+	live=$(cd / && timeout 5 /mnt/c/Windows/System32/tasklist.exe /fo csv /nh \
+		/fi "imagename eq wezterm-gui.exe" 2>/dev/null)
+	mine=9999999999
+	for s in $socks; do
+		[ "${s##*-}" = "$me" ] && mine=$(stat -c %.9Y "$s")
+	done
+	for s in $socks; do
+		p=${s##*-}
+		[ "$p" = "$me" ] && continue
+		case $live in *"\"$p\""*) ;; *) continue ;; esac
+		awk -v a="$(stat -c %.9Y "$s")" -v b="$mine" 'BEGIN { exit !(a < b) }' &&
+			echo "older $p" && exit 0
+	done
+fi
+for i in $(seq 100); do ss -ltn | grep -q ':2222 ' && exit 0; sleep 0.1; done; exit 1
+]]
+
 wezterm.on("gui-startup", function()
 	-- An ssh connect does not boot WSL as wsl.exe does, so after a Windows restart wezterm
 	-- can be up before sshd. Waits up to 10s, else restores on WSL:Ubuntu this once
 	if is_windows then
-		local ok, ready = pcall(wezterm.run_child_process, { "wsl.exe", "-d", "Ubuntu", "--exec",
-			"/bin/sh", "-c",
-			"for i in $(seq 100); do ss -ltn | grep -q ':2222 ' && exit 0; sleep 0.1; done; exit 1" })
+		local pid_ok, me = pcall(wezterm.procinfo.pid)
+		local ok, ready, out = pcall(wezterm.run_child_process, { "wsl.exe", "-d", "Ubuntu",
+			"--exec", "/bin/sh", "-c", closed_ws.older_gui, "gui-startup",
+			pid_ok and tostring(me) or "" })
+		local older = ok and out and out:match("older (%d+)")
+		if older then
+			wezterm.GLOBAL.secondary = older
+			wezterm.log_error("gui-startup: wezterm-gui " .. older .. " is already running; quitting")
+			pcall(notify, nil, "wezterm already running",
+				"This second start quit; the first (pid " .. older .. ") has every workspace. "
+					.. "If it never shows a window: taskkill /F /PID " .. older, true)
+			os.exit(0)
+			-- should exit not end the process: one plain window, no restore, no saves
+			return
+		end
 		wezterm.GLOBAL.restore_domain = (ok and ready) and WSL_DOMAIN or "WSL:Ubuntu"
 	end
 	-- pane ids restart from 0 with a new mux, so every pane-keyed file would mis-attribute
@@ -1137,6 +1246,10 @@ wezterm.on("gui-startup", function()
 			),
 		})
 	end
+
+	-- this run is current at once, so `cc-restore` offers the run before it even before the
+	-- first save; and it toasts what that run left behind
+	closed_ws.roster({ "--mark" })
 
 	local restored = 0
 	for _, name in ipairs(saved_workspace_names()) do

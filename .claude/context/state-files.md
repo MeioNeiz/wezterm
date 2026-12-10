@@ -116,6 +116,12 @@ pruned after 8 days.
   pane with a live session. `cc-roster --digest` writes it whole and renames it; wezterm.lua
   asks for one when it is over 5s old. It is how the registry reaches Lua, which cannot
   afford a jq over 38 files a second; the epoch is inside because Lua has no stat
+- **`fleet/restore/<run>.tsv`** `#<saved epoch>`, then `sid, name, account, workspace, pane,
+  cwd, cold_at, state, last reply` per roster session with a pane, `-` when absent. A run is
+  one GUI process (wezterm.lua `GLOBAL.run_id`); every workspace save rewrites its run's
+  file through `cc-restore --save`, handing it the pane -> workspace map. **`current`** the
+  running run, written at gui-startup (`--mark`) and by each save, so the newest other run
+  is what the last shutdown left. Reader: `cc-restore`. Pruned after 8 days
 - **`cache/pane-read`** `focus\t<pane|->\t<looking>`, then `pane, left_at, marked`: what
   Jacob has read. wezterm.lua writes it on focus moves (it lives in `wezterm.GLOBAL`, this is
   the mirror); cc-board and cc-toast read it. Unread: hook record done or parked with an

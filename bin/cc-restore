@@ -1,0 +1,240 @@
+#!/bin/bash
+# What a wezterm run had open, so the sessions a shutdown or restart closed can be listed
+# and brought back. A run is one GUI process (GLOBAL.run_id in wezterm.lua): every
+# workspace save rewrites its snapshot, and the newest run that is not the current one is
+# what the last shutdown left. Panes of closed agents are not restored as empty shells;
+# this is the way back to them.
+#
+#   cc-restore [--run <id>]            the run before this one: per session warm (till
+#                                      HH:MM) or cold, account, workspace, folder, last reply
+#   cc-restore resume [<name|sid>...|--all] [--dry-run] [--run <id>]
+#                                      warm: cc-spawn --resume, same account, its workspace;
+#                                      cold: cc-handover --new (never resumed). Skips one
+#                                      that is live again, or whose name a live session has
+#   cc-restore --run <id> --save [<pane>=<workspace>...]   wezterm.lua, on every save
+#   cc-restore --run <id> --mark       wezterm.lua, at gui-startup: this run is current,
+#                                      and a toast says what the run before left
+#
+# ~/.claude/fleet/restore/<run>.tsv: `#<saved epoch>`, then sid, name, account, workspace,
+# pane, cwd, cold_at, state, last reply, `-` when absent. `current` holds the run id.
+
+set -u
+export PATH="$HOME/.claude/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+readonly BIN="$HOME/.claude/bin"
+readonly DIR="$HOME/.claude/fleet/restore"
+readonly CTX_DIR="$HOME/.claude/cache/context"
+readonly CACHE_TTL=3600
+readonly US=$'\x1f'
+# shellcheck source=cc-account
+source "$BIN/cc-account" --lib
+acct_load
+
+die() {
+	echo "cc-restore: $*" >&2
+	exit 1
+}
+
+if [[ $(uname) == Darwin ]]; then
+	hhmm() { date -r "$1" +%H:%M; }
+else
+	hhmm() { date -d "@$1" +%H:%M; }
+fi
+
+# rows of cc-roster with US between fields: its detail column is often empty
+roster() { "$BIN/cc-roster" 2>/dev/null | tr '\t' "$US"; }
+
+# The account a running claude is on, from its environment: ps -E on macOS, /proc on Linux
+account_of() {
+	local pid=$1 dir=""
+	if [[ -r /proc/$pid/environ ]]; then
+		dir=$(tr '\0' '\n' <"/proc/$pid/environ" | sed -n 's/^CLAUDE_CONFIG_DIR=//p')
+	else
+		dir=$(ps -E -p "$pid" -o command= 2>/dev/null | tr ' ' '\n' |
+			sed -n 's/^CLAUDE_CONFIG_DIR=//p' | tail -1)
+	fi
+	CLAUDE_CONFIG_DIR=$dir acct_current
+	echo "${ACCT:--}"
+}
+
+# The last thing it said, one line: the newest assistant text in the transcript's tail
+last_reply() {
+	local f
+	for f in "$HOME"/.claude/projects/*/"$1".jsonl; do
+		[[ -r $f ]] || continue
+		tail -c 400000 "$f" | jq -Rnr '[inputs | fromjson? | select(.type == "assistant")
+			| .message.content[]? | select(.type == "text") | .text] | last // "-"
+			| gsub("[\t\n\r]+"; " ") | .[0:300]' 2>/dev/null
+		return
+	done
+	echo "-"
+}
+
+cold_at() {
+	local sid=$1 seen_ms=$2 exp="-"
+	[[ -r $CTX_DIR/$sid ]] && IFS=$'\t' read -r _ _ _ exp _ <"$CTX_DIR/$sid"
+	[[ $exp =~ ^[0-9]+$ ]] || exp=$((${seen_ms:-0} / 1000 + CACHE_TTL))
+	echo "$exp"
+}
+
+save() {
+	local run=$1 kv pane tmp k reply
+	shift
+	for kv; do
+		pane=${kv%%=*}
+		[[ $pane =~ ^[0-9]+$ ]] && printf -v "ws_$pane" '%s' "${kv#*=}"
+	done
+	mkdir -p "$DIR" || exit 1
+	tmp="$DIR/.$run.$$"
+	{
+		printf '#%s\n' "$(date +%s)"
+		while IFS=$US read -r sid name status _ pane cwd pid seen _; do
+			[[ $pane =~ ^[0-9]+$ && $sid =~ ^[0-9a-f-]{36}$ ]] || continue
+			k="ws_$pane"
+			reply=$(last_reply "$sid")
+			printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sid" "${name:--}" \
+				"$(account_of "$pid")" "${!k:--}" "$pane" "${cwd:--}" \
+				"$(cold_at "$sid" "$seen")" "${status:--}" "${reply:--}"
+		done < <(roster)
+	} >"$tmp" && mv -f "$tmp" "$DIR/$run.tsv"
+	rm -f "$tmp"
+	echo "$run" >"$DIR/current"
+	find "$DIR" -name '*.tsv' -mtime +8 -delete 2>/dev/null
+}
+
+# the newest snapshot that is not the current run's, or --run's
+pick_run() {
+	local want=${1:-} cur="" f
+	if [[ -n $want ]]; then
+		[[ -r $DIR/$want.tsv ]] || die "no snapshot for run $want in $DIR"
+		echo "$want"
+		return
+	fi
+	[[ -r $DIR/current ]] && read -r cur <"$DIR/current"
+	for f in $(cd "$DIR" 2>/dev/null && ls -- *.tsv 2>/dev/null | sort -rn); do
+		[[ ${f%.tsv} == "$cur" ]] && continue
+		echo "${f%.tsv}"
+		return
+	done
+}
+
+# sids and names live now, as variables, for the "live again" test
+load_live() {
+	local sid name
+	while IFS=$US read -r sid name _; do
+		printf -v "live_${sid//-/_}" 1
+		[[ -n $name ]] && printf -v "name_${name//[^A-Za-z0-9_]/_}" 1
+	done < <(roster)
+}
+
+# "live", "taken" (a live session has its name: a successor picked it up), or empty
+liveness() {
+	local s="live_${1//-/_}" n="name_${2//[^A-Za-z0-9_]/_}"
+	if [[ -n ${!s:-} ]]; then
+		echo live
+	elif [[ $2 != - && -n ${!n:-} ]]; then
+		echo taken
+	fi
+}
+
+list() {
+	local run saved now sid name acct ws pane cwd cold state reply live warmth
+	run=$(pick_run "${1:-}")
+	[[ -n $run ]] || {
+		echo "no earlier wezterm run saved in $DIR"
+		return 0
+	}
+	load_live
+	now=$(date +%s)
+	read -r saved <"$DIR/$run.tsv"
+	saved=${saved#\#}
+	echo "wezterm run $run, last saved $(hhmm "$saved"): $(($(wc -l <"$DIR/$run.tsv") - 1)) sessions"
+	while IFS=$'\t' read -r sid name acct ws pane cwd cold state reply; do
+		[[ $sid == \#* ]] && continue
+		live=$(liveness "$sid" "$name")
+		if [[ -n $live ]]; then
+			warmth="($live)"
+		elif ((now < cold)); then
+			warmth="warm till $(hhmm "$cold")"
+		else
+			warmth="cold"
+		fi
+		echo "$name | $warmth | $acct | ws $ws | ${cwd/#$HOME/~} | was $state"
+		echo "    $reply"
+	done <"$DIR/$run.tsv"
+}
+
+resume() {
+	local all=false dry="" run="" want=" " sid name acct ws pane cwd cold state reply
+	local saved now live opts n=0
+	while (($#)); do
+		case $1 in
+		--all) all=true ;;
+		--dry-run) dry=--dry-run ;;
+		--run) shift; run=${1:-} ;;
+		-*) die "resume: unknown option $1" ;;
+		*) want+="$1 " ;;
+		esac
+		shift
+	done
+	$all || [[ $want != " " ]] || die "resume: name the sessions, or --all"
+	run=$(pick_run "$run")
+	[[ -n $run ]] || die "no earlier wezterm run saved in $DIR"
+	load_live
+	now=$(date +%s)
+	read -r saved <"$DIR/$run.tsv"
+	saved=$(hhmm "${saved#\#}")
+	while IFS=$'\t' read -r sid name acct ws pane cwd cold state reply; do
+		[[ $sid == \#* ]] && continue
+		$all || [[ $want == *" $name "* || $want == *" $sid "* ]] || continue
+		live=$(liveness "$sid" "$name")
+		[[ -n $live ]] && {
+			echo "$name: skipped, $live"
+			continue
+		}
+		opts=()
+		[[ $ws != - && $ws != default ]] && opts+=(--workspace "$ws")
+		[[ $acct != - && $acct != default ]] && opts+=(--account "$acct")
+		((n++)) && [[ -z $dry ]] && sleep 3 # the GUI choked on 8 spawns at once
+		if ((now < cold)); then
+			echo "$name: warm, resuming"
+			"$BIN/cc-spawn" $dry --resume "$sid" --cwd "$cwd" "${opts[@]}" \
+				"wezterm closed at $saved (a shutdown or restart) and this is a resume: your pane and any background tasks are gone. Check what was in flight, then carry on." </dev/null
+		else
+			echo "$name: cold, handing over"
+			[[ $ws == - || $ws == default ]] || opts=(--window "${opts[@]}")
+			"$BIN/cc-handover" "$sid" --new $dry "${opts[@]}" \
+				--why "wezterm closed at $saved (a shutdown or restart) with this session cold" </dev/null
+		fi
+	done <"$DIR/$run.tsv"
+	((n)) || echo "nothing to resume in run $run"
+}
+
+mark() {
+	local run=$1 prev sid name cold n=0 warm=0 now
+	mkdir -p "$DIR" && echo "$run" >"$DIR/current"
+	prev=$(pick_run)
+	[[ -n $prev ]] || return 0
+	load_live
+	now=$(date +%s)
+	while IFS=$'\t' read -r sid name _ _ _ _ cold _; do
+		[[ $sid == \#* || -n $(liveness "$sid" "$name") ]] && continue
+		((n++))
+		((now < cold)) && ((warm++))
+	done <"$DIR/$prev.tsv"
+	((n)) || return 0
+	"$BIN/wz" notify --sticky -- "$n sessions closed with wezterm ($warm warm)" \
+		"cc-restore lists them; cc-restore resume --all brings them back" >/dev/null 2>&1
+}
+
+run=""
+case ${1:-} in
+--run) run=${2:-}; shift 2 ;;
+esac
+case ${1:-} in
+--save) [[ -n $run ]] || die "--save needs --run <id>"; shift; save "$run" "$@" ;;
+--mark) [[ -n $run ]] || die "--mark needs --run <id>"; mark "$run" ;;
+resume) shift; resume ${run:+--run "$run"} "$@" ;;
+-h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0" ;;
+"") list "$run" ;;
+*) die "unknown: $1 (see --help)" ;;
+esac
