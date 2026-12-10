@@ -702,6 +702,11 @@ printf 'This brief is saved at `%s`.\n' "$file" >>"$file"
 
 cwd=$LEAD_CWD
 pane=$LEAD_PANE
+# "." runs in its own pane even when no hook mapped it (a claude started without
+# WEZTERM_PANE): without one the successor lost the squeeze and the name. Only an unmapped
+# pane: a nested claude inherits its parent's, and give-name would type there
+[[ $pane == "-" && ${targets[0]} == . && -n ${WEZTERM_PANE:-} &&
+	! -e $HOME/.claude/wezterm-sessions/$WEZTERM_PANE ]] && pane=$WEZTERM_PANE
 name=$LEAD_NAME
 
 # --- doing something with it ----------------------------------------------------------

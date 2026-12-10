@@ -2,10 +2,8 @@
 # `wezterm` inside WSL: the Windows wezterm.exe, so the cc-* scripts drive the GUI the
 # same as on the Mac. setup.sh links it onto PATH on WSL only. What differs from a native
 # CLI, and is made up for here:
-# - wezterm.exe resolves --cwd against its own Windows cwd: run from / (the distro's
-#   \\wsl.localhost\<distro>), a Linux path lands in WSL's folder; relative ones are made
-#   absolute first. A drive under /mnt goes as C:\...: Windows is refused /mnt through
-#   \\wsl.localhost, so the pane dies at once; wsl.exe maps C:\ back
+# - --cwd never reaches wezterm.exe: it makes a Windows path of it, which the ssh domain
+#   drops and /mnt fails through \\wsl.localhost. A sh in the new pane does the cd
 # - the new pane runs `wsl.exe --exec`, which keeps none of the caller's environment, so
 #   claude in ~/.local/bin is not found: the caller's PATH goes in front of the command.
 #   Nothing else, since WEZTERM_PANE and WSL_INTEROP must be the new pane's own
@@ -100,23 +98,11 @@ WEZTERM_UNIX_SOCKET=$(win_path "$gui")
 export WEZTERM_UNIX_SOCKET
 [[ :$WSLENV: == *:WEZTERM_UNIX_SOCKET:* ]] || export WSLENV=${WSLENV:+$WSLENV:}WEZTERM_UNIX_SOCKET
 
-# absolute, and /mnt/c/x as C:\x
-cwd_arg() {
-	win_path "$(realpath -ms -- "$1")"
-}
-
 args=("$@")
 sub="" dashdash="" noauto=""
-# a caller in a WSL-SSH pane spawns into that domain: wsl.exe panes have no SSH_CONNECTION
-ssh=${SSH_CONNECTION:+1}
 for ((i = 1; i < ${#args[@]}; i++)); do
 	case ${args[i]} in
 	--) [[ -z $dashdash ]] && dashdash=$i ;;
-	--cwd)
-		[[ -z $dashdash && -z $ssh && -n ${args[i + 1]:-} ]] &&
-			args[i + 1]=$(cwd_arg "${args[i + 1]}")
-		;;
-	--cwd=?*) [[ -z $dashdash && -z $ssh ]] && args[i]=--cwd=$(cwd_arg "${args[i]#--cwd=}") ;;
 	--no-auto-start) [[ -z $sub ]] && noauto=1 ;;
 	-*) ;;
 	*) [[ -z $sub ]] && sub=${args[i]} ;;
@@ -128,8 +114,11 @@ if [[ $sub == spawn || $sub == split-pane ]] && [[ -n $dashdash ]] &&
 fi
 # ssh domain: wezterm.exe turns --cwd into a Windows path, which the domain drops, and a
 # command gets the pane id only as WEZTERM_REMOTE_PANE, set after ~/.zshenv ran. A sh in
-# front of the command does the cd and the export
-if [[ -n $ssh ]] && [[ $sub == spawn || $sub == split-pane ]]; then
+# front of the command does the cd and the export. Always, whoever calls: the new pane
+# takes the target pane's domain, and a caller under wsl.exe (a GUI key) has no
+# SSH_CONNECTION to tell it by. Gated on that, LEADER+H's successor started with no
+# WEZTERM_PANE, so no hook mapped it, and in ~ (10 Dec). Harmless in a wsl.exe pane
+if [[ $sub == spawn || $sub == split-pane ]]; then
 	kept=() cwd="" cmd=() past=""
 	for ((i = 0; i < ${#args[@]}; i++)); do
 		if [[ -n $past ]]; then
