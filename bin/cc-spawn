@@ -34,7 +34,8 @@ cc-spawn - start a Claude session in a new pane, with a task
                      new tab instead: four across on the big monitor, two on the laptop
   --squeeze          split anyway
   --tab | --window   a new tab right of this one, or a new window in this pane's
-                     workspace (outside wezterm: --workspace, never "default")
+                     workspace (outside wezterm: --workspace, never "default"). A
+                     workspace has one window: one it already has gets a tab instead
   --workspace <name> a new tab in that workspace's window; a new window only when the
                      workspace has none, so it is made if it does not exist
   --workspace auto   the workspace of --cwd's repo: one named after the folder, else the
@@ -372,11 +373,21 @@ if [[ -n $replace ]]; then
 fi
 
 # One window per workspace: the GUI shows every window of the active workspace at once,
-# so a second one is a second OS window over the first
+# so a second one is a second OS window over the first. --window too, when it has one.
+# A list that did not answer is not "no window": read that way, a GUI busy with resumes
+# (wzcli's 5s deadline, 10 Dec) gave meiosim a second window, and the list's order (a hash
+# map) then sent the rest there. So it is asked again with longer, and never guessed.
+# Of two windows already there: the caller's, else the one with most panes
 tab_at=(--pane-id "$pane")
-if [[ -n $workspace ]]; then
-	ws_window=$(wzcli list --format json 2>/dev/null | jq -r --arg ws "$workspace" \
-		'map(select(.workspace == $ws))[0].window_id // empty' 2>/dev/null)
+if [[ -n $window_ws ]]; then
+	ws_list=$(wzcli list --format json 2>/dev/null)
+	[[ -n $ws_list ]] || ws_list=$(WZCLI_TIMEOUT=20 wzcli list --format json 2>/dev/null)
+	[[ -n $ws_list ]] || die "wezterm did not answer, so where $window_ws's window is is unknown; nothing opened, try again"
+	ws_window=$(jq -r --arg ws "$window_ws" --arg p "${pane:-}" '
+		map(select(.workspace == $ws)) as $in
+		| ($in | map(select((.pane_id | tostring) == $p)) | .[0].window_id)
+			// ($in | group_by(.window_id) | sort_by(-length, .[0].window_id) | .[0][0].window_id)
+		// empty' <<<"$ws_list" 2>/dev/null)
 	if [[ $ws_window =~ ^[0-9]+$ ]]; then
 		where="tab"
 		tab_at=(--window-id "$ws_window")
