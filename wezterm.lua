@@ -2923,7 +2923,11 @@ do
 		return (word:lower():gsub("^%p+", ""):gsub("%p+$", ""))
 	end
 
-	---@return table<string, true> words in at least 3 labels and a quarter of them
+	-- session names are hyphenated (meiosim-coord), so a hyphen splits words too
+	local WORD = "[^%s%-]+"
+
+	---@return table<string, true> words in at least 3 labels and a quarter of them, plus
+	---the workspace's name, which also drops words it begins (meiosimengine-8d)
 	function shared_words.of(tabs)
 		local seen, labels = {}, 0
 		for _, tab in ipairs(tabs or {}) do
@@ -2932,7 +2936,7 @@ do
 				if label then
 					labels = labels + 1
 					local mine = {}
-					for word in label:gmatch("%S+") do
+					for word in label:gmatch(WORD) do
 						local c = core(word)
 						if #c >= 3 and not STOP[c] and not mine[c] then
 							mine[c] = true
@@ -2948,21 +2952,30 @@ do
 				shared[word] = true
 			end
 		end
+		local ok, ws = pcall(wezterm.mux.get_active_workspace)
+		if ok and ws and #ws >= 3 and ws ~= "default" then
+			shared_words.workspace = ws:lower()
+			shared[shared_words.workspace] = true
+		end
 		return shared
 	end
 
-	---label without the shared words; whole if nothing else would be left
+	---label without the shared words, each keeping the separator after it; whole if
+	---nothing else would be left
 	function shared_words.drop(label, shared)
 		if shared == nil or next(shared) == nil then
 			return label
 		end
+		local ws = shared_words.workspace
 		local kept = {}
-		for word in label:gmatch("%S+") do
-			if not shared[core(word)] then
-				table.insert(kept, word)
+		for word, gap in label:gmatch("(" .. WORD .. ")([%s%-]*)") do
+			local c = core(word)
+			if not (shared[c] or (ws and shared[ws] and c:sub(1, #ws) == ws)) then
+				table.insert(kept, word .. gap)
 			end
 		end
-		return #kept > 0 and table.concat(kept, " ") or label
+		local text = table.concat(kept):gsub("[%s%-]+$", "")
+		return text ~= "" and text or label
 	end
 end
 
