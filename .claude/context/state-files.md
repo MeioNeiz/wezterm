@@ -9,9 +9,10 @@ Every path here is under `~/.claude`, whichever account a session runs on: anoth
 account's folder (`~/.claude-personal`) is links back into it (cc-account), so readers
 never look anywhere else. **`~/.claude/accounts`** is the map, `<name> <folder> <email>
 <dirs>...`, out of the repo; read by cc-account, and via `--lib` by statusline.sh,
-cc-spawn and hooks/cc-limits.sh. Beside it, both out of the repo and written by hand or
+cc-spawn and hooks/cc-limits.sh. Beside it, out of the repo and written by hand or
 cc-account: **`account-overrides`** `<name> <folder> <until epoch>`, a folder lent to
-another account, expired lines ignored and dropped on the next write; and
+another account, expired lines ignored and dropped on the next write. Shared by every
+machine, the repo's `account-limits` linked by setup.sh (a real file is moved aside):
 **`account-limits`** `<name|*> <folder|*> <5h|7d> <stop> [warn]`, stop a percentage or one
 a calendar day of the window (`11,23,47,65,90`); `<name|*> <folder|*> unlock <Mon..Sun>
 <HH:MM> [stop]` lifts the 7d ones there from then to the weekly reset, but for its own stop; 5h caps hold. `<name|*> <folder|*> fallback <account>` moves a session there

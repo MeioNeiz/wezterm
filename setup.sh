@@ -57,6 +57,13 @@ if [ "$(uname)" = Linux ] && systemctl --user show-environment >/dev/null 2>&1; 
 	systemctl --user daemon-reload
 	systemctl --user enable --now -q wezterm-pull.timer
 fi
+# Caps are shared by every machine. A machine's own copy predates that: kept beside it
+lim="$HOME/.claude/account-limits"
+if [ -f "$lim" ] && [ ! -L "$lim" ]; then
+	mv "$lim" "$lim.local-$(date +%Y%m%d)"
+	echo "moved $lim to $lim.local-$(date +%Y%m%d): the repo's account-limits replaces it"
+fi
+link "$repo/account-limits" "$lim"
 # Every other account's config folder is links back into ~/.claude (cc-account); new
 # entries Claude has made there since are linked on each run. Nothing without
 # ~/.claude/accounts
