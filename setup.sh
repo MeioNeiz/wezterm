@@ -46,7 +46,8 @@ if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
 	link "$repo/wsl/wezterm" "$HOME/.claude/bin/wezterm"
 	link "$HOME/.claude/bin/wezterm" "$HOME/.local/bin/wezterm"
 fi
-# sync: each commit pushes itself; on systemd an hourly pull reruns this script (sync/)
+# sync: each commit pushes itself; an hourly pull (systemd, or launchd on macOS) reruns
+# this script (sync/)
 link "$repo/sync/post-commit" "$repo/.git/hooks/post-commit"
 if [ "$(uname)" = Linux ] && systemctl --user show-environment >/dev/null 2>&1; then
 	units="$HOME/.config/systemd/user"
@@ -56,6 +57,33 @@ if [ "$(uname)" = Linux ] && systemctl --user show-environment >/dev/null 2>&1; 
 	done
 	systemctl --user daemon-reload
 	systemctl --user enable --now -q wezterm-pull.timer
+fi
+# macOS: the same hourly pull from launchd, which expands no ~ and has a bare PATH
+if [ "$(uname)" = Darwin ]; then
+	agent="$HOME/Library/LaunchAgents/local.wezterm-pull.plist"
+	want=$(cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>local.wezterm-pull</string>
+	<key>ProgramArguments</key><array><string>$repo/sync/pull.sh</string></array>
+	<key>EnvironmentVariables</key><dict>
+		<key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>StartInterval</key><integer>3600</integer>
+	<key>RunAtLoad</key><true/>
+	<key>StandardErrorPath</key><string>$HOME/Library/Logs/wezterm-pull.log</string>
+</dict>
+</plist>
+PLIST
+)
+	if [ "$(cat "$agent" 2>/dev/null)" != "$want" ]; then
+		mkdir -p "${agent%/*}"
+		printf '%s\n' "$want" >"$agent"
+		launchctl bootout "gui/$(id -u)/local.wezterm-pull" 2>/dev/null || true
+		launchctl bootstrap "gui/$(id -u)" "$agent"
+	fi
 fi
 # Caps are shared by every machine. A machine's own copy predates that: kept beside it
 lim="$HOME/.claude/account-limits"
