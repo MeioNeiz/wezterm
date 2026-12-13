@@ -521,6 +521,15 @@ never bounces between two; one move per session (`cache/limits/moving-<sid>`, 15
 switch that fails stops it as before. Jacob's rule was `work * fallback personal` only
 (2026-10-29); now each falls back to the other, personal spent to 100% first, work to 90%.
 
+**Pacing the 5h window: `cc-pace [dir] [-v]`.** For a coordinator's periodic check: is
+the pool (dir's account plus its fallback, if account-limits gives one) on course to reach
+every 5h stop `PACE_EARLY` (900s) before the earliest reset? One line when not (`slow`,
+`fast` with a rough share to park, `capped`), nothing when on pace, `-v` always. Burn per
+account from `cache/pace` (its own samples, `epoch acct 5h_pct 5h_resets`, last 400 kept;
+the oldest 20-90 min back in the same window), else the window's average. A window past
+its reset counts as empty and unburnt; an account stopped on a weekly cap counts no room.
+Accounts are summed as equal-sized points: rough on purpose.
+
 **A turn that dies on the usage limit** fires StopFailure (`error: rate_limit`) and no
 prompt or tool hook, so the refusals above never see it: Claude just waits for the reset
 (readers show parked "resumes HH:MM"). `cc-limits.sh failed`, on StopFailure, checks it

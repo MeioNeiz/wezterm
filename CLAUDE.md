@@ -22,6 +22,7 @@ wezterm.lua and the hooks call the scripts by their `~/.claude/bin` paths.
 | `bin/cc-spawn`, `cc-handover` | same | starts a session cleanly; moves work to a fresh one |
 | `bin/cc-restore` | same | what a shutdown closed: lists it, resumes warm ones, hands cold ones over |
 | `bin/cc-account` | same | which claude.ai login a session runs on, by folder; switches one |
+| `bin/cc-pace` | same | coordinators: on course to spend the 5h window just before reset? |
 | `bin/cc-doctor` | same | drift between copies; new values in a Claude Code binary |
 | `bin/ccx` | same | closes what a handover came from: `--new` itself, a gather on `!ccx` |
 | `bin/cc-sort`, `cc-watch`, `cc-handovers` | same | Kev: topic sort, output watch (off), digest |

@@ -1,0 +1,116 @@
+#!/bin/bash
+# cc-pace - is the fleet on pace to spend its 5h window just before it resets?
+#
+#   cc-pace [dir] [-v]   one line when off pace, else nothing (-v: always)
+#
+# The pool is dir's account (cc-account for) plus its fallback when account-limits gives
+# one there: with `work * fallback personal` a session moves on at work's cap, so both
+# windows are spent; without it sessions stop at the cap and wait for the reset. Toggling
+# that line is the switch between the two. Target: every 5h stop in the pool reached
+# PACE_EARLY (15 min) before the earliest reset. Accounts count as equal-sized, in points.
+# Burn is per account from samples in cache/pace (this script's own, ~25 min back), else
+# the window's average so far. Made for a coordinator's periodic check: silent when on
+# pace, so it costs nothing then. An account stopped on a weekly cap has no room: give one
+# that must last the week a per-day 7d stop in account-limits (see ~/personal/meiolol's).
+
+source "$HOME/.claude/bin/cc-account" --lib
+set -u
+PACE_EARLY=${PACE_EARLY:-900}
+SAMPLES="$ACCT_HOME/cache/pace"
+dir=$PWD verbose=false
+for a; do
+	case $a in
+	-v) verbose=true ;;
+	-h | --help)
+		sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	*) dir=$(cd "$a" && pwd) || exit 1 ;;
+	esac
+done
+
+acct_load
+acct_for "$dir"
+pool=$ACCT
+acct_fallback "$ACCT" "$dir"
+[[ -n $ACCT_FALLBACK ]] && pool="$pool $ACCT_FALLBACK"
+now=$(date +%s)
+
+hhmm() { date -d "@$1" +%H:%M 2>/dev/null || date -r "$1" +%H:%M; }
+
+# the strictest 5h stop for account $1 in dir; 100 when none applies
+stop5() {
+	local a d win stop s=100
+	while read -r a d win stop _; do
+		[[ $win == 5h && $stop =~ ^[0-9]+$ ]] || continue
+		acct_covers "$a" "$d" "$1" "$dir" && ((stop < s)) && s=$stop
+	done <"$ACCT_LIM_FILE"
+	echo "$s"
+}
+
+room=0 rate=0 end=0 parts="" known=true
+for acct in $pool; do
+	acct_suffix "$acct"
+	r5=0 r5_at=0
+	f="$ACCT_HOME/cache/rate-limits$ACCT_SUFFIX"
+	[[ -r $f ]] && IFS=$'\t' read -r _ r5 r5_at _ <"$f"
+	[[ $r5 =~ ^[0-9]+$ && $r5_at =~ ^[0-9]+$ ]] || r5=0 r5_at=0
+	stop=$(stop5 "$acct")
+	acct_limits "$acct" "$dir"
+	if [[ $LIM_STOP == *" week "* ]]; then
+		parts+="${parts:+, }$acct capped on its week"
+		continue
+	fi
+	# a window past its reset starts at the next response: empty, unburnt, ending 5h on
+	if ((r5_at <= now)); then
+		room=$((room + stop))
+		((end == 0 || now + 18000 < end)) && end=$((now + 18000))
+		parts+="${parts:+, }$acct 0/$stop% not started"
+		continue
+	fi
+	printf '%s\t%s\t%s\t%s\n' "$now" "$acct" "$r5" "$r5_at" >>"$SAMPLES"
+	((stop > r5)) && room=$((room + stop - r5))
+	((end == 0 || r5_at < end)) && end=$r5_at
+	parts+="${parts:+, }$acct $r5/$stop% to $(hhmm "$r5_at")"
+	# points per hour x100: the oldest sample 20-90 min back in this window, else the
+	# window's average since it began
+	r=$(awk -F'\t' -v a="$acct" -v at="$r5_at" -v now="$now" -v p="$r5" '
+		$2 == a && $4 == at && now - $1 >= 1200 && now - $1 <= 5400 && !t { t = $1; q = $3 }
+		END {
+			if (t) print int((p - q) * 360000 / (now - t))
+			else if (now - (at - 18000) >= 1200) print int(p * 360000 / (now - (at - 18000)))
+			else print "-"
+		}' "$SAMPLES")
+	[[ $r == - ]] && known=false || rate=$((rate + r))
+done
+tail -n 400 "$SAMPLES" >"$SAMPLES.$$" && mv "$SAMPLES.$$" "$SAMPLES"
+
+target=$((end - PACE_EARLY))
+left=$((target - now))
+say() {
+	$verbose || [[ $1 != on ]] || exit 0
+	printf '5h pace %s: %s (%s)\n' "$1" "$2" "$parts"
+}
+if ((end == 0)); then
+	say capped "every account capped on its week: nothing to pace"
+elif ((room == 0)); then
+	say capped "pool spent; resets $(hhmm "$end"): carry on stopped sessions after it"
+elif ((left <= 0)); then
+	say on "$room pts left, in the last $((PACE_EARLY / 60)) min"
+elif ! $known || ((rate == 0)); then
+	say on "$room pts left, burn not known yet"
+else
+	# need: points an hour x100 to land on target; out: when the pool runs dry at this burn
+	need=$((room * 360000 / left))
+	out=$((now + room * 360000 / rate))
+	pct=$((rate * 100 / need))
+	((pct)) || pct=1
+	detail="$room pts left, burning $((rate / 100)).$(((rate % 100) / 10))/h, need $((need / 100)).$(((need % 100) / 10))/h"
+	if ((pct > 125)); then
+		say fast "$detail: dry ~$(hhmm "$out"), park ~$((100 - 10000 / pct))% of the work"
+	elif ((pct < 75)); then
+		say slow "$detail: add ~$((10000 / pct - 100))% more work"
+	else
+		say on "$detail"
+	fi
+fi
