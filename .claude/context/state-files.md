@@ -57,7 +57,9 @@ pruned after 8 days.
     The Monitor tool's watch reaches Stop as `shell`, not `monitor` (only MCP and
     WebSocket ones say monitor). A parked `shell` also ends once the registry reads idle
     after it: the registry's `shell` status tracks exactly those tasks (seen 2026-10-05:
-    `shell` from the Stop second until the watch ended)
+    `shell` from the Stop second until the watch ended). An artifact's live-update
+    subscription (a `monitor` every publish arms, never ending) parks nothing: the hook
+    drops it (2026-12-10, handed-over sources kept open 30m)
   - **errored** exists because Stop does not fire when a turn dies on an API error.
     Detail `rate_limit` reads as parked "resumes HH:MM" in every reader while
     `cache/rate-limits` holds the first reset after the record, until 5 minutes past it:

@@ -109,12 +109,19 @@ asking)
 	;;
 done)
 	# A live entry in background_tasks: the turn ended with the session's own children
-	# running. Entries carry a status, and a finished one must not park the pane. jq,
-	# because a task's command can hold any bracket a grep would stop at.
+	# running. Entries carry a status, and a finished one must not park the pane. Nor does
+	# an artifact's live-update subscription: every publish arms one ("live updates for
+	# artifact <url> (auto-armed on publish)", type monitor) and it never ends, so each
+	# session that published read busy for PARKED_MONITOR_MAX and ccx kept its handed-over
+	# source open as long. jq, because a task's command can hold any bracket a grep would
+	# stop at.
 	if command -v jq >/dev/null 2>&1; then
 		live=$(printf '%s' "$payload" | jq -r '
 			[ .background_tasks[]? | select((.status // "running")
-				| test("^(completed|done|failed|killed|stopped|cancell?ed|errored)$") | not) ]
+				| test("^(completed|done|failed|killed|stopped|cancell?ed|errored)$") | not)
+				| select(.type == "monitor"
+					and ((.description // "") | startswith("live updates for artifact "))
+					| not) ]
 			| if length > 0 then "live:" + ((.[0].type // "") | gsub("[\t\n]"; " "))
 			  else empty end' 2>/dev/null)
 		if [ -n "$live" ]; then
