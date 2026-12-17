@@ -47,8 +47,9 @@ TICK = 10
 MIN_GAP = 20
 QUIET = 300
 # kev 4B, 2026-09-26: 10 made-up examples 10/10 at 0.45 (notify >= 0.48, ignore <= 0.31);
-# 8 held out 7/8 (a quiet rsync finish scored 0.13). Retune from asks.jsonl
-THRESHOLD = float(os.environ.get("KEV_WATCH_THRESHOLD", "0.45"))
+# 8 held out 7/8 (a quiet rsync finish scored 0.13). T-Decision, live since 2026-12-16:
+# 10/10 at 0.7 (notify >= 0.74, ignore <= 0.66). Retune from asks.jsonl
+THRESHOLD = float(os.environ.get("KEV_WATCH_THRESHOLD", "0.7"))
 NEW_MAX = 900
 # scrollback read past the screen, so a fast scroll still overlaps the last look
 SCROLLBACK = 200

@@ -402,7 +402,7 @@ every prompt and no cached pair would survive one. Good at "wrong project" (AURO
 weak at splitting one project into topics (0.57), so it never breaks a tab up.
 
 **cc-watch** polls background shell panes every 10s and asks Kev whether new output
-matters (a run ended, failed, a server came up, it wants input); p >= 0.45 toasts. **It is
+matters (a run ended, failed, a server came up, it wants input); p >= 0.7 toasts. **It is
 off**, and stays off until the repaint fix has been watched for a while: its first version
 read any in-place redraw as forty new lines, and 1953 of its 1968 asks were nvim's clock.
 Now new lines are only what follows the last look's tail, read 200 lines into scrollback so
