@@ -2996,7 +2996,7 @@ local function run_handover(window, pane_id, args)
 	end
 	local why = handover_why(stderr)
 	-- handed over already (a --keep source): to its successor rather than a second one
-	local successor = tonumber(why:match("already handed over to pane (%d+)"))
+	local successor = tonumber(why:match("already handed over to .- %(pane (%d+)%)"))
 	if successor then
 		fleet_jump(window, window:active_pane(), successor)
 		notify(window, "Already handed over", why:gsub("^cc%-handover: ", ""), true)

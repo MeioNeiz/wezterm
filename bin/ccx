@@ -227,10 +227,10 @@ claim() {
 	[[ -n $holder ]] || return 0
 	rm -f "$list.name"
 	me_name=$(printf '%s\n' "$roster" | awk -F'\t' -v p="$me" '$5 == p { print $2; exit }')
-	CLASH="; $TOOK is held by pane $holder, so this session stays ${me_name:-as it is}"
+	CLASH="; $TOOK is held by another live session, so this session stays ${me_name:-as it is}"
 	"$HOME/.claude/bin/wz" notify --quiet --pane "$me" -- "Name not taken" \
-		"${me_name:-pane $me} stays as it is: $TOOK is held by another live session \
-(pane $holder)" >/dev/null 2>&1
+		"${me_name:-pane $me} stays as it is: $TOOK is held by another live session" \
+		>/dev/null 2>&1
 	TOOK=""
 }
 

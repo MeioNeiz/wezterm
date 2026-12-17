@@ -539,7 +539,7 @@ cmd_go() {
 	if [[ -n $target_ws && -n $here && $here != - && $target_ws != "$here" ]]; then
 		queue_action goto "$pane" "$target_ws"
 		poke_lua "$focused"
-		echo "switching to $target_ws, pane $pane"
+		echo "switching to $target_ws, $1"
 		return
 	fi
 	wzcli activate-pane --pane-id "$pane"
@@ -638,7 +638,7 @@ cmd_join() {
 	t=$(resolve "$target") || exit 1
 	[[ $s != "$t" ]] || die "join: source and target are the same pane"
 	wzcli split-pane --pane-id "$t" --move-pane-id "$s" "$dir" >/dev/null
-	echo "moved pane $s beside $t (${dir#--})"
+	echo "moved $src beside $target (${dir#--})"
 }
 
 cmd_break() {
@@ -646,7 +646,7 @@ cmd_break() {
 	local pane
 	pane=$(resolve "$1") || exit 1
 	wzcli move-pane-to-new-tab --pane-id "$pane" >/dev/null
-	echo "pane $pane is on its own tab"
+	echo "$1 is on its own tab"
 }
 
 # Only tabs that are one row of panes, none zoomed, no board: anything stacked or zoomed was

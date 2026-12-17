@@ -864,8 +864,8 @@ switch)
 		rm -f "$SWITCH_DIR/$sid.then"
 	fi
 	switch_start_watcher
-	printf '%s moves from %s to %s at the end of a turn with %s, resumed in place (pane %s)%s\n' \
-		"$name" "$from" "$to" "nothing but servers left running in its background" "$pane" \
+	printf '%s moves from %s to %s at the end of a turn with %s, resumed in place%s\n' \
+		"$name" "$from" "$to" "nothing but servers left running in its background" \
 		"$( ((until)) && echo "; dropped at $(hhmm "$until") if it has not happened")"
 	;;
 -h | --help | help) usage ;;

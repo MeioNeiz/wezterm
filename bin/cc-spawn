@@ -60,7 +60,8 @@ cc-spawn - start a Claude session in a new pane, with a task
                      elsewhere: both would write one transcript (--replace closes it)
   --replace <pane>   start in that pane's place: split from it, close it, and start once
                      the claude in it has exited. How cc-account switch moves a session
-  --print-sid        print the new session's id after the pane id, tab-separated
+  --print-sid        print the new session's id after the pane id, then its name if it
+                     has one, tab-separated
   --name <name>      the session's name (claude --name), required for a fresh session:
                      <repo>-<topic>, e.g. meiolol-crawler. Jacob knows sessions by name
                      only. Refused when a live session holds it: Claude would let
@@ -300,7 +301,7 @@ fi
 # cc-handover never asks for a held one: its successor is <name>-next until the source goes
 if [[ -n $name && -z $resume && -z $fork ]]; then
 	holder=$(cc-roster 2>/dev/null | awk -F'\t' -v n="$name" '$2 == n { print $5; exit }')
-	[[ -n $holder ]] && die "--name $name is held by a live session (pane $holder):" \
+	[[ -n $holder ]] && die "--name $name is held by a live session:" \
 		"pick another topic, or hand that one over with cc-handover --new"
 fi
 perm=" --dangerously-skip-permissions"
@@ -415,9 +416,10 @@ if [[ $where == tab && ${tab_at[0]} == --pane-id && $new =~ ^[0-9]+$ ]]; then
 		mv -f "$tmp" "$actions/$(date +%s)-$$-$RANDOM" || rm -f "$tmp"
 fi
 if $print_sid && [[ -n $sid ]]; then
-	printf '%s\t%s\n' "$new" "$sid"
+	printf '%s\t%s%s\n' "$new" "$sid" "${name:+$'\t'$name}"
 else
 	printf '%s\n' "$new"
+	[[ -n $name ]] && echo "cc-spawn: started $name; call it that to Jacob, not by pane number" >&2
 fi
 # Last: with --replace from inside the session being replaced, this kills our own parent
 [[ -n $replace ]] && wzcli kill-pane --pane-id "$pane" >/dev/null 2>&1

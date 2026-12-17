@@ -10,6 +10,12 @@ description: See and drive the live Claude Code sessions and wezterm panes on th
 (`d5-lca-49`) are SendMessage addresses, and every tool here takes one wherever it takes
 a pane id. `.` means the calling session.
 
+**To Jacob, and in messages between sessions, a session is its name, never "pane 138".**
+He knows sessions by name, and a number goes stale: a handover moves the work to a new
+pane and keeps the name. If the name does not say what it is, add the topic and
+workspace: "`api-auth-guard` (the login fix, in the api workspace)". Use names in commands
+too; a pane id is for a pane with no session, or a name two sessions share.
+
 ## What to reach for
 
 Costs are output tokens, paid every call. **Start with `cc-fleet --brief`**; reach past it
@@ -49,7 +55,7 @@ files touched and transcript path, all of which a screen has usually scrolled pa
 `wz read` only when the question is what is *on* that screen.
 
 **No read here wakes a session**: all go via Claude's files or wezterm's screen buffer.
-Only three things touch a pane: `cc-handover --to <pane>` (pastes, unsent), `--new` and
+Only three things touch a pane: `cc-handover --to <name>` (pastes, unsent), `--new` and
 `cc-spawn` (a new pane, source untouched), and SendMessage. Never ask a session what it is
 doing when reading it is free and silent.
 
@@ -84,14 +90,14 @@ cc-handover --new --keep           # source stays open while Jacob types in it, 
                                    # only when handing over unasked: when he asks, plain --new
                                    # its later --new is refused, naming the first successor:
                                    # send Jacob there; --again only if he wants a second
-cc-handover d5-lca-48 --new --in 12     # split from pane 12, landing in that pane's tab
+cc-handover d5-lca-48 --new --in d5-lca-12   # split from that one, landing in its tab
 cc-handover d5-lca-48 --new        # a different session
 cc-handover d5-lca-08 d5-lca-65 --new   # two sessions' work continuing as one
 cc-handover .tab                   # every other live session on this tab
 cc-handover .tab --new --window    # the whole tab's work continuing in one session
 cc-handover --why 'context full' --new
 cc-handover                        # print the brief, spawn nothing
-cc-handover --to 7                 # paste into an open pane, unsent
+cc-handover --to d5-lca-07         # paste into an open session, unsent
 cc-handover d5-lca-48 --fork       # a full copy beside it, source untouched; warm only
 cc-handover --new --dry-run        # show the command, run nothing
 ```
@@ -255,7 +261,8 @@ Otherwise use `status` when you park work or are blocked on something off-machin
   takes the pane's map; it is not a fleet member and no tool here will find it.
 - Duplicate session names happen. SendMessage reaches whichever is listed first; every
   tool here refuses the name and lists the panes, and `cc-fleet --brief` flags it. Use
-  the pane id, and tell Jacob so he can `/rename` one.
+  the pane id in the command; tell Jacob which by title and workspace, so he can
+  `/rename` one.
 - **A name can move.** Claude renames a session on a collision, on `/rename`, and on a
   resume; background sessions get named after their task. Every tool here takes the old
   name too and says `cc-roster: "x" is now "y"` on stderr when you use one, so pass that
