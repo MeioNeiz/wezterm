@@ -57,6 +57,7 @@ fits() {
 }
 # $1 the fewest characters it keeps, cut from the whole title; reads lw from the fits before
 cut_title() {
+	[[ -n $title ]] || return 0
 	local room=$((width - right_w - gap - (lw - seg_w[0])))
 	((room < $1)) && room=$1
 	seg[0]="${title_colour}${title}${RESET}"
@@ -66,14 +67,33 @@ cut_title() {
 	seg_w[0]=$room
 }
 
+# The right side from its parts: $1 the context as drawn, $2 set when the engine leads it
+set_right() {
+	right="" right_w=0
+	local part w
+	for part in ${2:+engine} ${1:+context} ${peer:+peer}; do
+		[[ -n $right ]] && right+="${meta}${SEP}${RESET}" && ((right_w += ${#SEP}))
+		case $part in
+		engine) right+="${meta}${engine_short}${RESET}" w=${#engine_short} ;;
+		context) right+="${context_colour:-$meta}${1}${RESET}" w=${#1} ;;
+		peer) right+="${peer_colour}@${peer}${RESET}" w=$((${#peer} + 1)) ;;
+		esac
+		((right_w += w))
+	done
+}
+
 draw() {
 	# The right side outranks everything on the left, which gives way first in full: the
 	# metadata, the title down to 8, the notes and badge, then the title itself. Room the
 	# notes leave goes back to the title. The engine goes last of the metadata, and its
-	# model family moves right: which model a pane runs is never out of sight
+	# model family moves right: which model a pane runs is never out of sight. Only once the
+	# left is gone does the right give way, so it stays flush right: the window size, then
+	# that model family
 	# COLUMNS is the pane's width; Claude indents the line 2 and cuts it 2 short of the edge
 	gap=2
 	fitted=false
+	lead=""
+	set_right "$context"
 	if [[ $COLUMNS =~ ^[0-9]+$ ]] && ((COLUMNS > 20)) && [[ -n $right ]]; then
 		fitted=true
 		width=$((COLUMNS - 4))
@@ -82,9 +102,8 @@ draw() {
 			seg[i]=""
 		done
 		if [[ -n $i_engine ]] && ! fits; then
-			seg[i_engine]=""
-			right="${meta}${engine_short}${SEP}${RESET}${right}"
-			((right_w += ${#engine_short} + ${#SEP}))
+			seg[i_engine]="" lead=1
+			set_right "$context" $lead
 		fi
 		fits || cut_title 8
 		for ((i = ${#seg[@]} - 1; i > 0; i--)); do
@@ -95,6 +114,10 @@ draw() {
 		cut_title 4
 		fits || seg[0]=""
 		left_width
+		if ((!lw && right_w > width)); then
+			set_right "$context_short" $lead
+			((right_w > width)) && set_right "$context_short"
+		fi
 		((lw)) || gap=0
 		((lw + gap + right_w < width)) && gap=$((width - lw - right_w))
 	fi
@@ -152,7 +175,7 @@ IFS=$'\x1f' read -r transcript session dir title ctx_used ctx_size model effort 
 # line to a pane that may have been resized. So the pieces come from the last full render,
 # which runs again when the payload or the notes change, or once LINE_TTL old
 line_cache="$CACHE_DIR/$session.line"
-key="v2 $transcript $dir $title $ctx_used $ctx_size $model $effort $fast $pc_expires $pc_ttl"
+key="v3 $transcript $dir $title $ctx_used $ctx_size $model $effort $fast $pc_expires $pc_ttl"
 key+=" $pc_recache $pc_hit $rl_5h $rl_5h_at $rl_7d $rl_7d_at $rl_spend"
 # Strictly newer than the notes: -nt counts whole seconds, and a note can land in the second
 # a full render wrote the cache
@@ -161,10 +184,13 @@ if [[ -n $session && -r $line_cache && $line_cache -nt $NOTES ]]; then
 	{
 		IFS= read -r c_key
 		IFS= read -r c_at
-		IFS= read -r c_right_w
 		IFS= read -r c_drops
 		IFS= read -r c_meta
-		IFS= read -r c_right
+		IFS= read -r c_context
+		IFS= read -r c_context_short
+		IFS= read -r c_context_colour
+		IFS= read -r c_peer
+		IFS= read -r c_peer_colour
 		IFS= read -r c_title
 		IFS= read -r c_title_colour
 		IFS= read -r c_i_engine
@@ -175,7 +201,8 @@ if [[ -n $session && -r $line_cache && $line_cache -nt $NOTES ]]; then
 		done
 	} <"$line_cache"
 	if [[ $c_key == "$key" && $c_at =~ ^[0-9]+$ ]] && ((${now:-0} - c_at < LINE_TTL)); then
-		right_w=$c_right_w drops=$c_drops meta=$c_meta right=$c_right title=$c_title
+		drops=$c_drops meta=$c_meta context=$c_context context_short=$c_context_short
+		context_colour=$c_context_colour peer=$c_peer peer_colour=$c_peer_colour title=$c_title
 		title_colour=$c_title_colour i_engine=$c_i_engine engine_short=$c_engine_short
 		draw
 		exit 0
@@ -320,7 +347,7 @@ fi
 # Auto-compact is off, so nothing else warns before the window fills. Naming the
 # window size too, since a 200k session and a 1M one wear the same percentage very
 # differently.
-context=""
+context="" context_short=""
 context_colour=""
 if [[ $ctx_used =~ ^[0-9]+$ ]]; then
 	if ((${ctx_size:-0} >= 1000000)); then
@@ -331,6 +358,7 @@ if [[ $ctx_used =~ ^[0-9]+$ ]]; then
 		window="${ctx_size:-?}"
 	fi
 	context="${ctx_used}% of ${window}"
+	context_short="${ctx_used}%"
 	# By tokens, at hooks/cc-context-nag.sh's thresholds: hand over soon, then now
 	ctx_k=$((ctx_used * ${ctx_size:-0} / 100000))
 	((ctx_k >= 200)) && context_colour=$RED
@@ -379,6 +407,12 @@ if [[ -n $session && $ctx_used =~ ^[0-9]+$ ]]; then
 		IFS=$'\t' read -r o1 o2 _ o4 o5 o6 o7 s5 s5_at s7 s7_at <"$CTX_DIR/$session"
 		o_rec="$o1 $o2 $o4 $o5 $o6 $o7 $s5 $s5_at $s7 $s7_at"
 	fi
+	# A resumed session renders before its first call, with no prompt_cache. Writing "-" over
+	# the last expiry sent every reader to the resume time plus CACHE_TTL: a cold session
+	# read warm for an hour, and resuming it paid for its whole context again
+	if [[ ${pc_expires:--} == - && ${o4:-} =~ ^[0-9]+$ ]]; then
+		pc_expires=$o4 pc_ttl=$o5 pc_recache=$o6 pc_hit=$o7
+	fi
 	[[ $rl_5h\ $rl_5h_at\ $rl_7d\ $rl_7d_at != "$s5 $s5_at $s7 $s7_at" ]] && rl_fresh=1
 	n_rec="$ctx_used ${ctx_size:-0} ${pc_expires:--} ${pc_ttl:--} ${pc_recache:--} ${pc_hit:--}"
 	n_rec+=" ${rl_5h:--} ${rl_5h_at:--} ${rl_7d:--} ${rl_7d_at:--}"
@@ -424,11 +458,16 @@ fi
 # The registry holds the name SendMessage addresses, and the payload does not carry it.
 # Keyed by pid, so one jq over every file matches on the session id. Folded the way
 # cc-roster folds it: a background session is named after its task, spaces and all.
+# A name folded from the title says it twice; then only @name stays, the address. A
+# leading \x1f marks that
 peer=""
 if [[ -n $session ]]; then
-	peer=$(jq -r --arg s "$session" 'select(.sessionId == $s) | (.name // empty)
-		| ascii_downcase | sub("^\\s+"; "") | sub("\\s+$"; "") | gsub("\\s+"; "-")' \
+	peer=$(jq -r --arg s "$session" --arg t "$title" '
+		def fold: ascii_downcase | sub("^\\s+"; "") | sub("\\s+$"; "") | gsub("\\s+"; "-");
+		select(.sessionId == $s) | (.name // empty) | fold
+		| if . == ($t | fold) then "\u001f" + . else . end' \
 		"$HOME"/.claude/sessions/*.json 2>/dev/null | head -1)
+	[[ $peer == $'\x1f'* ]] && peer=${peer#$'\x1f'} title=""
 fi
 
 # The title is the pane's identity colour rather than a fixed blue. It is the first thing
@@ -447,7 +486,11 @@ add_seg() {
 	seg+=("$1")
 	seg_w+=("$2")
 }
-add_seg "${IDC_ANSI:-$BLUE}${title}${RESET}" "${#title}"
+if [[ -n $title ]]; then
+	add_seg "${IDC_ANSI:-$BLUE}${title}${RESET}" "${#title}"
+else
+	add_seg "" 0
+fi
 # Straight after the title, so it is the last to give way: Jacob wakes it or nobody does
 $note_hold && add_seg "${BADGE_ODD} on hold ${RESET}" 9
 [[ -n $note_progress ]] && add_seg "${YELLOW}${note_progress}${RESET}" "${#note_progress}"
@@ -473,25 +516,17 @@ if [[ -n $engine ]]; then
 fi
 
 # Context and @name sit flush right, the pane's bottom-right corner: the nearest Claude
-# lets anything else draw to its own mode line, the row below
-right="" right_w=0
-if [[ -n $context ]]; then
-	right="${context_colour:-$meta}${context}${RESET}"
-	right_w=${#context}
-fi
-if [[ -n $peer ]]; then
-	[[ -n $right ]] && right+="${meta}${SEP}${RESET}" && ((right_w += ${#SEP}))
-	right+="${IDC_ANSI:-$MAUVE}@${peer}${RESET}"
-	((right_w += ${#peer} + 1))
-fi
+# lets anything else draw to its own mode line, the row below; draw puts them together
+peer_colour=${IDC_ANSI:-$MAUVE}
 title_colour=${IDC_ANSI:-$BLUE}
 drops="$i_branch $i_label $i_acct"
 
 if [[ -n $session ]]; then
 	[[ -d $CACHE_DIR ]] || mkdir -p "$CACHE_DIR" 2>/dev/null
 	{
-		printf '%s\n' "$key" "${now:-0}" "$right_w" "$drops" "$meta" "$right" "$title" \
-			"$title_colour" "$i_engine" "$engine_short"
+		printf '%s\n' "$key" "${now:-0}" "$drops" "$meta" "$context" "$context_short" \
+			"$context_colour" "$peer" "$peer_colour" "$title" "$title_colour" "$i_engine" \
+			"$engine_short"
 		for i in "${!seg[@]}"; do
 			printf '%s\x1f%s\n' "${seg_w[i]}" "${seg[i]}"
 		done

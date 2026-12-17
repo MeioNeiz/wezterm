@@ -80,7 +80,8 @@ pruned after 8 days.
 
 - **`cache/context/<sid>`** `used_pct, window_size, epoch, expires_at, ttl_s,
   recache_tokens, hit_pct, 5h_pct, 5h_resets, 7d_pct, 7d_resets`, by the statusLine on
-  every render; the rate fields are only its own memo for `cache/rate-limits`. Claude hands these to the
+  every render; the rate fields are only its own memo for `cache/rate-limits`. A render
+  with no prompt_cache (a resume before its first call) keeps the last expires_at..hit_pct. Claude hands these to the
   statusLine and nowhere else: not the registry, and a transcript has tokens but not the
   window to divide by. Readers: cc-board, cc-fleet, cc-handover, wz, wezterm.lua, kev-mcp
   stop-asks (field 1), cc-context-nag (fields 1-2: tokens = pct x window). Old files have
@@ -182,7 +183,7 @@ pruned after 8 days.
   of `sl` means the statusLine wrote it from `session_name` and it needs no transcript read.
   `cache/fleet-rows` cc-fleet's rows, 8s. `cache/jobs-seen/<id>`, `cache/job-rows`
 - **`cache/statusline/<sid>.line`** the statusLine's own: the payload key, epoch, then the
-  line's pieces before fitting (key starts `v2`; bump it when the layout changes). A 2s refreshInterval render with the same payload only
+  line's pieces before fitting (key starts `v3`; bump it when the layout changes). A 2s refreshInterval render with the same payload only
   refits them to `$COLUMNS`; 30s old or older than `fleet/notes.tsv` renders in full.
   `cache/statusline/<sid>` alone is its whole-transcript title scan
 - **`~/.cache/kev/cc-sort-pairs.json`** cc-sort's p(same topic) per pair, a day;
