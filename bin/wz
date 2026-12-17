@@ -29,6 +29,8 @@ readonly CACHE_TTL=3600
 # What LEADER+t and LEADER+T jump to, and wz toasts lists:
 # `epoch\tpane\trank\ttitle\tsid\tbody`, `-` when absent; older lines stop at title
 readonly NOTIFY_LOG="$CACHE/notify-log"
+# Epoch until which wz notify plays no sound; toasts still show
+readonly NOTIFY_MUTE="$CACHE/notify-mute"
 readonly PANE_READ="$CACHE/pane-read"
 readonly NOTIFY_KEEP=200
 # cc-handover's `epoch, src_sid, src_pane, dst_sid, dst_pane, src_seen`: a source's toasts
@@ -88,6 +90,7 @@ driving
                                       is how much it matters: the stack's order, highest
                                       on top, and LEADER+t; --compact is a one-line pill
                                       that opens on hover; --say speaks it
+  wz mute [MINUTES|off]               notify plays no sound for MINUTES (60); toasts stay
 
 <target> is a wezterm pane id, a session name, a session id, or "." for this pane.
 A name it used to have works too, and cc-roster says so on stderr when one is used.
@@ -754,6 +757,19 @@ notify_log() {
 	return 0
 }
 
+cmd_mute() {
+	local arg=${1:-60}
+	if [[ $arg == off ]]; then
+		rm -f "$NOTIFY_MUTE"
+		echo "wz notify: sound back on"
+		return
+	fi
+	[[ $arg =~ ^[0-9]+$ ]] || die "mute: minutes or off"
+	local until=$(($(date +%s) + arg * 60))
+	echo "$until" >"$NOTIFY_MUTE"
+	echo "wz notify: silent till $(date -r "$until" +%H:%M 2>/dev/null || date -d "@$until" +%H:%M)"
+}
+
 cmd_notify() {
 	local sound=true speak=false secs=20 pane="" rank="" sticky=false compact=false
 	while (($#)); do
@@ -778,6 +794,12 @@ cmd_notify() {
 	local title=$1 body=""
 	shift
 	(($#)) && body=$*
+	local until=0
+	{ read -r until <"$NOTIFY_MUTE"; } 2>/dev/null
+	if [[ $until =~ ^[0-9]+$ ]] && ((until > $(date +%s))); then
+		sound=false
+		speak=false
+	fi
 
 	local sid=""
 	[[ -n $pane ]] && { IFS= read -r sid <"$HOME/.claude/wezterm-sessions/$pane"; } 2>/dev/null
@@ -1209,6 +1231,7 @@ join) shift; cmd_join "$@" ;;
 break) shift; cmd_break "$@" ;;
 reflow) shift; cmd_reflow "$@" ;;
 notify) shift; cmd_notify "$@" ;;
+mute) shift; cmd_mute "$@" ;;
 events) shift; cmd_events "$@" ;;
 wait) shift; cmd_wait "$@" ;;
 pipe) shift; cmd_pipe "$@" ;;

@@ -126,6 +126,8 @@ pruned after 8 days.
   absent, trimmed to 200; lines before 2026-10-01 stop at title. What LEADER+t (Kev's top
   unseen) and LEADER+T (newest) jump to, skipping a pane that now holds another session,
   and what `wz toasts` lists
+- **`cache/notify-mute`** one epoch: `wz notify` plays no sound (nor `--say`) before it.
+  Written by `wz mute`, removed by `wz mute off`
 - **`cache/cc-toast/<slot>`** `<pid> <height> <sticky 0|1> <started_ms> <rank> <pane|->`,
   space-separated, rewritten when a pill opens. The slot is an id; the stack is ordered by
   the pane's kev-pick score, else rank, newer first on a tie. Past five the last in that
