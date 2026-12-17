@@ -157,7 +157,7 @@ func idleSeconds() -> Double {
 let titleFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
 let bodyFont = NSFont.systemFont(ofSize: 13, weight: .regular)
 
-// One file per slot, "<pid> <height> <sticky 0|1> <started_ms> <rank> <pane>"; O_EXCL claims
+// One file per slot, "<pid> <height> <sticky 0|1> <started_ms> <rank> <pane>"; link() claims
 // it, a dead pid frees it. The slot is only an id: each toast places itself below every live
 // one ahead of it in the order, so a closed one closes the gap and a higher one pushes in
 let slotDir = NSString(string: "~/.claude/cache/cc-toast").expandingTildeInPath
@@ -213,6 +213,20 @@ func alive(_ text: String) -> Bool {
 	return kill(pid, 0) == 0 || errno != ESRCH
 }
 
+/// Only a pid known gone frees a slot. Unreadable or unparsable is not dead: a slot claimed
+/// by an older binary sat empty between its open and write, and a toast starting in that
+/// gap unlinked it, leaving a live toast nobody stacked around
+func dead(_ path: String) -> Bool {
+	guard let text = try? String(contentsOfFile: path, encoding: .utf8),
+		let pid = Int32(text.split(separator: " ").first ?? "")
+	else {
+		let age = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate])
+			.flatMap { $0 as? Date }.map { Date().timeIntervalSince($0) } ?? 0
+		return age > 5
+	}
+	return kill(pid, 0) != 0 && errno == ESRCH
+}
+
 func liveSlots() -> [Slot] {
 	(0..<MAX_SLOTS).compactMap { n in
 		guard let text = try? String(contentsOfFile: "\(slotDir)/\(n)", encoding: .utf8),
@@ -231,18 +245,17 @@ func liveSlots() -> [Slot] {
 func claimSlot() -> Int {
 	try? FileManager.default.createDirectory(
 		atPath: slotDir, withIntermediateDirectories: true)
+	// written whole first, then linked in: link() is as exclusive as O_EXCL, and the slot
+	// never exists empty
+	let tmp = "\(slotDir)/.claim.\(mine.pid)"
+	guard (try? mine.line.write(toFile: tmp, atomically: false, encoding: .utf8)) != nil
+	else { return MAX_SLOTS - 1 }
+	defer { unlink(tmp) }
 	for _ in 0..<2 {
 		for n in 0..<MAX_SLOTS {
 			let path = "\(slotDir)/\(n)"
-			let fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
-			if fd >= 0 {
-				_ = mine.line.withCString { write(fd, $0, strlen($0)) }
-				close(fd)
-				return n
-			}
-			if !alive((try? String(contentsOfFile: path, encoding: .utf8)) ?? "") {
-				unlink(path)
-			}
+			if link(tmp, path) == 0 { return n }
+			if dead(path) { unlink(path) }
 		}
 	}
 	return MAX_SLOTS - 1  // all taken: overlap the last rather than not show
@@ -932,8 +945,13 @@ final class Toast: NSObject {
 		shownAt = Date()
 		timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [unowned self] _ in
 			if self.closing { return }
-			self.place(animated: true)
 			self.seenTicks += 1
+			// slotless, the others stack as if it were not there and it draws over them
+			if self.seenTicks % 10 == 0 && !owned() {
+				slot = claimSlot()
+				announce()
+			}
+			self.place(animated: true)
 			if lookingAt(self.o.pane) || (self.seenTicks % 5 == 0 && shouldGiveWay()) {
 				self.dismiss()
 				return
