@@ -214,6 +214,11 @@ run = 'layout floating'
 if.app-id = 'com.apple.Dictionary'
 run = 'layout floating'
 
+# Tiled, each file opened retiles the rest and every image re-zooms to its new slot
+[[on-window-detected]]
+if.app-id = 'com.apple.Preview'
+run = 'layout floating'
+
 # Tiled, Finder fills its slot and hides the window a file would be dragged onto
 [[on-window-detected]]
 if.app-id = 'com.apple.finder'
