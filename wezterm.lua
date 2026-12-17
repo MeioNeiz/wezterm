@@ -214,6 +214,65 @@ end
 -- ============================================================
 local resurrect = wezterm.plugin.require("https://github.com/MLFlexer/resurrect.wezterm")
 
+-- A pane a few columns wide hangs wezterm-gui for good: Tab::resize spins in
+-- mux::tab::adjust_x_size once both sides of a split are at 1 column and still must shrink.
+-- Showing its workspace resizes it; restoring one asks for a 1% split ("No space for
+-- split!"), so a saved sliver hung every start. Every load drops them, whatever loads it
+do
+	local MIN_COLS, MIN_ROWS = 10, 3
+
+	local function too_small(node)
+		return (node.width or MIN_COLS) < MIN_COLS or (node.height or MIN_ROWS) < MIN_ROWS
+	end
+
+	-- children first, so a sliver whose only child was a sliver is a leaf by then. One with
+	-- two real children stays: its space has nowhere sane to go
+	local function prune(node, parent, where)
+		if node.right then
+			prune(node.right, node, "right")
+		end
+		if node.bottom then
+			prune(node.bottom, node, "bottom")
+		end
+		if not parent or not too_small(node) or (node.right and node.bottom) then
+			return
+		end
+		wezterm.log_warn(string.format("resurrect: dropped a %dx%d pane in %s",
+			node.width or 0, node.height or 0, node.cwd or "?"))
+		local child = node.right or node.bottom
+		if child then
+			child.is_active = child.is_active or node.is_active
+		else
+			-- restore_tab activates the active pane unchecked: it has to land somewhere
+			parent.is_active = parent.is_active or node.is_active
+		end
+		parent[where] = child
+	end
+
+	local function prune_tabs(tabs)
+		for _, tab in ipairs(tabs or {}) do
+			if tab.pane_tree then
+				prune(tab.pane_tree)
+			end
+		end
+	end
+
+	local load_state = resurrect.state_manager.load_state
+	resurrect.state_manager.load_state = function(name, kind)
+		local state = load_state(name, kind)
+		if kind == "workspace" then
+			for _, win in ipairs(state.window_states or {}) do
+				prune_tabs(win.tabs)
+			end
+		elseif kind == "window" then
+			prune_tabs(state.tabs)
+		elseif kind == "tab" and state.pane_tree then
+			prune(state.pane_tree)
+		end
+		return state
+	end
+end
+
 local session_map_dir = wezterm.home_dir .. "/.claude/wezterm-sessions"
 -- cc-tint's paint record; only here to be wiped with the other pane-keyed state
 local painted_dir = wezterm.home_dir .. "/.claude/cache/cc-tint-painted"
@@ -292,12 +351,6 @@ local function is_claude(argv)
 	return argv ~= nil and argv[1] ~= nil and argv[1]:match("claude$") ~= nil
 end
 
--- Saved tree drops pane ids and pids; cwd + start_time identify a pane across the save.
--- Collides only for two claudes started in one cwd in the same second.
-local function process_key(cwd, start_time)
-	return tostring(cwd) .. "\0" .. tostring(start_time)
-end
-
 -- tab bar, attention counts and pickers read the same panes in the same tick
 local function memo_per_second(read)
 	local at, hits = 0, {}
@@ -330,26 +383,26 @@ local read_session_id = memo_per_second(function(pane_id)
 	end
 end)
 
----Claude session id and title for every live pane running Claude Code
-local function live_claude_panes()
-	local live = {}
-	for _, mux_win in ipairs(wezterm.mux.all_windows()) do
-		for _, mux_tab in ipairs(mux_win:tabs()) do
-			for _, pane in ipairs(mux_tab:panes()) do
-				local ok, info = pcall(pane.get_foreground_process_info, pane)
-				if ok and info and is_claude(info.argv) then
-					local id = read_session_id(pane:pane_id())
-					if id then
-						live[process_key(info.cwd, info.start_time)] = {
-							session_id = id,
-							title = pane:get_title(),
-						}
-					end
-				end
+-- The saved tree drops pane ids but keeps each pane's left and top, unique in a tab, so
+-- that is the key. cwd + start_time was, until two claudes resumed in one cwd in the same
+-- second (Enter pressed on several after a crash) and both panes saved one session id
+---Claude session id and title per position for each pane in a mux tab running Claude Code
+local function claude_panes_by_position(mux_tab)
+	local found = {}
+	for _, p in ipairs(mux_tab:panes_with_info()) do
+		local ok, info = pcall(p.pane.get_foreground_process_info, p.pane)
+		if ok and info and is_claude(info.argv) then
+			local id = read_session_id(p.pane:pane_id())
+			if id then
+				found[p.left .. "," .. p.top] = {
+					session_id = id,
+					title = p.pane:get_title(),
+					start_time = tostring(info.start_time),
+				}
 			end
 		end
 	end
-	return live
+	return found
 end
 
 -- a resumed pane's --resume id may be superseded; drop old flags before adding current
@@ -381,8 +434,10 @@ local function tag_claude_panes(node, live)
 	local title = nil
 	local proc = node.process
 	if proc and is_claude(proc.argv) then
-		local found = live[process_key(proc.cwd, proc.start_time)]
-		if found then
+		local found = live[tostring(node.left) .. "," .. tostring(node.top)]
+		-- the tree and the lookup are two reads of the tab: a pane that moved between them
+		-- is a different process at that spot
+		if found and found.start_time == tostring(proc.start_time) then
 			local argv = strip_resume_flags(proc.argv)
 			table.insert(argv, 2, "--resume")
 			table.insert(argv, 3, found.session_id)
@@ -481,7 +536,6 @@ function closed_ws.list(live)
 end
 
 local function save_all_workspaces()
-	local live = live_claude_panes()
 	local saved = 0
 	local live_names = {}
 	local is_live = {}
@@ -502,20 +556,22 @@ local function save_all_workspaces()
 		local state = { workspace = name, window_states = {} }
 		for _, mux_win in ipairs(wezterm.mux.all_windows()) do
 			if mux_win:get_workspace() == name then
-				table.insert(state.window_states, resurrect.window_state.get_window_state(mux_win))
-			end
-		end
-
-		if #state.window_states > 0 then
-			for _, window_state in ipairs(state.window_states) do
-				for _, tab_state in ipairs(window_state.tabs) do
-					local title = tag_claude_panes(tab_state.pane_tree, live)
+				local window_state = resurrect.window_state.get_window_state(mux_win)
+				-- window_state.tabs is built from tabs_with_info() in this order
+				for i, tab in ipairs(mux_win:tabs_with_info()) do
+					local tab_state = window_state.tabs[i]
+					local title = tab_state
+						and tag_claude_panes(tab_state.pane_tree, claude_panes_by_position(tab.tab))
 					-- restored pane title is just "zsh"; pin Claude topic until it resumes
 					if title and (tab_state.title == nil or tab_state.title == "") then
 						tab_state.title = AUTO_TITLE_MARK .. title
 					end
 				end
+				table.insert(state.window_states, window_state)
 			end
+		end
+
+		if #state.window_states > 0 then
 			resurrect.state_manager.save_state(state)
 			saved = saved + 1
 			table.insert(live_names, name)
@@ -748,6 +804,17 @@ wezterm.on("gui-startup", function()
 		file:close()
 		if last and last ~= "" then
 			pcall(wezterm.mux.set_active_workspace, last)
+		end
+	end
+end)
+
+-- AeroSpace floats WezTerm (aerospace.toml says why), so nothing sizes the window: fill
+-- the screen once the GUI windows exist, which they do not yet at gui-startup
+wezterm.on("gui-attached", function()
+	for _, mux_win in ipairs(wezterm.mux.all_windows()) do
+		local gui = mux_win:gui_window()
+		if gui then
+			gui:maximize()
 		end
 	end
 end)

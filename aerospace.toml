@@ -169,9 +169,13 @@ shift-right = ['join-with right', 'mode main']
 
 # Where apps open: 1 terminal, 2 browsers, 3 Teams and Outlook, 4 notes, 5 music. Runs
 # for each new window and once at startup; moving one by hand afterwards sticks
+# Floating: a tiled second WezTerm window halves the first, and wezterm 20260803 spins
+# forever in mux::tab::adjust_x_size when a tab of splits cannot shrink that far (four
+# GUI deaths on 11 Dec 2026, docs/research/session-survival-2026-12.md). wezterm.lua
+# maximises its own windows instead
 [[on-window-detected]]
 if.app-id = 'com.github.wez.wezterm'
-run = 'move-node-to-workspace --focus-follows-window 1'
+run = ['layout floating', 'move-node-to-workspace --focus-follows-window 1']
 
 [[on-window-detected]]
 if.app-id = 'com.google.Chrome'
