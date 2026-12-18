@@ -1,0 +1,40 @@
+#!/usr/bin/perl
+# Windows only, started by wezterm.lua. The GUI reads ~/.claude state through the WSL share
+# at ~3ms a file, on the thread that draws: dozens a tick stalled scrolling. This copies the
+# hot files into one, cache/share-snap, every half second, so a tick makes one share read.
+# Format: "#<pid> <tick> <ticks>\n", then per file "\x01<path under ~/.claude>\x02<bytes>".
+# Exits after LIFE seconds (the GUI cannot tell it to stop) and the GUI starts the next.
+# --next waits for the running copy to end rather than exiting: a handover with no gap.
+# Perl, not sh: one process reads every file, where sh forks a cat per file per pass
+use strict;
+use warnings;
+use Fcntl qw(:flock);
+
+my $LIFE = 1800;
+my $EVERY = 0.5;
+my @DIRS = qw(wezterm-state wezterm-sessions cache/context);
+my @FILES = qw(cache/fleet-digest fleet/notes.tsv fleet/succession);
+
+chdir "$ENV{HOME}/.claude" or exit 1;
+mkdir "cache";
+open my $lock, ">", "cache/share-snap.lock" or exit 1;
+my $wait = ($ARGV[0] // "") eq "--next";
+flock($lock, $wait ? LOCK_EX : LOCK_EX | LOCK_NB) or exit 0;
+
+my $ticks = int($LIFE / $EVERY);
+for my $tick (1 .. $ticks) {
+	my $out = "#$$ $tick $ticks\n";
+	for my $path ((map { glob "$_/*" } @DIRS), @FILES) {
+		next unless -f $path;
+		open my $in, "<", $path or next;
+		local $/;
+		my $text = <$in>;
+		close $in;
+		$out .= "\x01$path\x02" . ($text // "");
+	}
+	open my $tmp, ">", "cache/share-snap.tmp" or exit 1;
+	print $tmp $out;
+	close $tmp or exit 1;
+	rename "cache/share-snap.tmp", "cache/share-snap" or exit 1;
+	select undef, undef, undef, $EVERY;
+}

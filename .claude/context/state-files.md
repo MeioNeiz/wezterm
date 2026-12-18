@@ -116,6 +116,11 @@ pruned after 8 days.
   pane with a live session. `cc-roster --digest` writes it whole and renames it; wezterm.lua
   asks for one when it is over 5s old. It is how the registry reaches Lua, which cannot
   afford a jq over 38 files a second; the epoch is inside because Lua has no stat
+- **`cache/share-snap`** Windows only. `#<pid> <tick> <ticks>`, then per file
+  `\x01<path under ~/.claude>\x02<bytes>`: every file in wezterm-state/, wezterm-sessions/,
+  cache/context/, plus fleet-digest, notes.tsv, succession. `bin/cc-share-snap` (perl, one
+  copy by flock on `share-snap.lock`) rewrites it every 0.5s for 30 min; wezterm.lua starts
+  it and serves those paths from it while the counter moves, so up to ~1.5s stale
 - **`fleet/restore/<run>.tsv`** `#<saved epoch>`, then `sid, name, account, workspace, pane,
   cwd, cold_at, state, last reply` per roster session with a pane, `-` when absent. A run is
   one GUI process (wezterm.lua `GLOBAL.run_id`); every workspace save rewrites its run's
@@ -146,7 +151,10 @@ pruned after 8 days.
   under `~/Library/Application Support/wezterm/plugins/`) one name a line. The manifest is
   what gui-startup restores, rewritten each save; a name on it that a save finds gone is
   prepended to the closed list (max 20), which LEADER+w offers back. `state/workspace/
-  <ws>.json` is never deleted, so the files decide what returns, not the dir
+  <ws>.json` is never deleted, so the files decide what returns, not the dir. Saves go
+  to `<ws>.json.tmp`, then renamed in with the last good one kept as `.json.bak`; a load
+  takes the first of json, tmp, bak that parses. A workspace with none comes back as one
+  shell in its home (`workspace_homes`)
 - **`fleet/actions.d/`** the shell -> Lua queue, one file per action, written aside and
   renamed in; Lua drains by name every 0.1s. `jump\t<pane>` is a toast click, run
   in-process like LEADER+t; `goto` is wz go; `tabbeside\t<new pane>\t<anchor pane>` is

@@ -41,6 +41,10 @@ State it reads (the digest, hook records, context, rate limits, pane-read, actio
   that, a path read before comes from its last copy, so under WSL load a file can read
   stale. Writes, `os.remove` and `os.rename` drop the copy. Unbudgeted, a loaded WSL made
   one status tick take 49s and the GUI died (30 Nov)
+- Windows: the hot state files come from one snapshot, `cache/share-snap`
+  (state-files.md), not a read each. A new per-pane file read on the tick goes in its
+  lists, in `snap` and in bin/cc-share-snap, or it costs ~3ms a pane a second on the
+  thread that draws
 - Windows sees `wsl.exe`, not claude, as a WSL pane's process: find Claude through the
   digest or the session map, not `is_claude`
 - Shell-outs run under launchd's bare PATH: prefix `PATH="$HOME/.claude/bin:$HOME/.local/

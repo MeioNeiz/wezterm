@@ -171,6 +171,80 @@ if is_windows then
 		return file
 	end
 
+	-- The hot state (hook records, session map, context, digest, notes) comes from one file
+	-- bin/cc-share-snap rewrites every 0.5s: one share read a second, not one per pane per
+	-- file. Even within budget those reads stalled scrolling (50ms bursts, 9 Dec). Trusted
+	-- while its counter moves; a dead writer goes back to the reads below, as does a path
+	-- this GUI wrote or removed until a snapshot taken after that has arrived
+	local snap = {
+		root = "/home/jmu/.claude/",
+		dirs = { ["wezterm-state"] = true, ["wezterm-sessions"] = true,
+			["cache/context"] = true },
+		files = { ["cache/fleet-digest"] = true, ["fleet/notes.tsv"] = true,
+			["fleet/succession"] = true },
+		writer = "/home/jmu/.claude/bin/cc-share-snap",
+		read_at = 0, mark = nil, moved_at = 0, spawned_at = 0, own = {}, texts = nil,
+	}
+	snap.path = on_share(snap.root .. "cache/share-snap")
+	function snap.rel(path)
+		if path:sub(1, #snap.root) ~= snap.root then
+			return nil
+		end
+		local own = snap.own[path]
+		if own and os.time() - own < 4 then
+			return nil
+		end
+		snap.own[path] = nil
+		local rel = path:sub(#snap.root + 1)
+		local dir = rel:match("^(.+)/[^/]+$")
+		if snap.files[rel] or (dir and snap.dirs[dir]) then
+			return rel
+		end
+	end
+	function snap.refresh()
+		local now = os.time()
+		if now == snap.read_at or share_throttled() then
+			return
+		end
+		snap.read_at = now
+		local start = clock()
+		local file = open(snap.path, "r")
+		local text = file and file:read("a")
+		if file then
+			file:close()
+		end
+		share_charge(start, snap.path)
+		local mark, tick, ticks = (text or ""):match("^#(%d+ (%d+)) (%d+)\n")
+		-- a first sight proves nothing: a dead writer leaves its last snapshot behind
+		if mark and mark ~= snap.mark and snap.mark ~= nil then
+			local texts = {}
+			for rel, body in text:gmatch("\1([^\2]*)\2([^\1]*)") do
+				texts[rel] = body
+			end
+			snap.moved_at, snap.texts = now, texts
+		end
+		snap.mark = mark or snap.mark
+		local live = now - snap.moved_at <= 2
+		-- the writer exits after half an hour: its successor queues behind it
+		local ending = live and ticks ~= nil and tonumber(ticks) - tonumber(tick) < 40
+		if (not live or ending) and now - snap.spawned_at >= 30 then
+			snap.spawned_at = now
+			background(via_wsl({ snap.writer, ending and "--next" or nil }))
+		end
+	end
+	---The file's text, false when it does not exist, nil when the snapshot cannot say
+	function snap.lookup(path)
+		local rel = snap.rel(path)
+		if not rel then
+			return nil
+		end
+		snap.refresh()
+		if os.time() - snap.moved_at > 2 or not snap.texts then
+			return nil
+		end
+		return snap.texts[rel] or false
+	end
+
 	io.open = function(path, mode, ...)
 		local real = on_share(path)
 		if real == path then
@@ -178,7 +252,14 @@ if is_windows then
 		end
 		if mode ~= nil and mode ~= "r" then
 			share_cache[path] = nil
+			snap.own[path] = os.time()
 			return open(real, mode, ...)
+		end
+		local snapped = snap.lookup(path)
+		if snapped then
+			return cached_file(snapped)
+		elseif snapped == false then
+			return nil, path .. ": No such file or directory"
 		end
 		local hit = share_cache[path]
 		if hit ~= nil and share_throttled() then
@@ -210,10 +291,12 @@ if is_windows then
 	local remove, rename = os.remove, os.rename
 	os.remove = function(path)
 		share_cache[path] = nil
+		snap.own[path] = os.time()
 		return remove(path)
 	end
 	os.rename = function(from, to)
 		share_cache[from], share_cache[to] = nil, nil
+		snap.own[from], snap.own[to] = os.time(), os.time()
 		return rename(from, to)
 	end
 	local function cached_listing(key, list)
@@ -294,6 +377,11 @@ config.scrollback_lines = 50000
 -- every pane in it (2026-09-28, wezterm#2760). WebGpu is Metal here and never calls glium.
 -- Windows: WebGpu presents FIFO with 2 frames queued (~32ms of input lag, no setting for it)
 config.front_end = is_windows and "OpenGL" or "WebGpu"
+-- the PC's monitor is 143Hz and wezterm draws at most 60 frames a second by default: every
+-- scroll judders
+if is_windows then
+	config.max_fps = 144
+end
 
 -- Tab bar. fancy_tab_bar.rs caps every tab at `pixel_width / num_tabs - 1.5 cells`,
 -- unconditionally. Cap is in PIXELS, so more characters means a narrower frame font
@@ -497,6 +585,52 @@ if is_windows then
 		local state = load_state(...)
 		remap(state, wezterm.GLOBAL.restore_domain or WSL_DOMAIN)
 		return state
+	end
+end
+-- The plugin rewrote a save in place: a GUI killed mid-save (12 Dec) left four workspaces
+-- at 0 bytes and none of them restored. Now the save goes to .tmp, the last good one stays
+-- as .bak (no fsync from Lua: after a power cut only that one is surely on disk) and a load
+-- takes the first of the three that parses. Windows' rename refuses an existing target
+do
+	local file_io = require("resurrect.file_io")
+	local write_file, load_json = file_io.write_file, file_io.load_json
+	local function size(path)
+		local file = io.open(path, "r")
+		if not file then
+			return 0
+		end
+		local n = file:seek("end")
+		file:close()
+		return n or 0
+	end
+	file_io.write_file = function(path, text)
+		local tmp = path .. ".tmp"
+		local ok, err = write_file(tmp, text)
+		if not ok or size(tmp) == 0 then
+			os.remove(tmp)
+			return false, err or ("empty write: " .. tmp)
+		end
+		if size(path) > 0 then
+			os.remove(path .. ".bak")
+			os.rename(path, path .. ".bak")
+		else
+			os.remove(path)
+		end
+		local moved, why = os.rename(tmp, path)
+		return moved ~= nil, why
+	end
+	file_io.load_json = function(path)
+		local why = "no save"
+		for _, candidate in ipairs({ path, path .. ".tmp", path .. ".bak" }) do
+			if size(candidate) > 0 then
+				local ok, state = pcall(load_json, candidate)
+				if ok and type(state) == "table" then
+					return state
+				end
+				why = tostring(state)
+			end
+		end
+		error("no usable save of " .. path .. ": " .. why)
 	end
 end
 
@@ -718,6 +852,43 @@ function closed_ws.write_lines(path, lines)
 	end
 end
 
+-- Windows: WSL is a VM of its own. Its crash (9 Dec 13:30) killed every WSL pane while the
+-- GUI stayed up, and the saves after it filed the emptied workspaces as closed and wrote
+-- the one survivor over meiosim's team: the next start restored a single shell. A WSL boot
+-- id unlike the one this GUI first saw means every pane lost since went with the crash, so
+-- saves stop until wezterm restarts, whose gui-startup brings back the layout from before.
+-- "//" skips the share cache, which could hand back the old id
+function closed_ws.wsl_lost()
+	if not is_windows then
+		return false
+	end
+	if wezterm.GLOBAL.wsl_lost then
+		return true
+	end
+	local file = io.open("//wsl.localhost/Ubuntu/proc/sys/kernel/random/boot_id", "r")
+	local boot = file and file:read("*line")
+	if file then
+		file:close()
+	end
+	local known = wezterm.GLOBAL.wsl_boot
+	if not boot or boot == "" then
+		-- down: skip this save; the boot after it trips the check below
+		return known ~= nil
+	end
+	if known == nil then
+		wezterm.GLOBAL.wsl_boot = boot
+		return false
+	end
+	if boot == known then
+		return false
+	end
+	wezterm.GLOBAL.wsl_lost = os.date("%H:%M")
+	wezterm.log_error("resurrect: WSL restarted under the GUI: saves stop until wezterm restarts")
+	pcall(notify, nil, "WSL restarted",
+		"Workspace saves paused. Restart wezterm to bring back every pane from before", true)
+	return true
+end
+
 function closed_ws.has_state(name)
 	local file = io.open(resurrect.state_manager.save_state_dir .. "workspace/" .. name .. ".json", "r")
 	if file then
@@ -877,6 +1048,9 @@ end
 
 local function save_all_workspaces()
 	if wezterm.GLOBAL.secondary then
+		return 0
+	end
+	if closed_ws.wsl_lost() then
 		return 0
 	end
 	local live = live_claude_panes()
@@ -1131,16 +1305,37 @@ local function on_pane_restore(pane_tree)
 	end
 end
 
+function closed_ws.is_live(name)
+	for _, live in ipairs(wezterm.mux.get_workspace_names()) do
+		if live == name then
+			return true
+		end
+	end
+	return false
+end
+
+---A window of one shell in the workspace's home, else ~. Windows: on the domain restored
+---panes get, as sshd may not be up yet
+function closed_ws.bare_spawn(name, homes)
+	local spawn = { workspace = name, cwd = (name and homes[name]) or wezterm.home_dir }
+	if is_windows then
+		spawn.domain = { DomainName = wezterm.GLOBAL.restore_domain or WSL_DOMAIN }
+	end
+	return spawn
+end
+
 ---A closed workspace back from its last save, as gui-startup restores one; not switched to
 ---@return string|nil cwd of its first pane, for a bare shell when the restore fails
 function closed_ws.restore(name)
 	closed_ws.forget(name)
-	for _, live in ipairs(wezterm.mux.get_workspace_names()) do
-		if live == name then
-			return nil
-		end
+	if closed_ws.is_live(name) then
+		return nil
 	end
-	local state = resurrect.state_manager.load_state(name, "workspace")
+	local loaded, state = pcall(resurrect.state_manager.load_state, name, "workspace")
+	if not loaded then
+		wezterm.log_error("resurrect: could not reopen workspace " .. name .. ": " .. tostring(state))
+		return digest.homes()[name] or wezterm.home_dir
+	end
 	local first = state and state.window_states and state.window_states[1]
 	local cwd = first and first.tabs and first.tabs[1] and first.tabs[1].pane_tree.cwd
 	local ok, err = pcall(resurrect.workspace_state.restore_workspace, state, {
@@ -1229,6 +1424,10 @@ wezterm.on("gui-startup", function()
 			return
 		end
 		wezterm.GLOBAL.restore_domain = (ok and ready) and WSL_DOMAIN or "WSL:Ubuntu"
+		-- the boot the restored panes run under, before any save could see a later one
+		if ok and ready then
+			closed_ws.wsl_lost()
+		end
 	end
 	-- pane ids restart from 0 with a new mux, so every pane-keyed file would mis-attribute
 	-- (a stale paint record makes a new session avoid the old pane's colour). Needed ids
@@ -1252,6 +1451,7 @@ wezterm.on("gui-startup", function()
 	closed_ws.roster({ "--mark" })
 
 	local restored = 0
+	local homes = digest.homes()
 	for _, name in ipairs(saved_workspace_names()) do
 		-- fresh opts per workspace: restore_workspace writes window/tab/pane back into it
 		local opts = {
@@ -1264,25 +1464,35 @@ wezterm.on("gui-startup", function()
 			resurrect.workspace_state.restore_workspace(
 				resurrect.state_manager.load_state(name, "workspace"), opts)
 		end)
+		if not ok then
+			wezterm.log_error("resurrect: could not restore workspace " .. name .. ": " .. tostring(err))
+		end
+		-- an unreadable save still brings its workspace back: one shell in its home
+		if not ok and not closed_ws.is_live(name) then
+			ok = pcall(wezterm.mux.spawn_window, closed_ws.bare_spawn(name, homes))
+		end
 		if ok then
 			restored = restored + 1
-		else
-			wezterm.log_error("resurrect: could not restore workspace " .. name .. ": " .. tostring(err))
 		end
 	end
 
 	if restored == 0 then
-		wezterm.mux.spawn_window({})
+		wezterm.mux.spawn_window(closed_ws.bare_spawn(nil, homes))
 		return
 	end
 
+	-- a last workspace that did not come back would leave wezterm in an empty "default",
+	-- whose window it makes itself, in "/" on Windows
 	local file = io.open(resurrect.state_manager.save_state_dir .. "last_workspace", "r")
+	local last = file and file:read("*line")
 	if file then
-		local last = file:read("*line")
 		file:close()
-		if last and last ~= "" then
-			pcall(wezterm.mux.set_active_workspace, last)
-		end
+	end
+	if not (last and closed_ws.is_live(last)) then
+		last = wezterm.mux.get_workspace_names()[1]
+	end
+	if last then
+		pcall(wezterm.mux.set_active_workspace, last)
 	end
 end)
 
@@ -1397,6 +1607,11 @@ config.keys = {
 	-- ---- Session persistence (resurrect): Save / Restore ----
 	{ key = "S", mods = "LEADER", action = wezterm.action_callback(function(win, _)
 		local saved = save_all_workspaces()
+		if wezterm.GLOBAL.wsl_lost then
+			notify(win, "wezterm", "Not saved: WSL restarted (seen " .. wezterm.GLOBAL.wsl_lost
+				.. "). Restart wezterm to bring back the layout from before")
+			return
+		end
 		notify(win, "wezterm", "Saved " .. saved .. " workspaces")
 	end) },
 	{ key = "R", mods = "LEADER", action = wezterm.action_callback(function(win, pane)
@@ -1464,14 +1679,24 @@ config.mouse_bindings = {
 		mods = "NONE",
 		action = act.CompleteSelection("ClipboardAndPrimarySelection"),
 	},
-	{
+}
+-- mouse_reporting = true too: else Claude Code (mouse captured) gets the click and opens the
+-- link itself, which works on macOS (`open`) but not in WSL
+for _, reporting in ipairs({ false, true }) do
+	table.insert(config.mouse_bindings, {
 		event = { Up = { streak = 1, button = "Left" } },
 		mods = LINK_MODS,
+		mouse_reporting = reporting,
 		action = act.OpenLinkAtMouseCursor,
-	},
+	})
 	-- else CMD-down starts a selection and the Up never sees a link
-	{ event = { Down = { streak = 1, button = "Left" } }, mods = LINK_MODS, action = act.Nop },
-}
+	table.insert(config.mouse_bindings, {
+		event = { Down = { streak = 1, button = "Left" } },
+		mods = LINK_MODS,
+		mouse_reporting = reporting,
+		action = act.Nop,
+	})
+end
 
 -- Fast scrolling that reaches Claude Code too: fullscreen Claude Code is on the alternate
 -- screen with the mouse reported to it, so ScrollBy* moves nothing there and the wheel is
