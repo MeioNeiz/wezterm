@@ -202,8 +202,14 @@ resume() {
 		else
 			echo "$name: cold, handing over"
 			[[ $ws == - || $ws == default ]] || opts=(--window "${opts[@]}")
-			"$BIN/cc-handover" "$sid" --new $dry "${opts[@]}" \
-				--why "wezterm closed at $saved (a shutdown or restart) with this session cold" </dev/null
+			# a source no longer live is found by its transcript, under the folder
+			# cc-handover runs in, and has no name there: both come from this run's row
+			[[ $name != - && $name != "$sid" ]] && opts+=(--name "$name")
+			(
+				[[ $cwd == - ]] || cd "$cwd" || exit
+				"$BIN/cc-handover" "$sid" --new $dry "${opts[@]}" \
+					--why "wezterm closed at $saved (a shutdown or restart) with this session cold"
+			) </dev/null
 		fi
 	done <"$DIR/$run.tsv"
 	((n)) || echo "nothing to resume in run $run"

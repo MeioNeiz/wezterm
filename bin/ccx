@@ -180,7 +180,12 @@ list="$GATHERED/$me"
 [[ -s $list ]] || { echo "ccx: nothing gathered into this pane"; exit 0; }
 
 roster=$(cc-roster 2>/dev/null)
-live=" $(wzcli list --format json 2>/dev/null | jq -r '.[].pane_id' | tr '\n' ' ') "
+# No answer (wzcli's 5s deadline, a GUI stalled or reloading) is not "every pane has gone":
+# read that way it dropped every source unclosed and close_later stopped retrying
+# (meiosim-core-old, 9 Dec)
+live=$(wzcli list --format json 2>/dev/null | jq -r '.[].pane_id' 2>/dev/null | tr '\n' ' ')
+[[ -n ${live// /} ]] || { echo "ccx: wezterm did not answer; nothing closed, try again"; exit 1; }
+live=" $live "
 
 # A `shell` source may go now: its turn is over and the successor has the brief. Not
 # while a task that is not a server runs, until the grace is up
