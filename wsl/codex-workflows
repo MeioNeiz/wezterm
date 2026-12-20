@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Preview, install or remove the personal Codex workflows for this WSL fleet."""
+import argparse
+from contextlib import ExitStack
+from pathlib import Path
+import os
+import stat
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILLS = ('context-layers', 'context-review', 'diagnose', 'grill', 'josearch',
+          'retro', 'wezterm-fleet')
+START = b'<!-- wezterm-workflows -->'
+END = b'<!-- /wezterm-workflows -->'
+
+
+def require(ok, reason):
+    if not ok:
+        raise SystemExit(reason)
+
+
+def write_guide(path, before, after):
+    mode = stat.S_IMODE(path.stat().st_mode) if before is not None else 0o600
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp)/path.name
+        staged.write_bytes(after)
+        staged.chmod(mode)
+        if before is None:
+            os.link(staged, path)
+        else:
+            require(not path.is_symlink() and path.read_bytes() == before,
+                    'Personal instructions changed during installation')
+            staged.replace(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--install', action='store_true')
+    action.add_argument('--remove', action='store_true')
+    args = parser.parse_args()
+    home = Path.home()
+    skills = home/'.agents/skills'
+    codex = home/'.codex'
+    guide = codex/'AGENTS.md'
+    require(Path(os.environ.get('CODEX_HOME') or codex).resolve() == codex.resolve(),
+            'This installer targets the standard WSL Codex home')
+    for path in (skills.parent, skills, codex):
+        require(not path.is_symlink() and (not path.exists() or path.is_dir()),
+                f'Unexpected directory or symlink at {path}')
+    require(not guide.is_symlink() and (not guide.exists() or guide.is_file()),
+            f'Unexpected guide or symlink at {guide}')
+    if not args.remove:
+        override = codex/'AGENTS.override.md'
+        require(not override.exists(), f'{override} may hide personal guidance')
+
+    before = guide.read_bytes() if guide.exists() else None
+    original = before or b''
+    style = (ROOT/'fleet/working-style.md').read_bytes()
+    block = b'\n' + START + b'\n' + style + END + b'\n'
+    installed = START in original or END in original
+    if installed:
+        require(original.count(START) == original.count(END) == 1 and block in original,
+                'Managed instructions differ. Review the personal guide before changing it.')
+
+    links = [(skills/name, ROOT/'.agents/skills'/name) for name in SKILLS]
+    for path, source in links:
+        if installed:
+            require(path.is_symlink() and path.readlink() == source,
+                    f'Missing or changed skill link at {path}')
+        elif not args.remove:
+            require(not os.path.lexists(path), f'Existing skill at {path}')
+        if not args.remove:
+            require((source/'SKILL.md').is_file(), f'Missing skill at {source}')
+
+    if installed and not args.remove:
+        print('Already installed')
+        return
+    if args.remove and not installed:
+        print('Nothing installed')
+        return
+    if not args.install and not args.remove:
+        print(f'Would append to {guide}:\n{style.decode()}')
+        for path, source in links:
+            print(f'Would link {path} -> {source}')
+        return
+
+    # Publish the guide last. Undo our own link changes on a failed write.
+    after = original.replace(block, b'', 1) if args.remove else original + block
+    skills.mkdir(parents=True, exist_ok=True)
+    codex.mkdir(exist_ok=True)
+    with ExitStack() as rollback:
+        for path, source in links:
+            if args.remove:
+                path.unlink()
+                rollback.callback(path.symlink_to, source)
+            else:
+                path.symlink_to(source)
+                rollback.callback(path.unlink)
+        write_guide(guide, before, after)
+        rollback.pop_all()
+    print('Removed' if args.remove else 'Installed', len(links), 'skills and guidance')
+
+
+if __name__ == '__main__':
+    main()

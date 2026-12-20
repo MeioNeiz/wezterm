@@ -13,7 +13,7 @@ use Fcntl qw(:flock);
 my $LIFE = 1800;
 my $EVERY = 0.5;
 my @DIRS = qw(wezterm-state wezterm-sessions cache/context);
-my @FILES = qw(cache/fleet-digest fleet/notes.tsv fleet/succession);
+my @FILES = qw(cache/fleet-digest fleet/notes.tsv fleet/succession session-colours session-colours-auto);
 
 chdir "$ENV{HOME}/.claude" or exit 1;
 mkdir "cache";
@@ -24,7 +24,12 @@ flock($lock, $wait ? LOCK_EX : LOCK_EX | LOCK_NB) or exit 0;
 my $ticks = int($LIFE / $EVERY);
 for my $tick (1 .. $ticks) {
 	my $out = "#$$ $tick $ticks\n";
-	for my $path ((map { glob "$_/*" } @DIRS), @FILES) {
+	# A negative hint skips an expensive Windows directory scan on the idle timer.
+	# Never snapshot action contents. Only the GUI can claim them by rename.
+	my $pending = -e "fleet/actions" || scalar(grep { !/\.tmp|\.taken\./ } glob "fleet/actions.d/*");
+	$out .= "\x01\@poll\x02" . ($pending ? 1 : 0);
+	my @rates = grep { m{^cache/rate-limits(-[a-zA-Z0-9_]+)?$} } glob "cache/rate-limits*";
+	for my $path ((map { glob "$_/*" } @DIRS), @FILES, @rates) {
 		next unless -f $path;
 		open my $in, "<", $path or next;
 		local $/;

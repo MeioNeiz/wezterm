@@ -1,0 +1,5 @@
+Codex users on splitting planning and implementation
+https://www.reddit.com/r/codex/comments/1ymgjkw/63_is_mindboggling_in_every_aspect/
+Recorded 2026-12-19. Selected excerpts.
+I do all planning in Astra 6.3, implementation with Opus 5.5 high.
+using Opus 5.5 xHigh as orchestrator

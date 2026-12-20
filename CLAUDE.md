@@ -4,6 +4,8 @@ Only this file is always in context. `.claude/rules/` loads itself when you read
 file it covers; `.claude/context/` and `docs/` load when a task needs them
 (`docs/INDEX.md`). Anything true of one area only belongs there, not here.
 
+- Research: research/ via josearch. Check research/index.md and josearch find first.
+
 ## the map
 
 Everything is symlinked into place: **edit the file in this repo, never the link**.
@@ -14,6 +16,7 @@ wezterm.lua and the hooks call the scripts by their `~/.claude/bin` paths.
 | `wezterm.lua` | `~/.wezterm.lua` | the config: tab bar, keys, `pane_status` |
 | `aerospace.toml` | `~/.config/aerospace/` | tiling WM (macOS): ctrl-alt keys, app to workspace |
 | `karabiner/` | `~/.config/karabiner` | Option+Caps = ctrl-alt for AeroSpace; Caps alone untouched |
+| `bin/cc-codex`, `fleet/` | both bin links | WSL Codex hooks, budget and transfers, see `docs/codex.md` |
 | `bin/cc-roster` | `~/.claude/bin/` | who is alive, what state, which pane; names resolve here |
 | `bin/cc-peers`, `cc-fleet` | same | plus titles; grouped and aged, `--brief` |
 | `bin/cc-board`, `cc-colour` | same | the board (LEADER+b); the identity palette |
@@ -35,8 +38,9 @@ wezterm.lua and the hooks call the scripts by their `~/.claude/bin` paths.
 
 **Every script needs both links**, `~/.claude/bin/<name>` and `~/.local/bin/<name>`; only
 the second is on PATH and a missing one fails silently (full-path callers keep working).
-`setup.sh` makes every link, registers the hooks and installs sync (sync/: each commit
-pushes, Linux/WSL pulls hourly), rerunnable on macOS and Linux.
+`setup.sh` makes every link, registers the hooks and accepts --sync to install
+sync (each commit pushes, Linux/WSL pulls hourly). Existing sync is left in place.
+--codex-only adds Codex to an installed WSL fleet without running general setup.
 macOS and Linux run everything. Windows: only the GUI is Windows (`setup-windows.ps1`);
 the fleet, `~/.claude` and setup.sh are in WSL. wezterm.lua's Windows block makes every
 path Linux, reads files through `//wsl.localhost` and runs commands through `wsl.exe`;

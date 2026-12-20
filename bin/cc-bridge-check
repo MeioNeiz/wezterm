@@ -1,0 +1,138 @@
+#!/usr/bin/python3
+"""Check whether this shell can reach the WezTerm GUI.
+
+Run ./bin/cc-bridge-check from the checkout. It asks ~/.claude/bin/wzcli
+to list panes once, without starting a mux or printing pane details.
+The CLI timeout is 2 seconds. The wrapper has a 2.5 second overall limit.
+
+The cached roster at ~/.claude/cache/fleet-live is fresh for under 30
+seconds. Use it for discovery only. Its age never changes the exit code.
+If a sandbox lacks Windows interop, compare the result in a normal
+authorised WSL shell with the Windows GUI open.
+
+Exit codes are 0 for a live reply, 1 for a failed check and 2 for misuse.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def roster(cache):
+    # Match cc-roster's sandbox lookup. An empty fleet is a valid snapshot.
+    try:
+        age = int(time.time()) - int(cache.stat().st_mtime)
+    except FileNotFoundError:
+        return 'missing'
+    except OSError:
+        return 'unreadable'
+    if not cache.is_file() or not os.access(cache, os.R_OK):
+        return 'unreadable'
+    if age < 0:
+        return 'timestamp in the future, check the clock'
+    if age < 30:
+        return f'fresh ({age}s old), cc-roster can use it for discovery only'
+    return f'stale ({age}s old), wait for the next GUI digest and recheck'
+
+
+def in_codex_sandbox():
+    # Use the same signal as cc-roster. WSL_INTEROP can be unset even in a
+    # working SSH domain, so rely on the wrapper to diagnose interop failure.
+    try:
+        return (bool(os.environ.get('CODEX_THREAD_ID'))
+                and Path('/proc/1/comm').read_text().strip() == 'codex')
+    except OSError:
+        return False
+
+
+def probe(cli, scratch):
+    env = dict(os.environ, WZCLI_TIMEOUT='2')
+    # wsl/wezterm can update its session memo even for list. Keep any
+    # updates private, starting with the same memo as a normal invocation.
+    if env.get('WSL_DISTRO_NAME') or 'microsoft' in os.uname().release.lower():
+        memo = Path(env.get('XDG_RUNTIME_DIR') or '/tmp') / 'wezterm-interop-sessions'
+        if memo.is_file() and os.access(memo, os.R_OK):
+            shutil.copyfile(memo, Path(scratch) / memo.name)
+        env['XDG_RUNTIME_DIR'] = scratch
+
+    with subprocess.Popen([cli, 'list', '--format', 'json'], env=env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True) as proc:
+        try:
+            out, err = proc.communicate(timeout=2.5)
+        except subprocess.TimeoutExpired:
+            # The WSL wrapper can still be waiting for a pipeline. Stop the
+            # entire private process group, including any outstanding CLI.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+        return proc.returncode, out, err.lower()
+
+
+def check(cli):
+    if not os.environ.get('PATH'):
+        return 'PATH is missing. Retry in a normal WSL login shell.'
+    if not cli.is_file() or not os.access(cli, os.X_OK):
+        return 'Missing or non-executable ~/.claude/bin/wzcli. Check the fleet links.'
+    if not shutil.which('wzcli'):
+        print('wzcli is missing from PATH. Check ~/.local/bin. Using ~/.claude/bin/wzcli.')
+
+    timeout = 'WezTerm did not respond in time (2s). Check the GUI and retry in a normal WSL shell.'
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            code, out, err = probe(cli, scratch)
+    except subprocess.TimeoutExpired:
+        return timeout
+    except OSError as exc:
+        return f'Cannot run the wzcli check ({exc.strerror}). Check shell permissions.'
+
+    if code in (124, 143, -signal.SIGTERM):
+        return timeout
+    if code:
+        if b'command not found' in err:
+            return 'Missing command. Check PATH and the WSL wrapper in ~/.claude/bin.'
+        if any(s in err for s in (b'no socket in /run/wsl', b'no wsl interop',
+                                  b'utilbindvsock', b'exec format error')):
+            where = 'this Codex sandbox' if in_codex_sandbox() else 'this shell (possibly sandboxed)'
+            return f'Windows interop unavailable in {where}. Retry in a normal authorised WSL shell.'
+        if b'no wezterm-gui running' in err:
+            return 'No running WezTerm GUI found. Open WezTerm on Windows and retry.'
+        if code in (126, 127):
+            return 'Cannot run WezTerm. Check PATH, the WSL wrapper and the Windows installation.'
+        return f'wzcli failed (exit {code}). Check the GUI and retry in a normal WSL shell.'
+
+    try:
+        panes = json.loads(out)
+    except (ValueError, RecursionError):
+        panes = None
+    if not isinstance(panes, list) or not all(
+        isinstance(p, dict) and type(p.get('pane_id')) is int for p in panes
+    ):
+        return 'Invalid pane list from wzcli. Check the WezTerm installation and GUI.'
+    return None
+
+
+def main():
+    if sys.argv[1:]:
+        print('Usage: cc-bridge-check [--help]')
+        print(__doc__.strip())
+        return 0 if sys.argv[1:] in (['-h'], ['--help']) else 2
+    if not os.environ.get('HOME'):
+        print('Missing HOME. Retry in a normal WSL login shell.')
+        return 1
+    root = Path(os.environ['HOME']) / '.claude'
+    error = check(root / 'bin/wzcli')
+    print(error or 'Healthy connection. WezTerm answered wzcli list.')
+    print('Cached roster (fleet-live) is', roster(root / 'cache/fleet-live'))
+    return int(error is not None)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,7 @@
+MeioSim coordinator turn counts
+file:research/raw/fleet-turns.txt
+Recorded 2026-12-19. Aggregated event counts only.
+09 Dec 19:33-23:30 GMT | 88 turns | 63 peer | 14 scheduled | 7 user | 4 handover | 2336552 ms
+12 Dec 01:00-05:00 GMT | 41 turns | 23 peer | 18 scheduled | 0 user | 0 handover | 388106 ms
+Recurring fires 14 and 16 respectively. One-off fires 0 and 2.
+Assistant model claude-opus-5-5 in both windows.

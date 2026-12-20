@@ -6,7 +6,7 @@ set -eu
 sudo apt-get update
 # pulseaudio-utils + sound theme: wz notify's sound (paplay), through WSLg's audio
 sudo apt-get install -y zsh zsh-autosuggestions zsh-syntax-highlighting zoxide eza bat \
-	pulseaudio-utils sound-theme-freedesktop
+	pulseaudio-utils sound-theme-freedesktop jq git python3 uuid-runtime
 
 [ "$(getent passwd "$USER" | cut -d: -f7)" = /usr/bin/zsh ] ||
 	sudo chsh -s /usr/bin/zsh "$USER"

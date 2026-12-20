@@ -121,7 +121,7 @@ payload=$(cat)
 # Split on a unit separator, not a tab: tab is IFS whitespace, so bash would fold
 # the empty fields an older build leaves behind and shift every value left one.
 IFS=$'\x1f' read -r transcript session dir title ctx_used ctx_size model effort fast now \
-	pc_expires pc_ttl pc_recache pc_hit rl_5h rl_5h_at rl_7d rl_7d_at rl_spend < <(
+	pc_expires pc_ttl pc_recache pc_hit rl_5h rl_5h_at rl_7d rl_7d_at rl_spend ctx_model ctx_tokens < <(
 	printf '%s' "$payload" | jq -r '
 		def pct(f): if type == "number" then f | round else . end;
 		[ .transcript_path // "",
@@ -143,7 +143,13 @@ IFS=$'\x1f' read -r transcript session dir title ctx_used ctx_size model effort 
 		  (.rate_limits.five_hour.resets_at // "-"),
 		  (.rate_limits.seven_day.used_percentage // "-" | pct(.)),
 		  (.rate_limits.seven_day.resets_at // "-"),
-		  (.rate_limits.spend_limit // "-" | if type == "string" then . else tojson end) ]
+		  (.rate_limits.spend_limit // "-" | if type == "string" then . else tojson end),
+		  (.model.id // "-"),
+		  (.context_window as $w |
+		    if ($w | type) != "object" or ($w | has("current_usage") | not) then "-"
+		    elif $w.current_usage == null then 0
+		    else [$w.current_usage | .input_tokens, .cache_creation_input_tokens, .cache_read_input_tokens]
+		      | if all(.[]; type == "number" and . >= 0 and floor == .) then add else 0 end end) ]
 		| map(tostring | gsub("\\s+"; " ")) | join("\u001f")
 	' 2>/dev/null
 )
@@ -152,7 +158,7 @@ IFS=$'\x1f' read -r transcript session dir title ctx_used ctx_size model effort 
 # line to a pane that may have been resized. So the pieces come from the last full render,
 # which runs again when the payload or the notes change, or once LINE_TTL old
 line_cache="$CACHE_DIR/$session.line"
-key="v2 $transcript $dir $title $ctx_used $ctx_size $model $effort $fast $pc_expires $pc_ttl"
+key="v3 $ctx_model $ctx_tokens $transcript $dir $title $ctx_used $ctx_size $model $effort $fast $pc_expires $pc_ttl"
 key+=" $pc_recache $pc_hit $rl_5h $rl_5h_at $rl_7d $rl_7d_at $rl_spend"
 # Strictly newer than the notes: -nt counts whole seconds, and a note can land in the second
 # a full render wrote the cache
@@ -331,8 +337,12 @@ if [[ $ctx_used =~ ^[0-9]+$ ]]; then
 		window="${ctx_size:-?}"
 	fi
 	context="${ctx_used}% of ${window}"
+	if [[ $ctx_tokens =~ ^[1-9][0-9]*$ ]]; then
+		context="${ctx_used}% · $((ctx_tokens / 1000))k / ${window}"
+	fi
 	# By tokens, at hooks/cc-context-nag.sh's thresholds: hand over soon, then now
-	ctx_k=$((ctx_used * ${ctx_size:-0} / 100000))
+	ctx_k=0
+	[[ $ctx_tokens =~ ^[0-9]+$ ]] && ctx_k=$((ctx_tokens / 1000))
 	((ctx_k >= 200)) && context_colour=$RED
 	((ctx_k >= 80 && ctx_k < 200)) && context_colour=$YELLOW
 fi
@@ -372,22 +382,30 @@ fi
 # every few seconds, and the epoch is cache_cold_at's last resort for when it went quiet.
 rl_fresh=0
 ctx_changed=0
-if [[ -n $session && $ctx_used =~ ^[0-9]+$ ]]; then
+if [[ -n $session && ($ctx_tokens == 0 || ! $ctx_used =~ ^[0-9]+$ || ! $ctx_size =~ ^[1-9][0-9]*$) ]]; then
+	# Claude sends null or zero current_usage at compaction. Invalidate old measurements.
+	[[ ! -f $CTX_DIR/$session ]] || rm -f "$CTX_DIR/$session"
+	[[ ! -f $HOME/.claude/cache/context-nag/$session ]] || rm -f "$HOME/.claude/cache/context-nag/$session"
+elif [[ -n $session ]]; then
 	[[ -d $CTX_DIR ]] || mkdir -p "$CTX_DIR" 2>/dev/null
-	o_rec="" s5=- s5_at=- s7=- s7_at=-
+	o_rec="" old_sample=0 s5=- s5_at=- s7=- s7_at=-
 	if [[ -r $CTX_DIR/$session ]]; then
-		IFS=$'\t' read -r o1 o2 _ o4 o5 o6 o7 s5 s5_at s7 s7_at <"$CTX_DIR/$session"
-		o_rec="$o1 $o2 $o4 $o5 $o6 $o7 $s5 $s5_at $s7 $s7_at"
+		IFS=$'\t' read -r o1 o2 _ o4 o5 o6 o7 s5 s5_at s7 s7_at old_tokens old_model _ _ _ old_sample _ <"$CTX_DIR/$session"
+		o_rec="$o1 $o2 $o4 $o5 $o6 $o7 $s5 $s5_at $s7 $s7_at $old_tokens $old_model"
 	fi
 	[[ $rl_5h\ $rl_5h_at\ $rl_7d\ $rl_7d_at != "$s5 $s5_at $s7 $s7_at" ]] && rl_fresh=1
 	n_rec="$ctx_used ${ctx_size:-0} ${pc_expires:--} ${pc_ttl:--} ${pc_recache:--} ${pc_hit:--}"
-	n_rec+=" ${rl_5h:--} ${rl_5h_at:--} ${rl_7d:--} ${rl_7d_at:--}"
+	n_rec+=" ${rl_5h:--} ${rl_5h_at:--} ${rl_7d:--} ${rl_7d_at:--} $ctx_tokens $ctx_model"
+	if [[ $ctx_tokens != "$old_tokens" || $ctx_model != "$old_model" || $ctx_size != "$o2" ]]; then
+		old_sample=$now
+	fi
 	if [[ $n_rec != "$o_rec" ]]; then
 		ctx_changed=1
-		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ctx_used" "${ctx_size:-0}" \
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t0\tstatusLine\t-\t%s\n' "$ctx_used" "${ctx_size:-0}" \
 			"${now:-0}" "${pc_expires:--}" "${pc_ttl:--}" "${pc_recache:--}" "${pc_hit:--}" \
 			"${rl_5h:--}" "${rl_5h_at:--}" "${rl_7d:--}" "${rl_7d_at:--}" \
-			>"$CTX_DIR/$session" 2>/dev/null
+			"$ctx_tokens" "$ctx_model" "${old_sample:-0}" >"$CTX_DIR/$session.$$" 2>/dev/null &&
+			mv -f "$CTX_DIR/$session.$$" "$CTX_DIR/$session"
 	fi
 fi
 

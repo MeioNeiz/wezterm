@@ -7,7 +7,7 @@
 #
 #   cc-restore [--run <id>]            the run before this one: per session warm (till
 #                                      HH:MM) or cold, account, workspace, folder, last reply
-#   cc-restore resume [<name|sid>...|--all] [--dry-run] [--run <id>]
+#   cc-restore resume [<name|sid>...|--all] [--dry-run] [--retry] [--run <id>]
 #                                      warm: cc-spawn --resume, same account, its workspace;
 #                                      cold: cc-handover --new (never resumed). Skips one
 #                                      that is live again, or whose name a live session has
@@ -39,9 +39,6 @@ if [[ $(uname) == Darwin ]]; then
 else
 	hhmm() { date -d "@$1" +%H:%M; }
 fi
-
-# rows of cc-roster with US between fields: its detail column is often empty
-roster() { "$BIN/cc-roster" 2>/dev/null | tr '\t' "$US"; }
 
 # The account a running claude is on, from its environment: ps -E on macOS, /proc on Linux
 account_of() {
@@ -77,27 +74,35 @@ cold_at() {
 }
 
 save() {
-	local run=$1 kv pane tmp k reply
+	local run=$1 kv pane tmp k reply account inventory
 	shift
 	for kv; do
 		pane=${kv%%=*}
 		[[ $pane =~ ^[0-9]+$ ]] && printf -v "ws_$pane" '%s' "${kv#*=}"
 	done
 	mkdir -p "$DIR" || exit 1
+	inventory=$("$BIN/cc-roster") || die "roster unavailable, keeping previous snapshot"
 	tmp="$DIR/.$run.$$"
 	{
 		printf '#%s\n' "$(date +%s)"
 		while IFS=$US read -r sid name status _ pane cwd pid seen _; do
 			[[ $pane =~ ^[0-9]+$ && $sid =~ ^[0-9a-f-]{36}$ ]] || continue
 			k="ws_$pane"
-			reply=$(last_reply "$sid")
+			rmdir "$DIR/.resuming-$sid" 2>/dev/null || true
+			if [[ -r $HOME/.codex/fleet/records/$sid.json ]]; then
+				account=codex
+				reply=$(jq -r '(.last // "-") | gsub("[\t\r\n]+";" ") | .[0:300]' "$HOME/.codex/fleet/records/$sid.json")
+			else
+				account=$(account_of "$pid")
+				reply=$(last_reply "$sid")
+			fi
 			printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sid" "${name:--}" \
-				"$(account_of "$pid")" "${!k:--}" "$pane" "${cwd:--}" \
+				"$account" "${!k:--}" "$pane" "${cwd:--}" \
 				"$(cold_at "$sid" "$seen")" "${status:--}" "${reply:--}"
-		done < <(roster)
-	} >"$tmp" && mv -f "$tmp" "$DIR/$run.tsv"
+		done < <(printf '%s\n' "$inventory" | tr '\t' "$US")
+	} >"$tmp" && mv -f "$tmp" "$DIR/$run.tsv" || die "snapshot write failed"
 	rm -f "$tmp"
-	echo "$run" >"$DIR/current"
+	echo "$run" >"$DIR/.current.$$" && mv -f "$DIR/.current.$$" "$DIR/current"
 	find "$DIR" -name '*.tsv' -mtime +8 -delete 2>/dev/null
 }
 
@@ -119,17 +124,23 @@ pick_run() {
 
 # sids and names live now, as variables, for the "live again" test
 load_live() {
-	local sid name
+	local sid name rows
+	rows=$("$BIN/cc-roster") || die "cannot check live sessions"
 	while IFS=$US read -r sid name _; do
+		[[ $sid =~ ^[0-9a-f-]{36}$ ]] || continue
 		printf -v "live_${sid//-/_}" 1
 		[[ -n $name ]] && printf -v "name_${name//[^A-Za-z0-9_]/_}" 1
-	done < <(roster)
+	done < <(printf '%s\n' "$rows" | tr '\t' "$US")
 }
 
 # "live", "taken" (a live session has its name: a successor picked it up), or empty
 liveness() {
 	local s="live_${1//-/_}" n="name_${2//[^A-Za-z0-9_]/_}"
-	if [[ -n ${!s:-} ]]; then
+	if [[ -f $HOME/.claude/fleet/hold/$1 ]]; then
+		echo "on hold"
+	elif [[ -f $HOME/.codex/fleet/transfers/$1 ]]; then
+		echo "transfer recorded, check cc-codex status"
+	elif [[ -n ${!s:-} ]]; then
 		echo live
 	elif [[ $2 != - && -n ${!n:-} ]]; then
 		echo taken
@@ -165,10 +176,11 @@ list() {
 
 resume() {
 	local all=false dry="" run="" want=" " sid name acct ws pane cwd cold state reply
-	local saved now live opts n=0
+	local saved now live opts n=0 retry=false failed=0
 	while (($#)); do
 		case $1 in
 		--all) all=true ;;
+		--retry) retry=true ;;
 		--dry-run) dry=--dry-run ;;
 		--run) shift; run=${1:-} ;;
 		-*) die "resume: unknown option $1" ;;
@@ -177,6 +189,8 @@ resume() {
 		shift
 	done
 	$all || [[ $want != " " ]] || die "resume: name the sessions, or --all"
+	[[ -z $run || $run =~ ^[a-zA-Z0-9_-]+$ ]] || die "invalid run"
+	if $retry && $all; then die "retry only named sessions after checking the previous launch"; fi
 	run=$(pick_run "$run")
 	[[ -n $run ]] || die "no earlier wezterm run saved in $DIR"
 	load_live
@@ -186,38 +200,56 @@ resume() {
 	while IFS=$'\t' read -r sid name acct ws pane cwd cold state reply; do
 		[[ $sid == \#* ]] && continue
 		$all || [[ $want == *" $name "* || $want == *" $sid "* ]] || continue
+		[[ $sid =~ ^[0-9a-f-]{36}$ && $cold =~ ^[0-9]+$ ]] || die "invalid snapshot row"
+		((n++)) && [[ -z $dry ]] && sleep 3
+		load_live
+		now=$(date +%s)
 		live=$(liveness "$sid" "$name")
 		[[ -n $live ]] && {
 			echo "$name: skipped, $live"
 			continue
 		}
 		opts=()
-		[[ $ws != - && $ws != default ]] && opts+=(--workspace "$ws")
+		[[ $ws != - ]] && opts+=(--workspace "$ws")
 		[[ $acct != - && $acct != default ]] && opts+=(--account "$acct")
-		((n++)) && [[ -z $dry ]] && sleep 3 # the GUI choked on 8 spawns at once
+		if [[ $acct == codex ]]; then
+			[[ -f $HOME/.codex/fleet/records/$sid.json ]] || { echo "$name: missing Codex registration" >&2; failed=1; continue; }
+			opts+=(--name "$name")
+		fi
+		if [[ -z $dry ]]; then
+			$retry && rmdir "$DIR/.resuming-$sid" 2>/dev/null
+			if ! mkdir "$DIR/.resuming-$sid" 2>/dev/null; then
+				echo "$name: restore pending, verify before --retry"
+				continue
+			fi
+		fi
 		if ((now < cold)); then
 			echo "$name: warm, resuming"
 			"$BIN/cc-spawn" $dry --resume "$sid" --cwd "$cwd" "${opts[@]}" \
-				"wezterm closed at $saved (a shutdown or restart) and this is a resume: your pane and any background tasks are gone. Check what was in flight, then carry on." </dev/null
+				"wezterm closed at $saved (a shutdown or restart) and this is a resume: your pane and any background tasks are gone. Check what was in flight, then carry on." </dev/null || failed=1
 		else
 			echo "$name: cold, handing over"
-			[[ $ws == - || $ws == default ]] || opts=(--window "${opts[@]}")
+			[[ $ws == - ]] || opts=(--window "${opts[@]}")
+			if [[ $acct != codex && -f $cwd/docs/notes/.fleet-coordinator.json ]]; then
+				opts+=(--claude)
+			fi
 			# a source no longer live is found by its transcript, under the folder
 			# cc-handover runs in, and has no name there: both come from this run's row
-			[[ $name != - && $name != "$sid" ]] && opts+=(--name "$name")
+			[[ $acct != codex && $name != - && $name != "$sid" ]] && opts+=(--name "$name")
 			(
 				[[ $cwd == - ]] || cd "$cwd" || exit
 				"$BIN/cc-handover" "$sid" --new $dry "${opts[@]}" \
 					--why "wezterm closed at $saved (a shutdown or restart) with this session cold"
-			) </dev/null
+			) </dev/null || failed=1
 		fi
 	done <"$DIR/$run.tsv"
 	((n)) || echo "nothing to resume in run $run"
+	((failed == 0)) || die "check failed restores before retrying"
 }
 
 mark() {
 	local run=$1 prev sid name cold n=0 warm=0 now
-	mkdir -p "$DIR" && echo "$run" >"$DIR/current"
+	mkdir -p "$DIR" && echo "$run" >"$DIR/.current.$$" && mv -f "$DIR/.current.$$" "$DIR/current"
 	prev=$(pick_run)
 	[[ -n $prev ]] || return 0
 	load_live
@@ -236,6 +268,7 @@ run=""
 case ${1:-} in
 --run) run=${2:-}; shift 2 ;;
 esac
+[[ -z $run || $run =~ ^[a-zA-Z0-9_-]+$ ]] || die "invalid run"
 case ${1:-} in
 --save) [[ -n $run ]] || die "--save needs --run <id>"; shift; save "$run" "$@" ;;
 --mark) [[ -n $run ]] || die "--mark needs --run <id>"; mark "$run" ;;

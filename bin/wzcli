@@ -23,10 +23,26 @@ if [[ ${1:-} == kill-pane && ${WZCLI_EMPTY_OK:-} != 1 ]]; then
 			(map(select(.pane_id == $p)) | first) as $me
 			| select($me)
 			| "\(map(select(.workspace == $me.workspace)) | length) \($me.cwd | sub("^file://[^/]*"; ""))"')
-		if [[ ${in_ws:-} == 1 ]]; then
-			"$0" spawn --pane-id "$pane" ${cwd:+--cwd "$cwd"} >/dev/null || exit 1
+		[[ ${in_ws:-} =~ ^[1-9][0-9]*$ ]] || exit 1
+		if [[ $in_ws == 1 ]]; then
+			replacement=$("$0" spawn --pane-id "$pane" ${cwd:+--cwd "$cwd"}) || exit 1
+			[[ $replacement =~ ^[0-9]+$ && $replacement != "$pane" ]] || exit 1
 		fi
+	else
+		exit 1
 	fi
+fi
+
+# On WSL, list is a pipeline in the wrapper. Killing only its shell leaves
+# wezterm.exe and sed holding the caller's pipes. GNU timeout creates a
+# separate group for this query. Bound even descendants ignoring TERM.
+if [[ $OSTYPE == linux* && ${1:-} == list && -x /usr/bin/timeout ]]; then
+	deadline=${WZCLI_TIMEOUT:-5}
+	[[ $deadline =~ ^[0-9]+([.][0-9]+)?$ && $deadline == *[1-9]* ]] || exit 2
+	/usr/bin/timeout --signal=KILL "$deadline" wezterm cli --no-auto-start "$@"
+	rc=$?
+	((rc == 137)) && exit 124
+	exit "$rc"
 fi
 
 me=$$

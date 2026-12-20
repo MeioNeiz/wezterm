@@ -540,12 +540,12 @@ check_hooks() {
 	| . as $s
 	| ([$want[].value.hooks[]] | length | "n\t\(.)"),
 	  ($want[] | .key as $ev | .value as $w
-	  | ([$s.hooks[$ev][]?.hooks[]?.command | norm]) as $got
+	  | ([$s.hooks[$ev][]?.hooks[]? | select(.type == "command" and (.command | type) == "string") | .command | norm]) as $got
 	  | ($w.hooks[] | (.command | norm) as $c | select(any($got[]; . == $c) | not)
 	    | "bad\t\($ev) does not run \($c)"),
 	    (select($w | has("matcher"))
 	    | [$w.hooks[].command | norm] as $mine
-	    | $s.hooks[$ev][]? | select(any(.hooks[]?.command | norm; IN($mine[])))
+	    | $s.hooks[$ev][]? | select(any(.hooks[]? | select(.type == "command" and (.command | type) == "string") | .command | norm; IN($mine[])))
 	    | select(.matcher != $w.matcher)
 	    | "bad\t\($ev) matcher is \(.matcher // "(none)"),"
 	      + " setup.sh:'"$mline"' wants \($w.matcher)"))
@@ -573,7 +573,14 @@ check_wezterm_config() {
 		report warn "wezterm.lua: no wezterm to load it with"
 		return
 	fi
-	out=$(wezterm --config-file "$REPO/wezterm.lua" ls-fonts 2>&1 >/dev/null)
+	if ! out=$(wezterm --config-file "$REPO/wezterm.lua" ls-fonts 2>&1 >/dev/null); then
+		if [[ -n ${CODEX_THREAD_ID:-} && -r /proc/1/comm && $(</proc/1/comm) == codex && $out == *"no socket in /run/WSL"* ]]; then
+			report warn "wezterm.lua host load unavailable inside this sandbox. Check from authorised WSL."
+		else
+			report FAIL "wezterm.lua: ls-fonts failed: $out"
+		fi
+		return
+	fi
 	while IFS= read -r line; do
 		if [[ $line == *ERROR* ]]; then
 			report FAIL "wezterm.lua: does not load: ${line#*ERROR}"
@@ -668,6 +675,18 @@ cmd_doctor() {
 	[[ -n $tag ]] && report "$tag" "$rest" "${more%$'\n'}"
 
 	check_wezterm_config
+	if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+		if out=$("$REPO/bin/cc-codex" doctor 2>&1); then
+			report ok "Codex: $out"
+		else
+			report FAIL "Codex: $out"
+		fi
+		for dep in python3 jq uuidgen zsh git timeout; do
+			command -v "$dep" >/dev/null || report FAIL "WSL: missing $dep"
+		done
+		[[ $HOME == /home/jmu && ${WSL_DISTRO_NAME:-Ubuntu} == Ubuntu ]] ||
+			report warn "check the home and distro in wezterm.lua"
+	fi
 	if [[ -n $survey ]]; then
 		check_survey "$survey" "$swhere"
 	else

@@ -8,7 +8,7 @@ set -u
 wzcli() { "$HOME/.claude/bin/wzcli" "$@"; } # 5s deadline, --no-auto-start
 
 readonly FLEET="$HOME/.claude/fleet"
-readonly OUT="$FLEET/handover"
+OUT="$FLEET/handover"
 # A gather (.tab, or several sources) or any --new records its sources here, keyed by
 # the receiving pane: `pane\tsid\tname` per line. ccx reads it to close them: a gather's
 # once Jacob is satisfied, a plain --new's at once
@@ -56,6 +56,8 @@ readonly PROMPT_CACHE_TTL=3600
 usage() {
 	cat <<'USAGE'
 cc-handover - hand a session's work to a fresh one
+  --codex or --claude selects a fresh provider. Mixed transfers keep the sources.
+  cc-codex status lists reservations and acknowledgements.
 
   cc-handover [T]                    print the brief for a session (default: this one)
   cc-handover [T] --new [--right|--down|--tab|--window]
@@ -123,6 +125,7 @@ clip() {
 
 targets=()
 action=print
+provider=""
 split="--right"
 to=""
 in_pane=""
@@ -137,6 +140,8 @@ new_name=""
 while (($#)); do
 	case $1 in
 	--new) action=new ;;
+	--codex) [[ -z $provider ]] || die "select one provider"; provider=codex ;;
+	--claude) [[ -z $provider ]] || die "select one provider"; provider=claude ;;
 	--fork) action=fork ;;
 	--dry-run) dry=true ;;
 	--keep) keep=true ;;
@@ -170,9 +175,8 @@ case $turns in '' | *[!0-9]*) die "--turns needs a number" ;; esac
 row_for() {
 	local t=$1 row
 	if [[ -z $t || $t == . ]]; then
-		[[ -n ${CLAUDE_CODE_SESSION_ID:-} ]] ||
-			die "no target given and CLAUDE_CODE_SESSION_ID is unset"
-		t=$CLAUDE_CODE_SESSION_ID
+		t=${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}
+		[[ -n $t ]] || die "no session id in this shell"
 	fi
 	row=$(cc-roster --row "$t")
 	if [[ -z $row ]]; then
@@ -199,7 +203,7 @@ tab_siblings() {
 	panes=${panes//$'\n'/,}
 	out=$(cc-roster 2>/dev/null | awk -F'\t' -v list="$panes" '
 		BEGIN { n = split(list, want, ",") }
-		{ nm[$5] = $2 }
+		{ nm[$5] = $1 }
 		END {
 			for (i = 1; i <= n; i++)
 				if (want[i] != "" && want[i] in nm) print nm[want[i]]
@@ -316,7 +320,7 @@ render_session() {
 	[[ -n $CACHE_NOTE ]] && printf '%s: %s\n' "$name" "$CACHE_NOTE" >&2
 
 	scroll=""
-	if [[ $pane != "-" ]]; then
+	if [[ $pane != "-" ]] && ! $dry; then
 		scroll="${file%.md}.${name//[^A-Za-z0-9._-]/-}.scrollback.txt"
 		# Blank lines are most of a Claude pane: runs of them become one, padding goes
 		wzcli get-text --pane-id "$pane" --start-line "-$SCROLLBACK_LINES" 2>/dev/null |
@@ -458,6 +462,7 @@ keep_later() {
 			receiver_busy "$receiver" && { busy=true; break; }
 			sleep "$PREFILL_POLL"
 		done
+		$busy || exit 0
 		end=$(($(date +%s) + KEEP_TRIES * KEEP_POLL))
 		while (($(date +%s) < end)); do
 			[[ -s $GATHERED/$receiver ]] || exit 0
@@ -507,6 +512,37 @@ for t in "${targets[@]}"; do
 done
 ((${#rows[@]} > 1)) && gather=true
 
+bridge=false
+[[ $account != codex || $provider != claude ]] || die "select one provider"
+[[ $account != codex ]] || { account=""; provider=codex; }
+[[ -n $provider ]] && bridge=true
+[[ -z $account || $provider != codex ]] || die "cannot combine Codex with a Claude account"
+for row in "${rows[@]}"; do
+	source_id=${row%%$'\t'*}
+	[[ $source_id =~ ^[a-f0-9-]{36}$ ]] || die "invalid session id"
+	[[ ! -e $HOME/.codex/fleet/records/$source_id.json ]] || bridge=true
+	if [[ $action == new || $action == to ]]; then
+		[[ ! -e $HOME/.codex/fleet/transfers/$source_id ]] || die "transfer recorded, check cc-codex status"
+	fi
+done
+if [[ $action == to ]]; then
+	[[ -z $provider$account ]] || die "--to uses the receiver's existing provider"
+	to_sid=$(cc-roster --sid "$to") || die "unregistered receiver"
+	to=$to_sid
+	for row in "${rows[@]}"; do
+		[[ ${row%%$'\t'*} != "$to_sid" ]] || die "receiver is also a source"
+	done
+	[[ ! -e $HOME/.codex/fleet/records/$to_sid.json ]] || bridge=true
+fi
+if $bridge; then
+	[[ -z $account ]] || provider=claude
+	place=$split
+	case $place in tab | window) place="--$place" ;; esac
+	printf '%s\n' "${rows[@]}" | "$HOME/.claude/bin/cc-codex" transfer "$action" "$provider" "$to" \
+		"$place" "$in_pane" "$workspace" "$new_name" "$why" "$dry" "$account"
+	exit $?
+fi
+
 # --fork: no brief, nothing closes; the warm check is the whole decision
 if [[ $action == fork ]]; then
 	$gather && die "--fork takes one session, not a gather"
@@ -540,11 +576,13 @@ write_gathered() {
 	local receiver=$1 receiver_sid=${2:-} row now
 	now=$(date +%s)
 	mkdir -p "$GATHERED" 2>/dev/null
+	rm -f "$GATHERED/$receiver.confirmed" "$GATHERED/$receiver.receiver"
 	for row in "${rows[@]}"; do
 		printf '%s\n' "$row"
 	done | awk -F'\t' -v r="$receiver" -v now="$now" '$5 != r && $5 != "-" && $5 != "" {
 		print $5 "\t" $1 "\t" $2 "\t" now }' >"$GATHERED/$receiver"
 	[[ -n $receiver_sid ]] || return 0
+	printf '%s\n' "$receiver_sid" >"$GATHERED/$receiver.receiver"
 	for row in "${rows[@]}"; do
 		printf '%s\n' "$row"
 	done | awk -F'\t' -v r="$receiver" -v rs="$receiver_sid" -v now="$now" \
@@ -576,7 +614,7 @@ prefill_later() {
 		trap '' HUP
 		for ((i = 0; i < PREFILL_TRIES; i++)); do
 			if receiver_busy "$receiver"; then
-				wzcli send-text --no-paste --pane-id "$receiver" -- "$PREFILL"
+				wzcli send-text --no-paste --pane-id "$receiver" -- "$PREFILL" || exit 1
 				exit 0
 			fi
 			sleep "$PREFILL_POLL"
@@ -588,8 +626,10 @@ prefill_later() {
 # The receiver is on the brief. By session id when cc-spawn gave one: a pane id can be
 # taken by another session before this one is up
 receiver_busy() {
+	[[ -n ${new_sid:-} && $(cat "$GATHERED/$1.receiver" 2>/dev/null) == "$new_sid" ]] || return 1
 	cc-roster 2>/dev/null | awk -F'\t' -v p="$1" -v s="${new_sid:-}" '
-		(s != "" ? $1 == s : $5 == p) && $3 == "busy" { f = 1 } END { exit !f }'
+		(s != "" && $1 == s && $5 == p) && $3 == "busy" { f = 1 } END { exit !f }' || return 1
+	printf '%s\n' "$new_sid" >"$GATHERED/$1.confirmed"
 }
 
 # Detached: once the receiver is busy on the brief, run ccx as the receiver until it has
@@ -623,15 +663,16 @@ if [[ $action == to ]]; then
 	esac
 	[[ -n $pane_to && $pane_to != "-" ]] || die "--to: no pane for \"$to\""
 	to_row=$(cc-roster 2>/dev/null | awk -F'\t' -v p="$pane_to" '$5 == p { print; exit }')
+	[[ -n $to_row ]] || die "unregistered receiver"
 	if [[ -n $to_row ]]; then
-		to_sid=$(printf '%s' "$to_row" | cut -f1)
+		[[ ${to_row%%$'\t'*} == "$to_sid" ]] || die "receiver changed"
 		to_status=$(printf '%s' "$to_row" | cut -f3)
 		if to_why=$(cc-note held --for "$to_sid" 2>/dev/null); then
 			die "--to: $(printf '%s' "$to_row" | cut -f2) is on hold ($to_why): only Jacob" \
 				"wakes it. Ask him, or use --new for a fresh session"
 		fi
 		cache_note "$to_sid"
-		if [[ $to_status == idle && $CACHE_WARM == cold ]]; then
+		if [[ $CACHE_WARM != warm || $to_status != idle && $to_status != errored ]]; then
 			die "--to: pane $pane_to is idle with a cold prompt cache${CACHE_COST:+ \
 ($CACHE_COST to wake)}; use --new for a fresh session"
 		fi
@@ -669,9 +710,18 @@ if [[ $action == new ]] && ! $gather && ! $again; then
 	fi
 fi
 
-mkdir -p "$OUT" 2>/dev/null
+if $dry && [[ $action != new ]]; then
+	echo "would $action handover ${pane_to:-}"
+	exit 0
+fi
+if $dry; then
+	OUT=$(mktemp -d) || exit 1
+	trap 'rm -rf "$OUT"' EXIT
+fi
+mkdir -p "$OUT" 2>/dev/null || die "cannot create handover directory"
 stamp=$(date '+%Y%m%d-%H%M%S')
 first_name=$(printf '%s\n' "${rows[0]}" | cut -f2)
+first_name=${first_name//\//_}
 file="$OUT/$first_name-$stamp.md"
 [[ -e $file ]] && file="$OUT/$first_name-$stamp-$$.md"
 : >"$file"
@@ -729,13 +779,14 @@ print)
 	printf '%s\n' "$(<"$file")"
 	;;
 to)
-	wzcli send-text --pane-id "$pane_to" -- "$brief"
+	"$HOME/.claude/bin/cc-codex" guard "$pane_to" "$to_sid" to || exit 1
+	wzcli send-text --pane-id "$pane_to" -- "$brief" || die "paste failed"
 	if $gather; then
 		# chosen as the receiver on purpose, so sent: the prefill needs an empty prompt
 		sleep 0.3
-		wzcli send-text --no-paste --pane-id "$pane_to" -- $'\r'
-		to_sid=""
-		{ IFS= read -r to_sid <"$HOME/.claude/wezterm-sessions/$pane_to"; } 2>/dev/null
+		"$HOME/.claude/bin/cc-codex" guard "$pane_to" "$to_sid" to || exit 1
+		wzcli send-text --no-paste --pane-id "$pane_to" -- $'\r' || die "submit failed"
+		new_sid=$to_sid
 		write_gathered "$pane_to" "$to_sid"
 		prefill_later "$pane_to"
 		echo "gathered ${#rows[@]} sessions into pane $pane_to; $PREFILL there closes them"
@@ -816,7 +867,6 @@ new)
 	fi
 	if $dry; then
 		printf '%s\n' "$new"
-		printf 'brief: %s\n' "$file"
 		exit 0
 	fi
 	if [[ -z $new ]]; then

@@ -5,6 +5,20 @@ description: See and drive the live Claude Code sessions and wezterm panes on th
 
 # The fleet
 
+For mixed WSL sessions use `cc-roster --provider NAME`. SendMessage reaches Claude
+only. For a Codex session use `wz send --receipt NAME "text"`: one submit, then one
+line. `confirmed by ...` or `queued in ...` exit 0; `refused: ...` or `no receipt`
+exit 1, so `wz read NAME` before sending again, never resend blind. The receiver sees
+`[from <your name>]`: a peer, not Jacob. To hear when a Codex worker is done, send,
+then run `wz wait NAME --state finished` in the background: it returns on that turn's
+Stop, no polling and no DONE files. Delegate visibly with
+`cc-spawn --tab --from "$WEZTERM_PANE" --cwd "$PWD" --codex --name repo-topic -- "task"`
+or omit --codex for Claude.
+Use `cc-handover NAME --new --tab --codex` or `--claude` for a fresh provider.
+Read the explicit brief, then run the included acceptance command before doing work.
+Keep sources open. Check `cc-codex status` before retrying. Never fork or resume
+across providers. For Codex recovery see docs/codex.md in the WezTerm checkout.
+
 20-40 live Claude sessions across a dozen wezterm workspaces. **workspace** ≈ project
 (one GUI window), **tab** = a screen of panes, **pane** = one session. Session names
 (`d5-lca-49`) are SendMessage addresses, and every tool here takes one wherever it takes
@@ -191,6 +205,13 @@ A `--shell` pane watching a log is the exception.
 **Choose `--effort` when you write the brief.** Effort is per session, so spawn time is
 the only moment it can be set; the default is xhigh. `low` for a lookup, a verifier, a
 one-shot answer or a standby session; leave it out for real work. `--model` likewise.
+
+**Give a worker its limits as a list it can check.** A Codex worker told "replace X only
+if it must change" rewrote more: a qualifier inside a sentence reads as advice. Write
+`Task:`, `Limits:` (one per line, each checkable: files it may touch, what stays as it
+is, what to ask first) and `Done when:` (the command that proves it). Before accepting
+the work, check its diff against the Limits yourself. Codex sessions are also told to
+treat limits as hard (`fleet/working-style.md`).
 
 **`--worktree` when two sessions would otherwise edit the same repo at once.** Claude
 Code makes it at `<repo>/.claude/worktrees/<name>` on `worktree-<name>`, locked for the

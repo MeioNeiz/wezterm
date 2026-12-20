@@ -2,55 +2,57 @@ local wezterm = require("wezterm")
 local act = wezterm.action
 local config = wezterm.config_builder()
 
--- TEMP-RT: reload timing, remove once the Ctrl+Shift+R freeze is found
-RT = { on = wezterm.on }
-function RT.clock()
-	return tonumber(wezterm.time.now():format("%s%.6f"))
-end
-function RT.log(what, since)
-	wezterm.log_info(string.format("RT %s %.0fms", what, (RT.clock() - since) * 1000))
-end
-RT.t0 = RT.clock()
-wezterm.on = function(name, fn)
-	if type(fn) ~= "function" then
-		return RT.on(name, fn)
+-- Opt in at GUI startup. Formatting two timestamps and packing every result on
+-- every title event is expensive with spinners in several workspaces.
+local RT = os.getenv("WEZTERM_TIMING") == "1" and { on = wezterm.on }
+if RT then
+	function RT.clock()
+		return tonumber(wezterm.time.now():format("%s%.6f"))
 	end
-	return RT.on(name, function(...)
-		local tick = name == "update-right-status"
-		if tick then
-			RT.acc, RT.share, RT.share_n, RT.hit = {}, 0, 0, 0
+	function RT.log(what, since)
+		wezterm.log_info(string.format("RT %s %.0fms", what, (RT.clock() - since) * 1000))
+	end
+	RT.t0 = RT.clock()
+	wezterm.on = function(name, fn)
+		if type(fn) ~= "function" then
+			return RT.on(name, fn)
 		end
-		local start = RT.clock()
-		local r = table.pack(fn(...))
-		local now = RT.clock()
-		RT.tot = RT.tot or {}
-		local t = RT.tot[name] or { 0, 0 }
-		t[1], t[2] = t[1] + now - start, t[2] + 1
-		RT.tot[name] = t
-		RT.dumped = RT.dumped or now
-		if now - RT.dumped >= 10 then
-			local parts = {}
-			for k, v in pairs(RT.tot) do
-				table.insert(parts, string.format("%s %.0fms/%d", k, v[1] * 1000, v[2]))
-			end
-			wezterm.log_info("RT 10s " .. table.concat(parts, ", "))
-			RT.tot, RT.dumped = {}, now
-		end
-		if now - start > 0.05 then
-			RT.log("event " .. name, start)
+		return RT.on(name, function(...)
+			local tick = name == "update-right-status"
 			if tick then
-				local parts = { string.format("share %.0fms/%d hit %d", RT.share * 1000,
-					RT.share_n, RT.hit) }
-				for k, a in pairs(RT.acc) do
-					table.insert(parts, string.format("%s %.0fms/%d", k, a[1] * 1000, a[2]))
-				end
-				wezterm.log_info("RT parts " .. table.concat(parts, ", "))
+				RT.acc, RT.share, RT.share_n, RT.hit = {}, 0, 0, 0
 			end
-		end
-		return table.unpack(r, 1, r.n)
-	end)
+			local start = RT.clock()
+			local r = table.pack(fn(...))
+			local now = RT.clock()
+			RT.tot = RT.tot or {}
+			local t = RT.tot[name] or { 0, 0 }
+			t[1], t[2] = t[1] + now - start, t[2] + 1
+			RT.tot[name] = t
+			RT.dumped = RT.dumped or now
+			if now - RT.dumped >= 10 then
+				local parts = {}
+				for k, v in pairs(RT.tot) do
+					table.insert(parts, string.format("%s %.0fms/%d", k, v[1] * 1000, v[2]))
+				end
+				wezterm.log_info("RT 10s " .. table.concat(parts, ", "))
+				RT.tot, RT.dumped = {}, now
+			end
+			if now - start > 0.05 then
+				RT.log("event " .. name, start)
+				if tick then
+					local parts = { string.format("share %.0fms/%d hit %d", RT.share * 1000,
+						RT.share_n, RT.hit) }
+					for k, a in pairs(RT.acc) do
+						table.insert(parts, string.format("%s %.0fms/%d", k, a[1] * 1000, a[2]))
+					end
+					wezterm.log_info("RT parts " .. table.concat(parts, ", "))
+				end
+			end
+			return table.unpack(r, 1, r.n)
+		end)
+	end
 end
--- /TEMP-RT
 
 -- config_builder() raises on unknown field and a raise discards the whole config. Field
 -- names vary by version, so optional ones go through here.
@@ -76,6 +78,7 @@ local LOGIN_SHELL = (is_macos or is_windows) and "/bin/zsh" or os.getenv("SHELL"
 -- Mac, and only the GUI is Windows. So every path in this config is a Linux one: files are
 -- read through the distro's share, and a command whose program is a Linux path runs through
 -- wsl.exe (no console window, ~170ms a call). Windows paths pass through untouched
+local windows_snap
 if is_windows then
 	local SHARE = "//wsl.localhost/Ubuntu"
 	wezterm.home_dir = "/home/jmu"
@@ -129,7 +132,7 @@ if is_windows then
 	local function share_charge(start, what)
 		local took = clock() - start
 		share_spent = share_spent + took
-		RT.share, RT.share_n = (RT.share or 0) + took, (RT.share_n or 0) + 1 -- TEMP-RT
+		if RT then RT.share, RT.share_n = (RT.share or 0) + took, (RT.share_n or 0) + 1 end
 		if took >= SHARE_SLOW then
 			share_calm_at = os.time() + SHARE_BACKOFF
 		end
@@ -186,6 +189,7 @@ if is_windows then
 		read_at = 0, mark = nil, moved_at = 0, spawned_at = 0, own = {}, texts = nil,
 	}
 	snap.path = on_share(snap.root .. "cache/share-snap")
+	windows_snap = snap
 	function snap.rel(path)
 		if path:sub(1, #snap.root) ~= snap.root then
 			return nil
@@ -199,6 +203,10 @@ if is_windows then
 		local dir = rel:match("^(.+)/[^/]+$")
 		if snap.files[rel] or (dir and snap.dirs[dir]) then
 			return rel
+		end
+		if rel == "session-colours" or rel == "session-colours-auto"
+			or rel == "cache/rate-limits" or rel:match("^cache/rate%-limits%-[%w_]+$") then
+			return rel, true -- requires a writer with @poll
 		end
 	end
 	function snap.refresh()
@@ -232,14 +240,27 @@ if is_windows then
 			background(via_wsl({ snap.writer, ending and "--next" or nil }))
 		end
 	end
+	-- Older writers can run for another half hour after a reload. Only a
+	-- moving snapshot with @poll covers the queue, rate files and colours.
+	function snap.current()
+		snap.refresh()
+		if os.time() - snap.moved_at <= 2 and snap.texts and snap.texts["@poll"] then
+			return snap.texts
+		end
+	end
 	---The file's text, false when it does not exist, nil when the snapshot cannot say
 	function snap.lookup(path)
-		local rel = snap.rel(path)
+		local rel, extended = snap.rel(path)
 		if not rel then
 			return nil
 		end
 		snap.refresh()
-		if os.time() - snap.moved_at > 2 or not snap.texts then
+		-- During share backoff, falling through for every previously snapped
+		-- path would turn one slow read into dozens of uncached reads.
+		if not snap.texts or (os.time() - snap.moved_at > 2 and not share_throttled()) then
+			return nil
+		end
+		if extended and not snap.texts["@poll"] then
 			return nil
 		end
 		return snap.texts[rel] or false
@@ -263,7 +284,7 @@ if is_windows then
 		end
 		local hit = share_cache[path]
 		if hit ~= nil and share_throttled() then
-			RT.hit = (RT.hit or 0) + 1 -- TEMP-RT
+			if RT then RT.hit = (RT.hit or 0) + 1 end
 			return hit and cached_file(hit) or nil
 		end
 		local start = clock()
@@ -292,12 +313,12 @@ if is_windows then
 	os.remove = function(path)
 		share_cache[path] = nil
 		snap.own[path] = os.time()
-		return remove(path)
+		return remove(on_share(path))
 	end
 	os.rename = function(from, to)
 		share_cache[from], share_cache[to] = nil, nil
 		snap.own[from], snap.own[to] = os.time(), os.time()
-		return rename(from, to)
+		return rename(on_share(from), on_share(to))
 	end
 	local function cached_listing(key, list)
 		local hit = share_cache[key]
@@ -353,8 +374,12 @@ end
 -- ============================================================
 -- Appearance
 -- ============================================================
+-- CC Agents: the agent logos the tab bar draws (fonts/build.py). Windows reads the repo
+-- through the share, the others through setup.sh's link
+config.font_dirs = { is_windows and wezterm.config_dir .. "/fonts" or wezterm.home_dir .. "/.claude/fonts" }
 config.font = wezterm.font_with_fallback({
 	{ family = "JetBrains Mono", weight = "Regular" },
+	"CC Agents",
 })
 -- Points are pixels at macOS's 72 dpi but 96 dpi on Windows: the same 14 drew a third
 -- larger on the PC's 1080p monitors. Scaled so both get the Mac's pixel size
@@ -400,7 +425,7 @@ config.tab_max_width = 320
 -- is pixels) but below 12 is unreadable here.
 local FRAME_FONT_SIZE = 12.0 * FONT_SCALE
 config.window_frame = {
-	font = wezterm.font({ family = "Roboto", weight = "Bold" }),
+	font = wezterm.font_with_fallback({ { family = "Roboto", weight = "Bold" }, "CC Agents" }),
 	font_size = FRAME_FONT_SIZE,
 	-- no native title bar, so this IS the window top; crust matches the tab bar bg
 	active_titlebar_bg = "#11111b",
@@ -426,6 +451,10 @@ do
 	}
 	-- ●◆✓│ and friends are not in Roboto and fall back to JetBrains Mono's 0.6 em
 	local OTHER = 1229
+	-- CC Agents' logos, Supplementary PUA-B. ADVANCE in fonts/build.py is 1856, but hinting
+	-- moves each by up to a pixel (Fable 13px, Astra 10.8 at a 13px em on Windows): price
+	-- the widest, so a label clips a pixel early rather than overflow its tab
+	local LOGO = 2048
 	local ELLIPSIS = FANCY and 1515 or 1
 
 	local function advance(code)
@@ -436,7 +465,8 @@ do
 		if code == 0xA0 then
 			code = 32
 		end
-		return ROBOTO[code - 31] or (code == 0x2026 and ELLIPSIS) or OTHER
+		return ROBOTO[code - 31] or (code == 0x2026 and ELLIPSIS) or (code >= 0x100000 and LOGO)
+			or OTHER
 	end
 
 	-- wezterm's cell for a proportional font is its widest ASCII advance, "@"
@@ -536,6 +566,16 @@ if is_windows then
 	config.set_environment_variables = { WSLENV = "WEZTERM_PANE" }
 	config.launch_menu = {
 		{ label = "PowerShell", args = shell, domain = { DomainName = "local" } },
+		{
+			label = "Codex (Ubuntu)",
+			args = { "/usr/bin/zsh", "-lic", "exec cc-codex run" },
+			domain = { DomainName = WSL_DOMAIN },
+		},
+		{
+			label = "Codex Fleet (Ubuntu)",
+			args = { "/usr/bin/zsh", "-lic", "exec cc-codex ui --pick-name" },
+			domain = { DomainName = WSL_DOMAIN },
+		},
 	}
 	-- 0 also overrides the blinking style TUIs like Claude Code request
 	config.cursor_blink_rate = 0
@@ -563,9 +603,9 @@ end
 -- Session persistence: resurrect.wezterm, every workspace plus each pane's Claude session.
 -- Not the plugin's periodic_save: it only snapshots the active workspace.
 -- ============================================================
-RT.log("before plugin", RT.t0) -- TEMP-RT
+if RT then RT.log("before plugin", RT.t0) end
 local resurrect = wezterm.plugin.require("https://github.com/MLFlexer/resurrect.wezterm")
-RT.log("after plugin", RT.t0) -- TEMP-RT
+if RT then RT.log("after plugin", RT.t0) end
 -- Saved panes name their domain, so states from before WSL-SSH would come back on ConPTY.
 -- Mapped to whichever WSL domain gui-startup found ready (GLOBAL.restore_domain)
 if is_windows then
@@ -612,7 +652,10 @@ do
 		end
 		if size(path) > 0 then
 			os.remove(path .. ".bak")
-			os.rename(path, path .. ".bak")
+			local moved, why = os.rename(path, path .. ".bak")
+			if not moved then
+				return false, why
+			end
 		else
 			os.remove(path)
 		end
@@ -662,6 +705,7 @@ local function digest_rows()
 		return digest.rows
 	end
 	digest.read_at = now
+	digest.picker, digest.inactive, digest.topics = {}, {}, {}
 	local file = io.open(digest_path, "r")
 	if not file then
 		digest.rows = {}
@@ -672,9 +716,33 @@ local function digest_rows()
 		local stamp = line:match("^#(%d+)$")
 		if stamp then
 			digest.epoch = tonumber(stamp)
+		elseif line:sub(1, 7) == "#topic\t" then
+			local sid, topic = line:match("^#topic\t([^\t]+)\t([^\t]+)$")
+			if sid then digest.topics[sid] = topic end
+		elseif line:sub(1, 1) == "#" then
+			-- Foreground CLI hints are deliberately outside the session registry.
+			local id, kind, name, dir, pid, birth =
+				line:match("^#picker\t(%d+)\t(%a+)\t([^\t]*)\t([^\t]*)\t(%d+)\t(%d+)$")
+			if id then
+				digest.picker[id] = { kind = kind, name = name, dir = dir,
+					hue = string.format("%08x", (tonumber(pid) + tonumber(birth)) % 0x100000000) }
+			else
+				local gone, sid = line:match("^#inactive\t(%d+)\t(.+)$")
+				if gone then
+					digest.inactive[gone] = sid
+				end
+			end
 		else
-			local pane, sid, status, detail, seen =
-				line:match("^(%d+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t(%d+)$")
+			local pane, sid, status, detail, seen, extra =
+				line:match("^(%d+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t(%d+)(.*)$")
+			local name, cwd = (extra or ""):match("^\tcodex\t([^\t]+)\t(.+)$")
+			if is_windows and not name then
+				cwd = (extra or ""):match("^\tclaude\t(/[^\t]*)$")
+				if cwd and cwd:find("\\", 1, true) then
+					-- cc-roster uses jq @tsv, including for literal backslashes.
+					cwd = cwd:gsub("\\(.)", { t = "\t", r = "\r", n = "\n", ["\\"] = "\\" })
+				end
+			end
 			if pane then
 				-- registry is ms, everything else here is s
 				rows[pane] = {
@@ -682,6 +750,8 @@ local function digest_rows()
 					status = status,
 					detail = detail,
 					seen = math.floor(tonumber(seen) / 1000),
+					codex = name,
+					cwd = cwd,
 				}
 			end
 		end
@@ -751,29 +821,30 @@ local read_session_id = memo_per_second(function(pane_id)
 end)
 
 ---Claude session id and title for every live pane running Claude Code
-local function live_claude_panes()
-	local live = {}
-	for _, mux_win in ipairs(wezterm.mux.all_windows()) do
+local function live_claude_panes(windows)
+	local live, processes = {}, {}
+	for _, mux_win in ipairs(windows) do
 		for _, mux_tab in ipairs(mux_win:tabs()) do
 			for _, pane in ipairs(mux_tab:panes()) do
-				local ok, info = pcall(pane.get_foreground_process_info, pane)
-				-- Windows sees only wsl.exe in a WSL pane: Claude is there if the registry
-				-- puts a live session in it
-				local claude_here = ok and info and (is_claude(info.argv)
-					or (is_windows and digest_rows()[tostring(pane:pane_id())] ~= nil))
-				if claude_here then
-					local id = read_session_id(pane:pane_id())
-					if id then
-						live[process_key(info.cwd, info.start_time)] = {
-							session_id = id,
-							title = pane:get_title(),
-						}
+				local pid = pane:pane_id()
+				local reg = digest_rows()[tostring(pid)]
+				if not (reg and reg.codex) then
+					local ok, info = pcall(pane.get_foreground_process_info, pane)
+					if ok and info and (is_claude(info.argv) or (is_windows and reg)) then
+						local id = read_session_id(pid)
+						if id then
+							processes[pid] = info
+							live[process_key(info.cwd, info.start_time)] = {
+								session_id = id,
+								title = pane:get_title(),
+							}
+						end
 					end
 				end
 			end
 		end
 	end
-	return live
+	return live, processes
 end
 
 -- a resumed pane's --resume id may be superseded; drop old flags before adding current
@@ -829,6 +900,13 @@ local closed_ws = {
 	MAX = 20,
 }
 
+-- WSL cc-spawn moves a waiting shell out of this short-lived workspace.
+-- It must never be saved, restored or offered in the picker.
+function closed_ws.staging(name)
+	local suffix = name and name:match("^__cc_spawn_(%w+)$")
+	return suffix and #suffix == 10
+end
+
 function closed_ws.read_lines(path)
 	local lines = {}
 	local file = io.open(path, "r")
@@ -845,11 +923,23 @@ function closed_ws.read_lines(path)
 end
 
 function closed_ws.write_lines(path, lines)
-	local file = io.open(path, "w")
+	local tmp = path .. ".tmp"
+	local file, err = io.open(tmp, "w")
 	if file then
-		file:write(table.concat(lines, "\n"))
-		file:close()
+		local wrote = file:write(table.concat(lines, "\n"), "\n")
+		if file:close() and wrote then
+			local moved
+			moved, err = os.rename(tmp, path)
+			if moved then return end
+			-- Windows refuses to replace an existing file.
+			os.remove(path .. ".bak")
+			if os.rename(path, path .. ".bak") then
+				moved, err = os.rename(tmp, path)
+				if moved then return end
+			end
+		end
 	end
+	wezterm.log_error("manifest write failed " .. path .. " " .. tostring(err))
 end
 
 -- Windows: WSL is a VM of its own. Its crash (9 Dec 13:30) killed every WSL pane while the
@@ -890,11 +980,15 @@ function closed_ws.wsl_lost()
 end
 
 function closed_ws.has_state(name)
-	local file = io.open(resurrect.state_manager.save_state_dir .. "workspace/" .. name .. ".json", "r")
-	if file then
-		file:close()
+	local path = resurrect.state_manager.save_state_dir .. "workspace/" .. name .. ".json"
+	for _, suffix in ipairs({ "", ".tmp", ".bak" }) do
+		local file = io.open(path .. suffix, "r")
+		if file then
+			file:close()
+			return true
+		end
 	end
-	return file ~= nil
+	return false
 end
 
 ---@param gone string[] prepended, deduped, capped at MAX
@@ -931,7 +1025,7 @@ function closed_ws.list(live)
 	local names, seen = {}, {}
 	for _, path in ipairs({ closed_ws.path, closed_ws.manifest }) do
 		for _, name in ipairs(closed_ws.read_lines(path)) do
-			if not live[name] and not seen[name] and closed_ws.has_state(name) then
+			if not live[name] and not seen[name] and not closed_ws.staging(name) and closed_ws.has_state(name) then
 				seen[name] = true
 				table.insert(names, name)
 			end
@@ -940,12 +1034,12 @@ function closed_ws.list(live)
 	return names
 end
 
--- cwd by session id, from every registry file, reread at most once a second. On Windows
--- the only way to a Claude pane's folder: Claude sends no OSC 7 (cc-spawn starts it with no
--- shell, a shell's is its last before claude), and wezterm sees wsl.exe for the process
+-- Native registry fallback. On Windows, cc-roster already has the folder.
+-- A single sessions/*.json glob over WSL held a workspace save for 13s.
 function digest.session_cwd(sid)
 	local now = os.time()
-	if digest.cwd_at ~= now then
+	local age = now - (digest.cwd_at or 0)
+	if age >= 30 or (age >= 5 and sid and not (digest.cwds or {})[sid]) then
 		digest.cwd_at, digest.cwds = now, {}
 		for _, path in ipairs(wezterm.glob(wezterm.home_dir .. "/.claude/sessions/*.json")) do
 			local file = io.open(path, "r")
@@ -965,9 +1059,23 @@ end
 ---@return string|nil the folder of the Claude session in a pane
 function digest.claude_cwd(pane)
 	local id = pane:pane_id()
-	if digest_rows()[tostring(id)] then
-		return digest.session_cwd(read_session_id(id))
+	local reg = digest_rows()[tostring(id)]
+	if not reg then
+		return nil
 	end
+	if reg.codex then
+		return reg.cwd
+	end
+	local sid = read_session_id(id)
+	if is_windows then
+		-- A reused pane or a legacy digest has no confirmed Claude folder.
+		-- Fall back to the normal shell/workspace path until the next digest.
+		if sid == reg.sid then
+			return reg.cwd
+		end
+		return nil
+	end
+	return digest.session_cwd(sid)
 end
 
 ---@return string|nil the pane's folder: its Claude session's, else its shell's (OSC 7)
@@ -1053,7 +1161,14 @@ local function save_all_workspaces()
 	if closed_ws.wsl_lost() then
 		return 0
 	end
-	local live = live_claude_panes()
+	local windows = wezterm.mux.all_windows()
+	local live, processes = live_claude_panes(windows)
+	local by_workspace = {}
+	for _, window in ipairs(windows) do
+		local name = window:get_workspace()
+		by_workspace[name] = by_workspace[name] or {}
+		table.insert(by_workspace[name], window)
+	end
 	local homes = digest.homes()
 	-- nodes whose pane holds a live Claude session (digest row), and "pane=workspace" for
 	-- every pane, for cc-restore
@@ -1075,13 +1190,15 @@ local function save_all_workspaces()
 					return
 				end
 				local pane = at[node.left .. "," .. node.top]
-				if pane and digest_rows()[tostring(pane:pane_id())] then
+				local reg = pane and digest_rows()[tostring(pane:pane_id())]
+				if reg and reg.codex then
+					-- cc-restore owns native recovery. Never replay a saved CLI prompt.
 					claude_nodes[node] = true
-					local ok, info = false, nil
-					if is_windows and not node.process then
-						ok, info = pcall(pane.get_foreground_process_info, pane)
-					end
-					if ok and info then
+					node.process, node.alt_screen_active, node.cwd = nil, false, reg.cwd
+				elseif reg then
+					claude_nodes[node] = true
+					local info = processes[pane:pane_id()]
+					if is_windows and not node.process and info then
 						node.alt_screen_active = true
 						node.process = { name = info.name, argv = info.argv, cwd = info.cwd,
 							executable = info.executable, start_time = info.start_time }
@@ -1114,9 +1231,12 @@ local function save_all_workspaces()
 	end
 	local saved = 0
 	local live_names = {}
-	local is_live = {}
+	local is_live, workspaces = {}, {}
 	for _, name in ipairs(wezterm.mux.get_workspace_names()) do
-		is_live[name] = true
+		if not closed_ws.staging(name) then
+			is_live[name] = true
+			table.insert(workspaces, name)
+		end
 	end
 	local gone = {}
 	for _, name in ipairs(closed_ws.read_lines(closed_ws.manifest)) do
@@ -1128,14 +1248,12 @@ local function save_all_workspaces()
 		closed_ws.add(gone)
 	end
 
-	for _, name in ipairs(wezterm.mux.get_workspace_names()) do
+	for _, name in ipairs(workspaces) do
 		local state = { workspace = name, window_states = {} }
-		for _, mux_win in ipairs(wezterm.mux.all_windows()) do
-			if mux_win:get_workspace() == name then
-				local window_state = resurrect.window_state.get_window_state(mux_win)
-				mark_claude(window_state, mux_win, name)
-				table.insert(state.window_states, window_state)
-			end
+		for _, mux_win in ipairs(by_workspace[name] or {}) do
+			local window_state = resurrect.window_state.get_window_state(mux_win)
+			mark_claude(window_state, mux_win, name)
+			table.insert(state.window_states, window_state)
 		end
 
 		if #state.window_states > 0 then
@@ -1353,13 +1471,16 @@ end
 local function saved_workspace_names()
 	local on_disk = {}
 	local pattern = resurrect.state_manager.save_state_dir .. "workspace/*.json"
-	for _, path in ipairs(wezterm.glob(pattern)) do
-		on_disk[path:match("([^/\\]+)%.json$")] = true
+	for _, suffix in ipairs({ "", ".tmp", ".bak" }) do
+		for _, path in ipairs(wezterm.glob(pattern .. suffix)) do
+			local name = path:sub(1, #path - #suffix):match("([^/\\]+)%.json$")
+			if name and not closed_ws.staging(name) then on_disk[name] = true end
+		end
 	end
 
-	-- no manifest: fall back to the dir
 	local names = {}
-	local manifest = io.open(resurrect.state_manager.save_state_dir .. "live_workspaces", "r")
+	local path = resurrect.state_manager.save_state_dir .. "live_workspaces"
+	local manifest = io.open(path, "r") or io.open(path .. ".tmp", "r") or io.open(path .. ".bak", "r")
 	if manifest then
 		for line in manifest:lines() do
 			local name = line:match("^%s*(.-)%s*$")
@@ -1707,7 +1828,13 @@ end
 -- distance is impossible; the wheel is the throttle: each notch adds speed its way, past
 -- zero reverses, any click stops. While it runs, the wheel is overridden on that window.
 -- Middle-click paste from the primary selection moves to ALT+middle.
+-- AUTOSCROLL is off: the throttle swaps the wheel in with set_config_overrides, which
+-- evaluates the whole config again, twice, on the GUI thread (~0.45s each on Windows), so
+-- every start and stop froze the GUI for seconds. A binding cannot hand the wheel on to an
+-- app that has the mouse, so the throttle needs another input (a key table) to come back.
+-- Off, middle-click is wezterm's paste again.
 do
+	local AUTOSCROLL = false
 	-- after set_config_overrides an event can run in a fresh Lua state: state lives here
 	local G = wezterm.GLOBAL
 	local TICK = 1 / 30
@@ -1725,9 +1852,11 @@ do
 
 	for _, reporting in ipairs({ false, true }) do
 		local mb = config.mouse_bindings
-		bind(mb, down("Middle"), "NONE", reporting,
-			act.EmitEvent(reporting and "autoscroll-app" or "autoscroll"))
-		bind(mb, down("Middle"), "ALT", reporting, act.PasteFrom("PrimarySelection"))
+		if AUTOSCROLL then
+			bind(mb, down("Middle"), "NONE", reporting,
+				act.EmitEvent(reporting and "autoscroll-app" or "autoscroll"))
+			bind(mb, down("Middle"), "ALT", reporting, act.PasteFrom("PrimarySelection"))
+		end
 		for dir, page in pairs(PAGE) do
 			local key = act.SendKey({ key = page[1] })
 			if reporting then
@@ -1739,8 +1868,10 @@ do
 		end
 	end
 	-- else the app gets the release of a press it never saw
-	bind(config.mouse_bindings, { Up = { streak = 1, button = "Middle" } }, "NONE", true,
-		act.Nop)
+	if AUTOSCROLL then
+		bind(config.mouse_bindings, { Up = { streak = 1, button = "Middle" } }, "NONE", true,
+			act.Nop)
+	end
 
 	local function throttle_bindings()
 		local list = {}
@@ -1805,8 +1936,12 @@ do
 			if window:active_pane():pane_id() ~= pane:pane_id() then
 				error("left the pane")
 			end
+			-- else arrows or reports latched for one screen go to whatever opened in its place
+			if pane:is_alt_screen_active() ~= G.autoscroll_alt then
+				error("screen changed")
+			end
 			local level = G.autoscroll_level or 0
-			local app = G.autoscroll_app and pane:is_alt_screen_active()
+			local app = G.autoscroll_app and G.autoscroll_alt
 			if level ~= 0 then
 				-- 2 lines/s, x1.5 a notch: 173 lines/s at the top
 				local rate = 2 * 1.5 ^ (math.abs(level) - 1) * (level < 0 and -1 or 1)
@@ -1814,6 +1949,11 @@ do
 			end
 			local n = acc < 0 and math.ceil(acc) or math.floor(acc)
 			acc = acc - n
+			-- a notch moves at once: at level 1 the rate alone takes 0.5s, 1.5s in an app
+			if G.autoscroll_kick and n == 0 and level ~= 0 then
+				n, acc = level < 0 and -1 or 1, 0
+			end
+			G.autoscroll_kick = false
 			if n ~= 0 then
 				scroll(window, pane, n, app)
 			end
@@ -1835,6 +1975,8 @@ do
 		G.autoscroll_window = window:window_id()
 		G.autoscroll_level = 0
 		G.autoscroll_app = app
+		G.autoscroll_alt = pane:is_alt_screen_active()
+		G.autoscroll_kick = false
 		set_throttle(window, true)
 		tick(window, pane, G.autoscroll_gen, 0)
 	end
@@ -1847,9 +1989,11 @@ do
 	end)
 	wezterm.on("autoscroll-up", function()
 		G.autoscroll_level = math.max(-MAX_LEVEL, (G.autoscroll_level or 0) - 1)
+		G.autoscroll_kick = true
 	end)
 	wezterm.on("autoscroll-down", function()
 		G.autoscroll_level = math.min(MAX_LEVEL, (G.autoscroll_level or 0) + 1)
+		G.autoscroll_kick = true
 	end)
 	wezterm.on("autoscroll-stop", function(window)
 		stop(window)
@@ -2061,11 +2205,11 @@ end
 -- Also the tab bar's heartbeat: format-tab-title only reruns on invalidation, and hook
 -- writes or ageing past FRESH_SECONDS have no wezterm event. Status only invalidates when
 -- the string changes, so the trailing blank toggles space/NBSP: same cell, new bytes.
--- Toggled by the clock, not per call: every title alert from any pane in any workspace
+-- Toggled on a memo miss: every title alert from any pane in any workspace
 -- also runs this handler (~30/s with a dozen busy sessions), and a per-call toggle made
 -- each one rebuild the whole tab bar a second time. For the same reason the work runs
--- once a second per window; a repeat call re-sends the last string, which wezterm needs
--- to schedule the next tick, unless what you did (LEADER, a key table, focus) changed.
+-- once a second in the focused window, every 5s in the rest. A repeat send
+-- rearms the timer. On Windows one send per second is enough for the 2s timer.
 -- ============================================================
 local tab_geometry = {} -- tab id -> the bar's size; see label_width
 local status_memo = {} -- window id -> { key, text }
@@ -2215,7 +2359,7 @@ local function run_claimed(window, pane, claimed)
 	os.remove(claimed)
 end
 
-local function drain_actions(window, pane)
+local function drain_actions(window, pane, timer)
 	local pending = wezterm.GLOBAL.tab_beside
 	if pending and pending ~= "" then
 		local left = ""
@@ -2226,6 +2370,16 @@ local function drain_actions(window, pane)
 			end
 		end
 		wezterm.GLOBAL.tab_beside = left
+	end
+	-- A poke is newer than the snapshot. Always check the real queue for it.
+	local snapshot = timer and windows_snap and windows_snap.current()
+	if snapshot and snapshot["@poll"] == "0" then
+		return
+	end
+	-- A stalled snapshot writer means a stalled WSL: one listing here took 134s and Windows
+	-- killed the hung GUI (19 Dec). The poke still drains; the writer is respawned in 30s
+	if timer and windows_snap and not snapshot then
+		return
 	end
 	local taken = ".taken." .. tostring(window:window_id())
 	local ok, entries = pcall(wezterm.read_dir, wezterm.home_dir .. ACTION_DIR)
@@ -2277,7 +2431,18 @@ function rate.list()
 		return rate.files
 	end
 	rate.globbed_at, rate.files = now, {}
-	local ok, paths = pcall(wezterm.glob, rate.DIR .. "rate-limits*")
+	local snapshot = windows_snap and windows_snap.current()
+	local ok, paths = true, {}
+	if snapshot then
+		for rel in pairs(snapshot) do
+			if rel:match("^cache/rate%-limits") then
+				table.insert(paths, windows_snap.root .. rel)
+			end
+		end
+		table.sort(paths)
+	else
+		ok, paths = pcall(wezterm.glob, rate.DIR .. "rate-limits*")
+	end
 	for _, path in ipairs(ok and paths or {}) do
 		local base = path:match("[^/]+$")
 		local name = base:match("^rate%-limits%-([%w_]+)$")
@@ -2410,15 +2575,33 @@ function rate.resume_at(died_at)
 	return best
 end
 
-wezterm.on("update-right-status", function(window, pane)
+function late.update_right_status(window, pane)
 	if fast_tick_start then
 		fast_tick_start()
 	end
-	local memo_key = table.concat({ os.time(), tostring(window:leader_is_active()),
-		tostring(window:active_key_table()), window:active_workspace(), pane:pane_id() }, "|")
-	local memo = status_memo[window:window_id()]
+	local known, focused = pcall(window.is_focused, window)
+	local now, id, pid = os.time(), window:window_id(), pane:pane_id()
+	local memo = status_memo[id]
+	-- Check focus before skipping any mode queries. A new pane, focus or
+	-- LEADER in the foreground must still update within this second.
+	if is_windows and known and not focused and memo and memo.background == now
+		and memo.pane == pid then
+		return
+	end
+	local leader, keys = window:leader_is_active(), window:active_key_table()
+	local ws = window:active_workspace()
+	-- Unfocused windows every 5s: each miss rebuilds that window's whole tab bar, and a
+	-- dozen busy Codex spinners made 9 windows miss every second until Windows killed the
+	-- hung GUI (19 Dec, 02:48 to 03:23)
+	local bucket = focused and now or now // 5
+	local memo_key = table.concat({ bucket, tostring(focused), tostring(leader),
+		tostring(keys), ws, pid }, "|")
+	local background = known and not focused and now or nil
 	if memo and memo.key == memo_key then
-		window:set_right_status(memo.text)
+		if not is_windows or memo.sent ~= now then
+			memo.sent, memo.background = now, background
+			window:set_right_status(memo.text)
+		end
 		return
 	end
 	-- Windows: a read_dir over the WSL share per window per tick; fast_tick drains for the
@@ -2427,8 +2610,8 @@ wezterm.on("update-right-status", function(window, pane)
 		drain_actions(window, pane)
 	end
 	digest_refresh()
-	if unread_tick then
-		pcall(unread_tick, window)
+	if known and unread_tick then
+		pcall(unread_tick, focused, pane)
 	end
 	if chime_overdue then
 		pcall(chime_overdue, window)
@@ -2443,10 +2626,10 @@ wezterm.on("update-right-status", function(window, pane)
 	end
 
 	local mode = group()
-	if window:active_key_table() == "resize_pane" then
+	if keys == "resize_pane" then
 		table.insert(mode, { "#fab387", "RESIZE (hjkl, Esc)" })
 	end
-	if window:leader_is_active() then
+	if leader then
 		table.insert(mode, { "#f38ba8", "⌨ LEADER" })
 	end
 
@@ -2486,25 +2669,18 @@ wezterm.on("update-right-status", function(window, pane)
 		ws_git_refresh()
 	end
 
-	if ws_touch then
-		local ok, focused = pcall(function()
-			return window:is_focused()
-		end)
-		if ok and focused then
-			ws_touch(window:active_workspace())
-		end
+	if ws_touch and known and focused then
+		ws_touch(ws)
 	end
 
 	local ws_colour = "#89b4fa"
 	if focused_identity then
-		local ok_pane, tint = pcall(function()
-			return focused_identity(window:active_pane():pane_id())
-		end)
+		local ok_pane, tint = pcall(focused_identity, pane:pane_id())
 		if ok_pane and tint then
 			ws_colour = tint
 		end
 	end
-	table.insert(group(), { ws_colour, window:active_workspace() })
+	table.insert(group(), { ws_colour, ws })
 	table.insert(group(), { "#bac2de", os.date("%H:%M") })
 
 	local parts = {}
@@ -2522,7 +2698,9 @@ wezterm.on("update-right-status", function(window, pane)
 			end
 		end
 	end
-	put("#585b70", (os.time() % 2 == 0) and "  " or " \u{00a0}")
+	-- An idle Windows window ticks every two seconds, often on the same parity.
+	local beat = not (memo and memo.beat)
+	put("#585b70", beat and "  " or " \u{00a0}")
 
 	-- format-tab-title cannot see the real bar width, so measure it here
 	local ok, size = pcall(function()
@@ -2540,9 +2718,31 @@ wezterm.on("update-right-status", function(window, pane)
 	end
 
 	local text = wezterm.format(parts)
-	status_memo[window:window_id()] = { key = memo_key, text = text }
+	status_memo[id] = { key = memo_key, text = text, beat = beat, pane = pid,
+		sent = now, background = background }
 	window:set_right_status(text)
-end)
+end
+
+-- Window methods can yield. While one refresh is waiting, title notifications
+-- must not start more scans of the same window before its memo is published.
+do
+	local pending = {}
+	wezterm.on("update-right-status", function(window, pane)
+		if not is_windows then
+			return late.update_right_status(window, pane)
+		end
+		local id = window:window_id()
+		if pending[id] then
+			return
+		end
+		pending[id] = true
+		local ok, err = pcall(late.update_right_status, window, pane)
+		pending[id] = nil
+		if not ok then
+			error(err)
+		end
+	end)
+end
 
 -- ============================================================
 -- Tab titles: every Claude pane's topic, not just the focused one.
@@ -2664,6 +2864,10 @@ end
 
 ---@return string|nil label, boolean working, boolean silent: pane has no title yet
 local function pane_label(pane)
+	local reg = digest_rows()[tostring(pane.pane_id)]
+	if reg and reg.codex then
+		return digest.topics[reg.sid] or reg.codex, reg.status == "busy"
+	end
 	local raw = (pane.title or ""):gsub("^%s+", ""):gsub("%s+$", "")
 	if raw == "" then
 		return nil, false, true
@@ -2727,16 +2931,21 @@ local read_pane_state = memo_per_second(function(pane_id)
 	return { state = state, at = tonumber(at), detail = detail, sid = sid }
 end)
 
----Epoch the session's prompt cache goes cold: field 4 of the statusLine's context file,
----from the payload's prompt_cache.expires_at. nil when no render has reported one
-local read_cache_expiry = memo_per_second(function(sid)
+---The statusLine's context file: `expires` is field 4, the payload's
+---prompt_cache.expires_at; `model` is field 13, the model ID. Either nil when no render
+---has reported it
+local read_context = memo_per_second(function(sid)
 	local file = io.open(context_dir .. "/" .. sid, "r")
 	if not file then
-		return nil
+		return {}
 	end
 	local line = file:read("*line") or ""
 	file:close()
-	return tonumber(line:match("^[^\t]*\t[^\t]*\t[^\t]*\t(%d+)"))
+	local fields = {}
+	for field in (line .. "\t"):gmatch("([^\t]*)\t") do
+		fields[#fields + 1] = field
+	end
+	return { expires = tonumber(fields[4]), model = fields[13] ~= "-" and fields[13] or nil }
 end)
 
 ---Registry + hook record, most decisive first:
@@ -2759,6 +2968,21 @@ local function pane_status(pane, spinning)
 	-- not a Claude pane, or one that has said nothing yet
 	if reg == nil and rec == nil then
 		return spinning and "working" or "waiting", ""
+	end
+	-- Codex publishes both records under the same lock. Its pane file reaches
+	-- us before the next digest, including for turns within a single second.
+	-- Its tab's "spinner" is just the busy bit from that same digest.
+	if reg and reg.codex then
+		if rec and rec.sid == reg.sid and rec.at >= reg.seen then
+			if rec.state == "working" or rec.state == "asking" or rec.state == "errored" then
+				return rec.state, rec.detail
+			elseif rec.state == "done" then
+				-- Use the normal expiry rules below, ignoring an old busy or approval bit.
+				reg, spinning = nil, false
+			end
+		elseif reg.status == "errored" then
+			return "errored", reg.detail
+		end
 	end
 	local busy = reg ~= nil and reg.status == "busy"
 	if reg ~= nil and reg.status == "waiting" then
@@ -2801,11 +3025,14 @@ local function pane_status(pane, spinning)
 	local at = math.max(reg ~= nil and reg.seen or 0, rec ~= nil and rec.at or 0)
 	local now = os.time()
 	if now - at < FRESH_SECONDS then
+		if rec and rec.state == "done" and rec.detail == "start" and rec.at == at then
+			return "waiting", ""
+		end
 		return "fresh", ""
 	end
 	local sid = (reg ~= nil and reg.sid ~= "" and reg.sid)
 		or (rec ~= nil and rec.sid ~= "" and rec.sid)
-	local expires = sid and read_cache_expiry(sid) or nil
+	local expires = sid and read_context(sid).expires or nil
 	-- an expiry older than the last activity was written before it, by a render since gone
 	if expires ~= nil and expires >= at then
 		return now >= expires and "stale" or "waiting", ""
@@ -2899,15 +3126,18 @@ local function unread_save()
 	if file then
 		file:write(table.concat(lines, "\n"), "\n")
 		file:close()
-		os.rename(tmp, READ_FILE)
+		if not os.rename(tmp, READ_FILE) then
+			if not os.remove(READ_FILE) or not os.rename(tmp, READ_FILE) then
+				wezterm.log_error("pane-read rename failed")
+			end
+		end
 	end
 end
 
 -- every window ticks; only the focused one moves focus, and the one holding your pane
 -- notices wezterm going to the back
-unread_tick = function(window)
-	local focused = window:is_focused()
-	local id = tostring(window:active_pane():pane_id())
+unread_tick = function(focused, pane)
+	local id = tostring(pane:pane_id())
 	if focused then
 		if id ~= focus_pane then
 			if focus_pane ~= nil and looking then
@@ -2945,26 +3175,30 @@ local function fast_tick()
 	if wezterm.GLOBAL.fast_owner ~= fast_owner then
 		return
 	end
-	wezterm.time.call_after(FAST_TICK, fast_tick)
 	pcall(function()
 		local windows = wezterm.gui.gui_windows()
-		local drainer = windows[1]
+		local drainer, pane
 		for _, w in ipairs(windows) do
-			if w:is_focused() then
-				drainer = w
+			local focused, active = w:is_focused(), w:active_pane()
+			if focused or not drainer then
+				drainer, pane = w, active
 			end
-			pcall(unread_tick, w)
+			pcall(unread_tick, focused, active)
 			if late.tab_ground then
 				pcall(late.tab_ground, w)
 			end
 		end
 		if drainer then
-			drain_actions(drainer, drainer:active_pane())
-			if late.publish_pick then
-				late.publish_pick(drainer:active_pane())
+			drain_actions(drainer, pane, true)
+			-- Only macOS cc-toast publishes stack slots. Windows uses native banners.
+			if not is_windows and late.publish_pick then
+				late.publish_pick(pane)
 			end
 		end
 	end)
+	-- Window queries can yield for longer than the timer period. Rearm on
+	-- completion so an overloaded GUI never accumulates concurrent scans.
+	wezterm.time.call_after(FAST_TICK, fast_tick)
 end
 
 fast_tick_start = function()
@@ -2972,6 +3206,9 @@ fast_tick_start = function()
 		return
 	end
 	fast_started = true
+	if is_windows then
+		wezterm.log_info("Windows status coalescing active")
+	end
 	wezterm.GLOBAL.fast_owner = fast_owner
 	wezterm.time.call_after(FAST_TICK, fast_tick)
 	wezterm.GLOBAL.save_generation = (wezterm.GLOBAL.save_generation or 0) + 1
@@ -2991,7 +3228,8 @@ local function pane_unread(pane_id, status)
 		return false
 	end
 	local rec = read_pane_state(pane_id)
-	if rec == nil or (rec.state ~= "done" and rec.state ~= "parked") then
+	if rec == nil or (rec.state ~= "done" and rec.state ~= "parked")
+		or (rec.state == "done" and rec.detail == "start") then
 		return false
 	end
 	-- first sight is the baseline, so a reload or a new config does not light every pane
@@ -3023,6 +3261,7 @@ local TAB_COLOURS = {
 	fresh = "#f9e2af", -- finished in the last FRESH_SECONDS
 	waiting = "#ffd7af", -- stopped, waiting on you
 	working = "#a6e3a1", -- busy
+	unknown = "#9399b2", -- interactive process without turn telemetry
 	parked = "#89dceb", -- turn over, its own background work still running
 	stale = "#6c7086", -- prompt cache gone cold, or the session has exited
 }
@@ -3187,12 +3426,16 @@ do
 	late.pane_ground = pane_ground
 
 	-- clears the override older versions left on a window; once, then a table read
+	local cleared = {}
 	late.tab_ground = function(window)
+		local id = window:window_id()
+		if cleared[id] then return end
 		local overrides = window:get_config_overrides()
 		if overrides and overrides.colors then
 			overrides.colors = nil
 			window:set_config_overrides(overrides)
 		end
+		cleared[id] = true
 	end
 end
 
@@ -3264,9 +3507,25 @@ do
 	-- session names are hyphenated (meiosim-coord), so a hyphen splits words too
 	local WORD = "[^%s%-]+"
 
+	-- Every tab asks for the same words on a heartbeat. Tab ids are unique
+	-- across windows. Forget the batch on the next second or a tab count change.
+	local batches, second = {}, nil
+
 	---@return table<string, true> words in at least 3 labels and a quarter of them, plus
 	---the workspace's name, which also drops words it begins (meiosimengine-8d)
 	function shared_words.of(tabs)
+		local first = is_windows and FANCY and tabs and tabs[1] and tabs[1].tab_id
+		if first then
+			local now = os.time()
+			if now ~= second then
+				batches, second = {}, now
+			end
+			local hit = batches[first]
+			if hit and hit.count == #tabs then
+				shared_words.workspace = hit.workspace
+				return hit.words
+			end
+		end
 		local seen, labels = {}, 0
 		for _, tab in ipairs(tabs or {}) do
 			for _, pane in ipairs(tab.panes or { tab.active_pane }) do
@@ -3291,9 +3550,13 @@ do
 			end
 		end
 		local ok, ws = pcall(wezterm.mux.get_active_workspace)
+		shared_words.workspace = nil
 		if ok and ws and #ws >= 3 and ws ~= "default" then
 			shared_words.workspace = ws:lower()
 			shared[shared_words.workspace] = true
+		end
+		if first then
+			batches[first] = { count = #tabs, words = shared, workspace = shared_words.workspace }
 		end
 		return shared
 	end
@@ -3317,14 +3580,16 @@ do
 	end
 end
 
----Frame units one pane wants: dot + space + label. Nil = no topic (costs a `+N`).
+---Frame units one pane wants: dot + agent icon + space + label. Nil = no topic (costs a
+---`+N`).
 local function pane_demand(pane, terse, shared)
 	local label = pane_label(pane)
 	if label == nil then
 		return nil
 	end
 	label = shared_words.drop(label, shared)
-	return frame.width(terse and strip_filler(label) or label) + frame.glyph + frame.space
+	return frame.width((terse and strip_filler(label) or label) .. late.agent_icon(pane))
+		+ frame.glyph + frame.space
 end
 
 ---Largest cap W with sum(min(demand, W)) <= budget (water-fill). One cap per tab so
@@ -3446,6 +3711,43 @@ local function label_width(tab, tabs, overhead, shared)
 	return math.max(1, math.min(SOLO_BUDGET * frame.char, fill_cap(demands, room)))
 end
 
+-- Which model a pane runs, beside its status dot, from CC Agents (fonts/build.py): a shape
+-- and a colour per model, the maker's logo for one without its own
+do
+	local CLAUDE, OPENAI, BOOK, STARS = "\u{100000}", "\u{100001}", "\u{100002}", "\u{100003}"
+	local ICONS = {
+		{ "fable", BOOK, "#f5c2e7" },
+		{ "opus", CLAUDE, "#d97757" },
+		{ "sonnet", CLAUDE, "#89b4fa" },
+		{ "haiku", CLAUDE, "#94e2d5" },
+		{ "astra", STARS, "#cdd6f4" },
+		{ "^gpt", OPENAI, "#9399b2" },
+	}
+
+	---@return string glyph, "" for a pane that is not an agent or a model not yet reported
+	---@return string|nil colour
+	late.agent_icon = function(pane)
+		local reg = digest_rows()[tostring(pane.pane_id)]
+		local sid = reg and reg.sid ~= "" and reg.sid
+		if not sid then
+			local rec = read_pane_state(pane.pane_id)
+			sid = rec and rec.sid ~= "" and rec.sid
+		end
+		local model = sid and read_context(sid).model
+		if model then
+			for _, icon in ipairs(ICONS) do
+				if model:find(icon[1]) then
+					return icon[2], icon[3]
+				end
+			end
+		end
+		if reg and reg.codex then
+			return OPENAI, "#9399b2"
+		end
+		return ""
+	end
+end
+
 late.format_tab = function(tab, tabs)
 	local prefix = tab_prefix(tab.tab_index + 1)
 	local pinned = tab.tab_title or ""
@@ -3464,8 +3766,11 @@ late.format_tab = function(tab, tabs)
 			if label then
 				local status, detail = pane_status(pane, working)
 				local fg = pane_identity(pane.pane_id)
+				local icon, icon_colour = late.agent_icon(pane)
 				table.insert(labels, {
 					text = shared_words.drop(label, shared),
+					icon = icon,
+					icon_colour = icon_colour,
 					active = on_screen and pane.is_active,
 					status = status,
 					detail = detail,
@@ -3485,9 +3790,12 @@ late.format_tab = function(tab, tabs)
 			local label, working = pane_label(tab.active_pane)
 			local status, detail = pane_status(tab.active_pane, working)
 			local zfg = pane_identity(tab.active_pane.pane_id)
+			local icon, icon_colour = late.agent_icon(tab.active_pane)
 			labels = {
 				{
 					text = label and shared_words.drop(label, shared) or tab.active_pane.title or "",
+					icon = icon,
+					icon_colour = icon_colour,
 					active = on_screen,
 					status = status,
 					detail = detail,
@@ -3564,12 +3872,17 @@ late.format_tab = function(tab, tabs)
 				if marker == "" then
 					marker = label.active and "◆" or "●"
 				end
-				-- dot = status colour, name = identity colour
+				-- dot = status colour, logo = model colour, name = identity colour
 				table.insert(items, { Attribute = { Intensity = label.active and "Bold" or "Normal" } })
 				table.insert(items, { Foreground = { Color = colour } })
-				table.insert(items, { Text = marker .. " " })
+				table.insert(items, { Text = marker })
+				if label.icon ~= "" then
+					table.insert(items, { Foreground = { Color = label.icon_colour } })
+					table.insert(items, { Text = label.icon })
+				end
 				table.insert(items, { Foreground = { Color = label.identity or TAB_COLOURS.waiting } })
-				table.insert(items, { Text = frame.fit(text, per - frame.width(marker .. " ")) })
+				local lead = marker .. label.icon .. " "
+				table.insert(items, { Text = " " .. frame.fit(text, per - frame.width(lead)) })
 			end
 		end
 
@@ -3616,7 +3929,10 @@ do
 		if geom then
 			parts[#parts + 1] = geom.bar .. "/" .. geom.reserve .. "/" .. geom.tabs
 		end
-		for _, t in ipairs(tabs) do
+		-- A fancy tab's width depends on the tab count and its own panes.
+		-- Let shared-word elision catch up on the next heartbeat on Windows,
+		-- so a spinner doesn't walk every pane once for every tab.
+		for _, t in ipairs(is_windows and FANCY and { tab } or tabs) do
 			parts[#parts + 1] = t.tab_id .. "," .. (t.tab_title or "") .. ","
 				.. tostring(t.is_active) .. "," .. tostring(t.active_pane.is_zoomed)
 			for _, p in ipairs(t.panes or { t.active_pane }) do
@@ -3702,12 +4018,12 @@ fleet_key({
 	action = wezterm.action_callback(function(window, pane)
 		local choices = claude_peer_choices(read_session_id(pane:pane_id()))
 		if #choices == 0 then
-			notify(window, "wezterm", "No other live Claude sessions")
+			notify(window, "wezterm", "No other live fleet sessions")
 			return
 		end
 		window:perform_action(
 			act.InputSelector({
-				title = "Claude sessions",
+				title = "Fleet sessions",
 				description = "Pick a session: its name is typed in at the cursor.",
 				fuzzy = true,
 				fuzzy_description = "session: ",
@@ -4384,7 +4700,11 @@ do
 				pick_name(r.pane)))
 		end
 		file:close()
-		os.rename(PICK_FILE .. ".tmp", PICK_FILE)
+		if not os.rename(PICK_FILE .. ".tmp", PICK_FILE) then
+			if not os.remove(PICK_FILE) or not os.rename(PICK_FILE .. ".tmp", PICK_FILE) then
+				wezterm.log_error("pick rename failed")
+			end
+		end
 	end
 	-- from the fast tick: a read_dir, and the ranking only while a toast is up
 	late.publish_pick = function(pane)
@@ -4735,7 +5055,7 @@ local function board_in_tab(tab)
 end
 
 -- ============================================================
--- Claude: switch workspace (LEADER+w), with per-state counts, top topic, branch + dirty.
+-- Fleet: switch workspace (LEADER+w), with per-state counts, top topic, branch + dirty.
 -- Alt-tab order (MRU, current last), deliberately not ranked by need: a list that
 -- reorders between presses cannot be learned. No forks and no screen reads; git comes from
 -- a background snapshot.
@@ -4750,12 +5070,13 @@ local WS_STATES = {
 	{ key = "parked", glyph = "◌", colour = TAB_COLOURS.parked },
 	{ key = "working", glyph = "◐", colour = TAB_COLOURS.working },
 	{ key = "stale", glyph = "·", colour = TAB_COLOURS.stale },
+	{ key = "unknown", glyph = "?", colour = TAB_COLOURS.unknown },
 	{ key = "ended", glyph = "›", colour = TAB_COLOURS.stale },
 }
 
 local WS_NAME_W = 18
 local WS_COUNT_W = 9
--- three cells x eight states
+-- Keep the usual column width. ws_pad allows overflow if all states occur.
 local WS_STATE_W = 24
 local WS_GIT_W = 22
 
@@ -4902,6 +5223,52 @@ local function read_git_snapshot()
 	return map
 end
 
+-- Fold each pane once. A managed registration has the authoritative state and
+-- name. An unmanaged CLI can supply a topic but never a fleet address.
+function digest.workspace_chat(id, title)
+	local key = tostring(id)
+	local reg = digest_rows()[key]
+	local rec = read_pane_state(id)
+	local hint = digest.picker[key]
+	local managed = reg and reg.codex
+	if managed or hint then
+		if os.time() - digest.epoch > 3 * DIGEST_MAX_AGE then
+			return
+		end
+		local batch = hint and hint.kind == "exec"
+		local topic = managed or hint.name
+		if managed then
+			local title = digest.topics[reg.sid]
+			if title and title ~= managed then topic = title .. "  @" .. managed end
+		end
+		if topic == "" then
+			local label = not has_claude_glyph(title) and pane_label({ title = title })
+			topic = label and label:lower() ~= "codex" and label or hint.dir
+		end
+		local status = batch and "working" or "unknown"
+		if managed then
+			if rec and rec.sid == reg.sid and rec.state == "ended" and rec.at >= reg.seen then
+				return
+			end
+			status = pane_status({ pane_id = id, title = title }, false)
+			if batch and status == "waiting" and (not rec or rec.detail == "start") then
+				status = "working"
+			end
+		end
+		local prefix = batch and "Codex exec" or "Codex"
+		return status, prefix .. (topic ~= "" and " · " .. topic or ""),
+			managed and math.max(reg.seen, rec and rec.at or 0) or 0, identity_of(managed and reg.sid or hint.hue)
+	end
+	if rec and digest.inactive[key] == rec.sid and not reg then
+		return
+	end
+	if reg or rec or has_claude_glyph(title) then
+		local status = rec and rec.state == "ended" and "ended"
+			or pane_status({ pane_id = id, title = title }, is_working(title))
+		return status, pane_label({ pane_id = id, title = title }), (rec and rec.at) or (reg and reg.seen) or 0
+	end
+end
+
 workspace_picker = function(window, pane)
 	local rooms = {}
 	local order = {}
@@ -4921,7 +5288,7 @@ workspace_picker = function(window, pane)
 	for _, mux_window in ipairs(wezterm.mux.all_windows()) do
 		-- listed even if empty
 		local ws = mux_window:get_workspace()
-		local r = ws and room(ws)
+		local r = ws and not closed_ws.staging(ws) and room(ws)
 		for _, tab in ipairs(r and mux_window:tabs() or {}) do
 			for _, p in ipairs(tab:panes()) do
 				local ok, title = pcall(function()
@@ -4929,24 +5296,15 @@ workspace_picker = function(window, pane)
 				end)
 				title = (ok and title) or ""
 				local id = p:pane_id()
-				local rec = read_pane_state(id)
-				-- a chat: hook state or a Claude title
-				if rec ~= nil or has_claude_glyph(title) then
-					local status
-					if rec ~= nil and rec.state == "ended" then
-						status = "ended"
-					else
-						status = pane_status({ pane_id = id, title = title }, is_working(title))
-					end
+				local status, label, at, hue = digest.workspace_chat(id, title)
+				if status then
 					r[status] = r[status] + 1
 					if status ~= "ended" then
 						r.chats = r.chats + 1
 					end
 					-- topic: titled first, then loudest, then most recent
-					local label = pane_label({ title = title })
 					local weight = NEED[status] or 0
-					local named = (label ~= nil and label ~= "new") and 1 or 0
-					local at = (rec and rec.at) or 0
+					local named = (label ~= nil and label ~= "new" and status ~= "unknown") and 1 or 0
 					if named > r.named
 						or (named == r.named and weight > r.weight)
 						or (named == r.named and weight == r.weight and at > r.at)
@@ -4955,6 +5313,8 @@ workspace_picker = function(window, pane)
 						r.weight = weight
 						r.at = at
 						r.topic = label or r.topic
+						r.hue = hue
+						r.cold = status == "stale" or status == "ended"
 					end
 				end
 			end
@@ -5086,8 +5446,7 @@ workspace_picker = function(window, pane)
 
 		-- topic last, so fuzzy matching reaches it
 		if r.topic ~= "" then
-			local cold = r.weight <= NEED.stale
-			table.insert(label, { Foreground = { Color = cold and TAB_COLOURS.stale or TAB_COLOURS.active } })
+			table.insert(label, { Foreground = { Color = r.cold and TAB_COLOURS.stale or r.hue or TAB_COLOURS.active } })
 			table.insert(label, { Text = unspaced(r.topic) })
 		end
 
@@ -5097,7 +5456,7 @@ workspace_picker = function(window, pane)
 	window:perform_action(
 		act.InputSelector({
 			title = "Workspaces",
-			description = "Alt-tab order. ⚠ blocked · ✓ just finished · ✳ waiting on you · ◐ working · · cold · › exited · closed reopens its last save",
+			description = "Alt-tab order. ⚠ blocked · ✓ just finished · ✳ waiting on you · ◐ working · · cold · ? unknown · › exited · closed reopens its last save",
 			fuzzy = true,
 			fuzzy_description = "workspace: ",
 			choices = choices,
@@ -5113,6 +5472,10 @@ workspace_picker = function(window, pane)
 						name = ws,
 						spawn = cwd and { cwd = cwd } or nil,
 					}), target)
+					return
+				end
+				-- The topic is a preview. Keep the workspace's active tab and pane.
+				if ws == win:active_workspace() then
 					return
 				end
 				-- raise its own GUI window; detached or typed names fall through to a switch
@@ -5221,11 +5584,21 @@ local function tab_has_live_claude(tab)
 		local ok, info = pcall(function()
 			return p:get_foreground_process_info()
 		end)
-		if ok and info and is_claude(info.argv or {}) then
+		if digest_rows()[tostring(p:pane_id())] then
 			return true
 		end
-		if is_windows and digest_rows()[tostring(p:pane_id())] then
-			return true
+		-- Unknown ownership takes the split path. On SSH only the shell
+		-- knows when it is at a prompt. It clears the marker at preexec.
+		if is_windows then
+			local got, vars = pcall(p.get_user_vars, p)
+			if not got or not vars or vars.CC_SHELL ~= "idle" then
+				return true
+			end
+		else
+			local exe = ok and info and (info.executable or ""):match("([^/]+)$")
+			if exe ~= "zsh" and exe ~= "bash" and exe ~= "fish" and exe ~= "sh" then
+				return true
+			end
 		end
 	end
 	return false
@@ -5372,8 +5745,8 @@ wezterm.on("augment-command-palette", function()
 	return out
 end)
 
--- TEMP-RT: where the status tick's time goes, per helper (nested ones count twice)
-do
+-- Where the status tick's time goes, per helper (nested ones count twice)
+if RT then
 	local function wrap(name, fn)
 		if type(fn) ~= "function" then
 			return fn
@@ -5405,8 +5778,7 @@ do
 	pane_flagged = wrap("pane_flagged", pane_flagged)
 	load_notes = wrap("load_notes", load_notes)
 	cache_cold_at = wrap("cache_cold_at", cache_cold_at)
+	RT.log("eval", RT.t0)
 end
--- /TEMP-RT
 
-RT.log("eval", RT.t0) -- TEMP-RT
 return config

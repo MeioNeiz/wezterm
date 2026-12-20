@@ -1,13 +1,6 @@
 #!/bin/bash
-# PostToolUse: tells a session to hand over as its context fills, by tokens, not %: recall
-# drops with token count whatever the window. A fresh session starts at 31-40k (system
-# prompt, tools, CLAUDE.md), so SOFT leaves about 110k of work: finish the task, start no
-# other. Research (agent-handover-threshold): 150-250k on 1M windows; the old 70-100k
-# figures assumed 200k windows.
-# FIRM, hand over now, then every 25k: Codex compacts its 1M models at about 200k. Past
-# HARD every 10k: current Claude models score measurably worse past 256k.
-# Tokens = used_pct x window from the statusLine's cache/context/<sid>; silent without it
-# and in subagents, which can't hand over. Builtins only below SOFT: runs on every tool call.
+# PostToolUse. Provisional budgets use measured input and Claude's own percentage.
+# A percentage can refer to the auto-compact window, so never infer exact tokens.
 # Attended (Jacob typed into it within ATTENDED s; arg `prompt`, UserPromptSubmit, records
 # when): same levels, but hand over with --keep so the source stays open while he uses it.
 # Test: hooks/cc-context-nag.sh --test
@@ -15,12 +8,13 @@ if [[ ${1:-} == --test ]]; then
 	self=$0 fails=0
 	HOME=$(mktemp -d)
 	export HOME
-	mkdir -p "$HOME/.claude/cache/context"
+	mkdir -p "$HOME/.claude/cache/context" "$HOME/.claude/bin"
+	ln -s "$(cd "$(dirname "$self")/../bin" && pwd)/cc-codex" "$HOME/.claude/bin/cc-codex"
 	typed() {
 		printf '{"session_id":"s1","prompt":"%s"}' "$1" | "$self" prompt
 	}
 	at() {
-		printf '%s\t%s\t1\n' "$1" "$2" >"$HOME/.claude/cache/context/s1"
+		printf '%s\t%s\t1\t-\t-\t-\t-\t-\t-\t-\t-\t%s\tclaude-opus-test\t0\tstatusLine\t-\t%s\n' "$1" "$2" "$(($1 * $2 / 100))" "$(date +%s)" >"$HOME/.claude/cache/context/s1"
 		echo "{\"session_id\": \"s1\",\"tool_input\":{\"c\":\"\\\"session_id\\\":\\\"x\\\"\"}$3}" |
 			"$self" | jq -r '.hookSpecificOutput.additionalContext // empty'
 	}
@@ -42,13 +36,13 @@ if [[ ${1:-} == --test ]]; then
 	check "Context at 260k (26%)," 26 1000000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
 	check "" 40 200000
-	check "Context at 150k (75%)." 75 200000
+	check "Context at 150k (75%)" 75 200000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
 	typed '<cross-session-message from=x>hi'
 	check "Context at 150k (15%)." 15 1000000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
 	CC_SPAWN_PROMPT=1 typed '# Handover'
-	check "Context at 150k (15%). Answers get worse as context grows. Finish the task in hand but start no other in this session: at the next natural break (step committed, state in notes) hand over with the fleet skill, cc-handover --new (" 15 1000000
+	check "Context at 150k (15%). Save" 15 1000000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
 	mkdir -p "$HOME/.claude/fleet/gathered"
 	printf '9\ts1\tn\t1\n' >"$HOME/.claude/fleet/gathered/10"
@@ -64,7 +58,7 @@ if [[ ${1:-} == --test ]]; then
 	exit $fails
 fi
 
-SOFT=150 FIRM=200 HARD=250 ATTENDED=600
+ATTENDED=600
 state=$HOME/.claude/cache/context-nag
 read -r -d '' in
 
@@ -91,19 +85,25 @@ fi
 
 [[ $in =~ \"session_id\":\ ?\"([^\"]+)\" ]] || exit 0
 sid=${BASH_REMATCH[1]}
+[[ ! -f $HOME/.codex/fleet/transfers/$sid ]] || exit 0
 ctx=$HOME/.claude/cache/context/$sid
 [[ -r $ctx ]] || exit 0
-IFS=$'\t' read -r pct win _ <"$ctx"
-[[ $pct =~ ^[0-9]+$ && $win =~ ^[0-9]+$ ]] || exit 0
-k=$((pct * win / 100000))
-((k >= SOFT)) || exit 0
-
-if ((k < FIRM)); then level=$SOFT
-elif ((k < HARD)); then level=$((FIRM + (k - FIRM) / 25 * 25))
-else level=$((HARD + (k - HARD) / 10 * 10)); fi
+IFS=$'\t' read -r pct win _ _ _ _ _ _ _ _ _ used model _ _ _ stamp _ <"$ctx"
+[[ $pct =~ ^[0-9]+$ && $win =~ ^[1-9][0-9]*$ && $used =~ ^[1-9][0-9]*$ && $stamp =~ ^[0-9]+$ ]] || exit 0
+now=$(date +%s)
+((now - stamp >= -5 && now - stamp <= 300)) || exit 0
+read -r soft firm hard ps pf ph < <("$HOME/.claude/bin/cc-codex" levels "$sid" "$model" "$win" 2>/dev/null) || exit 0
+k=$((used / 1000))
+if ((used >= hard || pct >= ph)); then level=$((3000000 + k / 10))
+elif ((used >= firm || pct >= pf)); then level=$((2000000 + (used > firm ? (used - firm) / 25000 : 0)))
+elif ((used >= soft || pct >= ps)); then level=1000000
+else
+	[[ ! -f $state/$sid ]] || rm -f "$state/$sid"
+	exit 0
+fi
 last=0
-[[ -r $state/$sid ]] && read -r last <"$state/$sid"
-[[ $last =~ ^[0-9]+$ ]] || last=0
+[[ -r $state/$sid ]] && read -r last previous <"$state/$sid"
+[[ $last =~ ^[0-9]+$ && $previous == "$model/$win" ]] || last=0
 ((last < level)) || exit 0
 [[ -z $(jq -r '.agent_id // empty' <<<"$in" 2>/dev/null) ]] || exit 0
 # Handed over already (a source cc-handover listed, kept open for Jacob): nagged, it hands
@@ -115,7 +115,6 @@ done
 typed=0
 [[ -r $state/$sid.typed ]] && read -r typed <"$state/$sid.typed"
 [[ $typed =~ ^[0-9]+$ ]] || typed=0
-now=$(date +%s)
 attended=false
 ((now - typed < ATTENDED)) && attended=true
 mkdir -p "$state" 2>/dev/null
@@ -124,20 +123,14 @@ at="Context at ${k}k ($pct%)"
 how="cc-handover --new"
 $attended && how="cc-handover --new --keep (Jacob is using this session, so it stays open \
 while he uses it; if he asks for the handover himself, plain --new)"
-echo "$level" >"$state/$sid"
+echo "$level $model/$win" >"$state/$sid"
 
-if ((level == SOFT)); then
-	msg="$at. Answers get worse as context grows. Finish the task in hand but start no other \
-in this session: at the next natural break (step committed, state in notes) hand over with the fleet skill, \
-$how (the successor keeps your name). Carry on past it only when a restart \
-costs more than it saves, such as mid-debug with what you know not yet written down."
-elif ((level < HARD)); then
-	msg="$at: hand over now. Write the state to your notes, then $how \
-(fleet skill). Carry on only for a concrete reason, and say it in your next reply."
+if ((level == 1000000)); then
+	msg="$at. Save decisions and outstanding checks. At a safe boundary consider $how."
+elif ((level < 3000000)); then
+	msg="$at: plan a handover. Save the worktree state and next action, then use $how if authorised."
 else
-	msg="$at, past where recall measurably degrades: stop work and hand over now. Write the \
-state to your notes, then $how \
-(fleet skill). Tell Jacob why if you cannot."
+	msg="$at, near the provisional limit. Checkpoint now and use $how at an authorised safe boundary."
 fi
 jq -n --arg m "$msg" '{hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: $m}}'
 exit 0

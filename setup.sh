@@ -15,6 +15,18 @@ link() {
 	fi
 }
 
+# Explicitly scoped installation for a machine with an existing Claude fleet.
+if [[ ${1:-} == --codex-only ]]; then
+	link "$repo/bin/cc-codex" "$HOME/.claude/bin/cc-codex"
+	link "$HOME/.claude/bin/cc-codex" "$HOME/.local/bin/cc-codex"
+	link "$repo/bin/cc-bridge-check" "$HOME/.claude/bin/cc-bridge-check"
+	link "$HOME/.claude/bin/cc-bridge-check" "$HOME/.local/bin/cc-bridge-check"
+	exec "$repo/bin/cc-codex" install
+fi
+if [[ ${1:-} == --sync ]]; then sync=true
+elif [[ $# == 0 ]]; then sync=false
+else echo "usage: setup.sh [--codex-only|--sync]" >&2; exit 2; fi
+
 # cc-toast: the on-screen toast wz notify raises on macOS. A build product, so gitignored;
 # rebuilt when the source is newer
 if [ "$(uname)" = Darwin ] && [ -f "$repo/toast/cc-toast.swift" ]; then
@@ -32,6 +44,7 @@ link "$repo/wezterm.lua" "$HOME/.wezterm.lua"
 [ "$(uname)" = Darwin ] && link "$repo/karabiner" "$HOME/.config/karabiner"
 link "$repo/statusline.sh" "$HOME/.claude/statusline.sh"
 link "$repo/skills/fleet" "$HOME/.claude/skills/fleet"
+link "$repo/fonts" "$HOME/.claude/fonts" # wezterm.lua font_dirs: the agent logos
 for f in "$repo"/hooks/*; do
 	link "$f" "$HOME/.claude/hooks/${f##*/}"
 done
@@ -46,6 +59,10 @@ if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
 	link "$repo/wsl/wezterm" "$HOME/.claude/bin/wezterm"
 	link "$HOME/.claude/bin/wezterm" "$HOME/.local/bin/wezterm"
 fi
+if command -v codex >/dev/null && grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+	"$repo/bin/cc-codex" install
+fi
+if $sync; then
 # sync: each commit pushes itself; an hourly pull (systemd, or launchd on macOS) reruns
 # this script (sync/)
 link "$repo/sync/post-commit" "$repo/.git/hooks/post-commit"
@@ -84,6 +101,7 @@ PLIST
 		launchctl bootout "gui/$(id -u)/local.wezterm-pull" 2>/dev/null || true
 		launchctl bootstrap "gui/$(id -u)" "$agent"
 	fi
+fi
 fi
 # Caps are shared by every machine. A machine's own copy predates that: kept beside it
 lim="$HOME/.claude/account-limits"
@@ -138,13 +156,13 @@ def norm: gsub("\""; "") | sub("^~"; "$HOME") | split($home) | join("$HOME");
 	{ key: "PermissionRequest", value: { hooks: [hook("asking")] } }
 ] as $want
 | reduce $want[] as $e (.;
-	([.hooks[$e.key][]?.hooks[]?.command | norm]) as $got
+	([.hooks[$e.key][]?.hooks[]? | select(.type == "command" and (.command | type) == "string") | .command | norm]) as $got
 	| [$e.value.hooks[] | select((.command | norm) as $c | $got | any(.[]; . == $c) | not)] as $missing
 	| if ($missing | length) == 0 then .
 	  else .hooks[$e.key] = ((.hooks[$e.key] // []) + [$e.value + { hooks: $missing }]) end
 	| if ($e.value | has("matcher")) then
 		[$e.value.hooks[].command | norm] as $mine
-		| .hooks[$e.key] |= map(if any(.hooks[]?.command | norm; IN($mine[]))
+		| .hooks[$e.key] |= map(if any(.hooks[]? | select(.type == "command" and (.command | type) == "string") | .command | norm; IN($mine[]))
 			then .matcher = $e.value.matcher else . end)
 	  else . end)
 | .statusLine //= { type: "command", command: "\"$HOME/.claude/statusline.sh\"" }

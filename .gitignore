@@ -2,3 +2,8 @@
 bin/cc-toast
 karabiner/automatic_backups/
 karabiner/assets/
+
+# Local coordinator identity and private status projection
+/docs/notes/.fleet-coordinator.json
+/docs/notes/*/fleet-status.md
+__pycache__/

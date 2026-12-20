@@ -29,9 +29,10 @@ if [[ $OSTYPE == darwin* ]]; then MTIME=(-f %m); else MTIME=(-c %Y); fi
 
 usage() {
 	cat <<'USAGE'
-cc-roster - live Claude sessions, their state and their pane, without titles
+cc-roster - live Claude and Codex sessions, their state and their pane, without titles
 
   cc-roster            sid, name, status, detail, pane, cwd, pid, seen, started
+  cc-roster --provider <target>  claude or codex
   cc-roster --pane <target>  just the pane id holding <target>
   cc-roster --sid <target>   just the session id of <target>
   cc-roster --row <target>   the whole row for <target>
@@ -48,6 +49,7 @@ execution", and an address that has since been renamed still lands.
   #<epoch>
   <pane>  <sid>  <status>  <waitingFor>  <seen_ms>
 
+Claude rows with a known folder append claude and cwd. Codex appends codex, name and cwd.
 The hook states are left out: wezterm.lua reads those per pane already.
 USAGE
 }
@@ -56,6 +58,11 @@ mode=all
 want=""
 aliases=""
 case ${1:-} in
+--provider)
+	id=$("$0" --sid "${2:-}") || exit 1
+	[[ -n $id ]] || exit 1
+	if [[ -f $HOME/.codex/fleet/records/$id.json ]]; then echo codex; else echo claude; fi
+	exit 0 ;;
 --pane | --sid | --row | --name)
 	mode=${1#--}
 	want=${2:-}
@@ -69,7 +76,7 @@ esac
 
 # Former names ride as a tenth column only where they are resolved: cc-peers reads nine.
 case $mode in
-pane | sid | row) aliases=1 ;;
+pane | sid | row | digest) aliases=1 ;;
 esac
 
 # Mirrors Claude's resolver, which SendMessage uses too: names are keyed trimmed,
@@ -128,15 +135,39 @@ resolve() {
 	[[ -n $col ]] || { match_name "$want" "$out"; return; }
 	awk -F'\t' -v v="$want" -v c="$col" -v out="$out" -v OFS='\t' '
 		$c == v {
-			if (out > 0) print $out
-			else print $1, $2, $3, $4, $5, $6, $7, $8, $9
-			found = 1; exit
+			result = out > 0 ? $out : $1 OFS $2 OFS $3 OFS $4 OFS $5 OFS $6 OFS $7 OFS $8 OFS $9
+			found++
 		}
-		END { if (!found) exit 1 }'
+		END { if (found != 1) exit 1; print result }'
 }
+
+# A Codex tool sandbox cannot see host pids. A recent host digest supplies
+# read-only discovery there. Never publish a sandbox scan over the host's.
+snapshot="$HOME/.claude/cache/fleet-live"
+if [[ -n ${CODEX_THREAD_ID:-} && -r /proc/1/comm && $(</proc/1/comm) == codex ]]; then
+	[[ $mode != digest && -r $snapshot ]] || exit 1
+	at=$(stat -c %Y "$snapshot") || exit 1
+	age=$(($(date +%s) - at))
+	((age >= 0 && age < 30)) || { echo "cc-roster: host snapshot expired or clock changed" >&2; exit 1; }
+	case $mode in
+	pane) resolve "$want" 5 <"$snapshot" ;;
+	sid) resolve "$want" 1 <"$snapshot" ;;
+	row) resolve "$want" 0 <"$snapshot" ;;
+	name) resolve "$want" 2 <"$snapshot" ;;
+	*) cut -f1-9 "$snapshot" ;;
+	esac
+	exit $?
+fi
 
 # waitingFor is what a "waiting" session is asking. The name is emitted as its key, so
 # nothing downstream shows an address with a space in it.
+codex_rows=""
+files=("$REGISTRY"/*.json)
+if [[ -d /proc/self && -d $HOME/.codex/fleet/live ]]; then
+	# Isolate malformed records and keep the validated pane with its native UUID.
+	codex_rows=$("$HOME/.claude/bin/cc-codex" registry --all) || exit 1
+	files=()
+fi
 registry=$(jq -r '
 	def key: (. // "") | ascii_downcase
 		| sub("^\\s+"; "") | sub("\\s+$"; "") | gsub("\\s+"; "-");
@@ -147,10 +178,13 @@ registry=$(jq -r '
 	    ((.statusUpdatedAt // .updatedAt // 0) | tostring),
 	    ((.startedAt // 0) | tostring),
 	    ([ (.formerNames // [])[]
-	       | select(.sessionId == $r.sessionId) | .name | key ] | join("\u001f")) ]
-	| @tsv' "$REGISTRY"/*.json 2>/dev/null)
+	       | select(.sessionId == $r.sessionId) | .name | key ] | join("\u001f")), (.fleetPane // "") ]
+	| @tsv' "${files[@]}" <(printf '%s\n' "$codex_rows") 2>/dev/null)
 
-[[ -n $registry ]] || exit 0
+if [[ -z $registry && $mode != digest ]]; then
+	[[ $mode == all ]] && exit 0
+	exit 1
+fi
 
 # A dead pid leaves its registry file behind. One ps joined in awk rather than kill -0
 # in a bash loop, which cannot read tab-separated rows with an empty field.
@@ -165,7 +199,7 @@ printf '%s\n' "$registry" >"$work/registry"
 	xargs -0 awk 'FNR == 1 { print $0 "\t" FILENAME }' 2>/dev/null) >"$work/panes"
 
 case $mode in
-all | row)
+all | row | digest)
 	(cd "$PANE_STATE" 2>/dev/null && ls 2>/dev/null | tr '\n' '\0' |
 		xargs -0 awk 'FNR == 1 { print FILENAME "\t" $0 }' 2>/dev/null) >"$work/states"
 	;;
@@ -203,7 +237,7 @@ fi
 # honoured while newer, so an Esc on a dialog, which fires no Stop, cannot strand it.
 awk -F'\t' -v OFS='\t' -v panefile="$work/panes" \
 	-v statefile="$work/states" -v pidfile="$work/pids" -v aliases="$aliases" \
-	-v rl_resets="$rl_resets" '
+	-v digest_mode="$mode" -v rl_resets="$rl_resets" '
 BEGIN {
 	srand(); now = srand()
 	# at, span, label per account
@@ -240,35 +274,46 @@ BEGIN {
 	sid = $1; name = $2; status = $3; detail = $4; cwd = $5; pid = $6
 	seen = $7; started = $8; former = $9
 	if (!(pid + 0 in alive)) next
-	pn = (sid in pane) ? pane[sid] : "-"
+	pn = $10 != "" ? $10 : ((sid in pane) ? pane[sid] : "-")
 	if (pn != "-" && (pn in hook_state) && (hook_sid[pn] == "" || hook_sid[pn] == sid)) {
 		hs = hook_state[pn]
 		newer = (hook_at[pn] + 1) * 1000 > seen
 		quiet = (status == "idle" || status == "shell")
-		if ((hs == "asking" && newer) || (hs == "errored" && (newer || quiet))) {
+		if (status != "busy" && status != "waiting" && \
+			((hs == "asking" && newer) || (hs == "errored" && (newer || quiet)))) {
 			status = hs
 			if (hook_detail[pn] != "") detail = hook_detail[pn]
-		} else if (hs == "parked" && status != "shell" \
+		} else if (hs == "parked" && status != "waiting" && status != "shell" \
 			&& (newer || (status == "idle" && hook_detail[pn] != "shell"))) {
 			status = "busy"
 			if (hook_detail[pn] ~ /^resumes /) detail = hook_detail[pn]
 		}
 	}
-	if (aliases) print sid, name, status, detail, pn, cwd, pid, seen, started, former
+	if (digest_mode == "digest") print sid, name, status, detail, pn, cwd, pid, seen, started, former, $3, $4
+	else if (aliases) print sid, name, status, detail, pn, cwd, pid, seen, started, former
 	else print sid, name, status, detail, pn, cwd, pid, seen, started
 }' "$work/registry" | sort -t$'\t' -k9,9n |
 	case $mode in
 	pane) resolve "$want" 5 ;;
 	sid) resolve "$want" 1 ;;
 	row) resolve "$want" 0 ;;
-	name) awk -F'\t' -v p="$want" '$5 == p { print $2; found = 1; exit }
-	      END { if (!found) exit 1 }' ;;
+	name) resolve "$want" 2 ;;
 	digest)
 		# Written whole then renamed, so the one-second Lua reader never sees half a file.
 		mkdir -p "${DIGEST%/*}" 2>/dev/null
+		cat >"$work/live"
+		cut -f1-10 "$work/live" >"$snapshot.$$" && mv -f "$snapshot.$$" "$snapshot"
 		{
 			printf '#%s\n' "$(date +%s)"
-			awk -F'\t' -v OFS='\t' '$5 != "-" { print $5, $1, $3, $4, $8 }'
+			awk -F'\t' -v OFS='\t' 'FILENAME == ARGV[1] { c[$1]=1; next }
+				$5 != "-" { if ($1 in c) print $5,$1,$11,$12,$8,"codex",$2,$6
+					else if (substr($6,1,1)=="/") print $5,$1,$11,$12,$8,"claude",$6
+					else print $5,$1,$11,$12,$8 }' \
+				<(printf '%s\n' "$codex_rows" | jq -r 'select(.fleetPane) | .sessionId') "$work/live"
+			# Display hints only. Never enter the roster, session map or restore list.
+			if [[ -d /proc/self && -x $HOME/.claude/bin/cc-codex ]]; then
+				"$HOME/.claude/bin/cc-codex" picker --registered < <(awk -F'\t' '{print $5 "\t" $1}' "$work/live") || :
+			fi
 		} >"$DIGEST.$$" && mv -f "$DIGEST.$$" "$DIGEST" || rm -f "$DIGEST.$$"
 		;;
 	*) cat ;;
@@ -306,7 +351,8 @@ reap() {
 		k="lp_$p"
 		if [[ -z ${!k:-} ]]; then
 			rm -f "$PANE_STATE/$p" "$PANE_MAP/$p" "$HOME/.claude/fleet/gathered/$p" \
-				"$HOME/.claude/fleet/gathered/$p.name"
+				"$HOME/.claude/fleet/gathered/$p.name" "$HOME/.claude/fleet/gathered/$p.receiver" \
+				"$HOME/.claude/fleet/gathered/$p.confirmed"
 			continue
 		fi
 		[[ $f == "$PANE_MAP/$p" ]] || continue

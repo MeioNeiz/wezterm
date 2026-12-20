@@ -11,7 +11,7 @@ source "$HOME/.claude/bin/cc-account" --lib
 # Cleared, not filtered: the session a human would have started from a plain shell.
 # TERM_PROGRAM=kitty as in the zsh alias: as WezTerm, claude wraps frames in synchronized
 # updates and the mux freezes the pane on an unclosed one; FORCE_HYPERLINK keeps OSC 8 links
-readonly CLEAN_ENV=(env
+readonly CLEAN_ENV=(env -u CODEX_THREAD_ID -u CC_CODEX_NAME -u CC_FLEET_TRANSFER
 	-u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SESSION_ID
 	-u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_MESSAGING_SOCKET
 	-u CLAUDE_CODE_MESSAGING_TOKEN -u CLAUDE_CODE_EXECPATH
@@ -36,17 +36,24 @@ cc-spawn - start a Claude session in a new pane, with a task
   --tab | --window   a new tab right of this one, or a new window in this pane's
                      workspace (outside wezterm: --workspace, never "default"). A
                      workspace has one window: one it already has gets a tab instead
+                     WSL agent tabs open at the end without taking focus and notify you
   --workspace <name> a new tab in that workspace's window; a new window only when the
                      workspace has none, so it is made if it does not exist
   --workspace auto   the workspace of --cwd's repo: one named after the folder, else the
                      one with most panes in it, else a new one named after the folder.
                      Resolving to this pane's own workspace splits beside it as usual
   --shell            a plain shell rather than Claude, for a pane to watch things in
-  --ask              leave permission prompts on (default: bypassed)
+  --interactive      allow a fresh tab without an opening prompt
+  --ask              request permission prompts explicitly
+  --managed          no effect, accepted for older commands: --codex already gives it
+  --fleet-ui         use the WezTerm Fleet footer for this Codex launch
   --effort <level>   low | medium | high | xhigh | max (default: settings, xhigh). Pick it
                      from the brief: low for a lookup, a verifier or a standby, the
                      default for real work. Effort is per session, so this is the only
                      moment it can be chosen
+  --codex            same as --account codex or --model codex. Optional prompt,
+                     --name sets the fleet address. Local TUI, high by default,
+                     --effort max overrides. --resume and --fork use Codex IDs.
   --model <model>    opus, sonnet, fable or a full id (default: settings)
   --account <name>   the claude.ai account it runs on (default: the one --cwd's folder
                      gets in ~/.claude/accounts; cc-account)
@@ -97,10 +104,19 @@ repo_workspace() {
 	root=${root%%/.claude/worktrees/*}
 	root=${root%/}
 	base=${root##*/}
-	wzcli list --format json 2>/dev/null | jq -r --arg root "$root" --arg a "$base" \
-		--arg b "${base#*-}" '
-		map(select(.workspace != "default") | {ws: .workspace,
-			cwd: ((.cwd // "") | sub("^file://[^/]*"; "") | sub("/$"; ""))})
+	local listing dirs
+	# One miss is common on WSL; guessing from no listing would open a stray workspace
+	listing=$(wzcli list --format json 2>/dev/null) ||
+		listing=$(sleep 1 && wzcli list --format json 2>/dev/null) || return 2
+	# Panes over the WSL SSH domain report no cwd: fall back to the session's own folder
+	dirs=$("$HOME/.claude/bin/cc-roster" 2>/dev/null | jq -Rn '
+		[inputs | split("\t") | select((.[4] // "") | test("^[0-9]+$")) | {(.[4]): .[5]}]
+		| add // {}') || dirs='{}'
+	jq -r --arg root "$root" --arg a "$base" --arg b "${base#*-}" \
+		--argjson dirs "${dirs:-"{}"}" '
+		map(select(.workspace != "default") | (.pane_id | tostring) as $p | {ws: .workspace,
+			cwd: ((.cwd // "") | sub("^file://[^/]*"; "") | sub("/$"; "")
+				| if . == "" then ($dirs[$p] // "") else . end)})
 		| group_by(.ws)
 		| map({ws: .[0].ws, all: length,
 			n: map(select(.cwd == $root or (.cwd | startswith($root + "/")))) | length,
@@ -108,14 +124,16 @@ repo_workspace() {
 				| $w == ($a | ascii_downcase) or $w == ($b | ascii_downcase))})
 		| map(select(.named or (.n > 0 and .n * 2 >= .all)))
 		| sort_by([(if .named then 0 else 1 end), -(.n / .all), -.n]) | .[0] // empty
-		| "\(.ws)\t\(.n)"' 2>/dev/null
+		| "\(.ws)\t\(.n)"' <<<"$listing" 2>/dev/null
 }
 
 cwd=""
 from=""
 where="--right"
 shell=false
+interactive=false
 ask=false
+managed=false
 dry=false
 worktree=false
 wtname=""
@@ -125,6 +143,9 @@ fork=""
 resume=""
 replace=""
 account=""
+codex=false
+fleet_ui=false
+transfer=""
 print_sid=false
 name=""
 workspace=""
@@ -141,15 +162,36 @@ while (($#)); do
 	--workspace) shift; workspace=${1:-}; where="window"
 		[[ -n $workspace ]] || die "--workspace needs a name" ;;
 	--shell) shell=true ;;
+	--interactive) interactive=true ;;
 	--ask) ask=true ;;
+	--managed) managed=true ;;
+	--fleet-ui) fleet_ui=true ;;
 	--effort) shift; effort=${1:-}; [[ -n $effort ]] || die "--effort needs a level" ;;
-	--model) shift; model=${1:-}; [[ -n $model ]] || die "--model needs a model" ;;
+	--codex) codex=true ;;
+	--transfer-id) shift; transfer=${1:-}; [[ $transfer =~ ^[a-f0-9-]{36}$ ]] || die "invalid transfer" ;;
+	--model)
+		shift
+		[[ -n ${1:-} ]] || die "--model needs a value"
+		if [[ $1 == codex ]]; then
+			codex=true
+		else
+			[[ -z $model ]] || die "multiple --model values"
+			model=$1
+		fi ;;
 	--worktree) worktree=true ;;
 	--worktree=*) worktree=true; wtname=${1#--worktree=} ;;
 	--fork) shift; fork=${1:-}; [[ -n $fork ]] || die "--fork needs a session id" ;;
 	--resume) shift; resume=${1:-}; [[ -n $resume ]] || die "--resume needs a session id" ;;
 	--replace) shift; replace=${1:-}; [[ -n $replace ]] || die "--replace needs a pane" ;;
-	--account) shift; account=${1:-}; [[ -n $account ]] || die "--account needs a name" ;;
+	--account)
+		shift
+		[[ -n ${1:-} ]] || die "--account needs a value"
+		if [[ $1 == codex ]]; then
+			codex=true
+		else
+			[[ -z $account ]] || die "multiple --account values"
+			account=$1
+		fi ;;
 	--print-sid) print_sid=true ;;
 	--name) shift; name=${1:-}; [[ -n $name ]] || die "--name needs a name" ;;
 	--squeeze) squeeze=true ;;
@@ -162,11 +204,21 @@ while (($#)); do
 	shift
 done
 
+if $managed && ! $codex; then die "--managed requires --codex"; fi
+if $fleet_ui && ! $codex; then die "--fleet-ui requires --codex"; fi
+if $codex; then
+	[[ -z $account ]] || die "cannot combine Codex with a Claude account"
+	if $shell || $print_sid || [[ -n $replace$wtname ]]; then
+		die "Codex cannot use --shell, named --worktree, --print-sid or --replace"
+	fi
+fi
+
 case $effort in
 "" | low | medium | high | xhigh | max) ;;
 *) die "--effort is low, medium, high, xhigh or max, not \"$effort\"" ;;
 esac
-$shell || [[ -n $fork$resume ]] || (($#)) || die "need a prompt (or --shell)"
+$codex || $shell || $interactive || [[ -n $fork$resume ]] || (($#)) ||
+	die "need a prompt (or --interactive or --shell)"
 [[ -n $fork && -n $resume ]] && die "--fork or --resume, not both"
 [[ -n $resume ]] && $shell && die "--resume needs a Claude session, not --shell"
 [[ -z $resume || $resume =~ ^[0-9a-f-]{36}$ ]] ||
@@ -176,6 +228,18 @@ $worktree && $shell && die "--worktree needs a Claude session, not --shell"
 [[ -z $fork || $fork =~ ^[0-9a-f-]{36}$ ]] ||
 	die "--fork needs a full session id, not \"$fork\""
 
+provider=claude
+if $codex; then
+	provider=codex
+	[[ -z $effort ]] && effort=high
+	[[ -z $resume$fork ]] || ! $worktree || die "use the existing worktree for resume or fork"
+fi
+if [[ -n $resume$fork ]]; then
+	action=resume
+	[[ -n $replace ]] && action=replace
+	[[ -n $fork ]] && action=fork
+	"$HOME/.claude/bin/cc-codex" native "$provider" "$resume$fork" "$action" || exit 1
+fi
 pane=""
 # --replace splits from the pane it replaces
 [[ -n $replace ]] && from=$replace
@@ -189,6 +253,9 @@ else
 	pane=${WEZTERM_PANE:-}
 fi
 
+if $codex && [[ -z $cwd && -n $resume$fork && -r $HOME/.codex/fleet/records/$resume$fork.json ]]; then
+	cwd=$(jq -er .cwd "$HOME/.codex/fleet/records/$resume$fork.json") || die "missing worktree"
+fi
 split_x=false
 case $where in
 --right | --left) $shell || [[ -n $replace ]] || $squeeze || split_x=true ;;
@@ -212,7 +279,9 @@ fi
 [[ -d $cwd ]] || die "no such directory: $cwd"
 
 if [[ $workspace == auto ]]; then
-	found=$(repo_workspace "$cwd")
+	found=$(repo_workspace "$cwd") || {
+		(($? == 2)) && die "wezterm did not answer; no workspace guessed (retry, or name one)"
+	}
 	own=""
 	[[ -n $pane ]] && own=$(wzcli list --format json 2>/dev/null | jq -r --arg p "$pane" \
 		'.[] | select(.pane_id == ($p | tonumber)) | .workspace // empty' 2>/dev/null)
@@ -256,9 +325,9 @@ fi
 # Explicit or by folder (its fallback while the folder's account is capped, or for a fresh
 # session already at its warning), always set: a session spawned from another inherits its
 # CLAUDE_CONFIG_DIR, which is the other account's whenever the folders differ
-acct_load
 acct_env_args=()
-if [[ -n $ACCT_NAMES ]]; then
+acct_load
+if ! $codex && [[ -n $ACCT_NAMES ]]; then
 	if [[ -z $account ]]; then
 		fresh=new
 		[[ -n $fork$resume ]] && fresh=""
@@ -267,7 +336,7 @@ if [[ -n $ACCT_NAMES ]]; then
 	fi
 	acct_env "$account" || die "no account \"$account\" in $ACCT_FILE"
 	acct_env_args=("${ACCT_ENV[@]}")
-elif [[ -n $account ]]; then
+elif ! $codex && [[ -n $account ]]; then
 	die "--account: no accounts set up ($ACCT_FILE, cc-account --help)"
 fi
 
@@ -276,12 +345,12 @@ sid=""
 if [[ -n $resume ]]; then
 	sid=$resume
 else
-	$shell || sid=$(uuidgen | tr 'A-F' 'a-f')
+	$codex || $shell || sid=$(uuidgen | tr 'A-F' 'a-f')
 fi
 
 # A fresh session is named for its topic: Jacob sees names, never panes, and meiolol-57
 # says nothing. A resume or fork keeps its own
-if [[ -z $name && -z $resume && -z $fork ]] && ! $shell; then
+if [[ -z $name && -z $resume && -z $fork ]] && ! $shell && ! $codex; then
 	base=${cwd%/}
 	base=${base##*/}
 	die "--name is required: <repo>-<topic>, e.g. ${base:-meiolol}-crawler or" \
@@ -305,15 +374,47 @@ if [[ $name == auto ]]; then
 fi
 # Claude lets two live sessions share a name and SendMessage then reaches either.
 # cc-handover never asks for a held one: its successor is <name>-next until the source goes
-if [[ -n $name && -z $resume && -z $fork ]]; then
-	holder=$(cc-roster 2>/dev/null | awk -F'\t' -v n="$name" '$2 == n { print $5; exit }')
+if $codex && [[ -z $name && -n $resume && -f $HOME/.codex/fleet/records/$resume.json ]]; then
+	name=$(jq -r .name "$HOME/.codex/fleet/records/$resume.json")
+fi
+if [[ -n $name ]] && { $codex || [[ -z $resume$fork ]]; }; then
+	holder=$(cc-roster 2>/dev/null | awk -F'\t' -v n="$name" 'BEGIN {gsub(/^[[:space:]]+|[[:space:]]+$/, "", n); gsub(/[[:space:]]+/, "-", n)}
+		$2 == tolower(n) { print $5; exit }')
 	[[ -n $holder ]] && die "--name $name is held by a live session (pane $holder):" \
 		"pick another topic, or hand that one over with cc-handover --new"
 fi
 perm=" --dangerously-skip-permissions"
 $ask && perm=" --permission-mode default"
 
-if $shell; then
+wsl_agent=false
+if ! $shell && [[ $OSTYPE == linux* && -x $HOME/.claude/bin/wezterm ]]; then
+	wsl_agent=true  # setup.sh installs the Windows bridge only on WSL
+fi
+
+if $codex; then
+	cmd=(env -u CLAUDE_CONFIG_DIR "${CLEAN_ENV[@]:1}")
+	cmd+=("CC_CODEX_NAME=$name" "CC_FLEET_TRANSFER=$transfer")
+	# the guidance arm of an A/B trial (docs/notes/ab/); the hook keeps it in the record
+	[[ -n ${CC_CODEX_GUIDANCE:-} ]] && cmd+=("CC_CODEX_GUIDANCE=$CC_CODEX_GUIDANCE")
+	if [[ -n $name ]]; then
+		[[ $name != *[[:cntrl:]]* ]] || die "invalid pane title"
+		cmd+=(sh -c 'printf "\033]2;%s\007" "$0"; exec "$@"' "$name")
+	fi
+	launcher=run
+	$fleet_ui && launcher=ui
+	cmd+=("$HOME/.claude/bin/cc-codex" "$launcher")
+	$worktree && cmd+=(--worktree)
+	[[ -n $model ]] && cmd+=(--model "$model")
+	[[ -n $effort ]] && cmd+=(-c "model_reasoning_effort=$effort")
+	# Both launchers apply the local marker unless permissions are explicit.
+	if $ask; then
+		cmd+=(--sandbox workspace-write --ask-for-approval on-request)
+		[[ -n $transfer ]] || cmd+=(-c 'approvals_reviewer="user"')
+	fi
+	[[ -n $resume ]] && cmd+=(resume "$resume")
+	[[ -n $fork ]] && cmd+=(fork "$fork")
+	[[ -n $prompt ]] && cmd+=(-- "$prompt")
+elif $shell; then
 	# cleaned too: wezterm hands the pane our env, and a claude typed there would inherit it
 	cmd=("${CLEAN_ENV[@]}" "$SHELL")
 else
@@ -327,6 +428,24 @@ else
 	fi
 	# cc-context-nag: the first prompt is this one, not Jacob typing
 	[[ -n $prompt ]] && cmd+=(CC_SPAWN_PROMPT=1)
+	[[ -n $transfer ]] && print_sid=true
+	# A title alert rebuilds every Windows tab bar. Publish the fleet name
+	# once and let the existing registry and hooks report activity.
+	pane_title=$name
+	if $wsl_agent && [[ -z $name && -n $resume ]]; then
+		# A warm restore keeps the native name. Only trust a statusLine
+		# session_name here, never a title derived from the first prompt.
+		memo=$HOME/.claude/cache/titles/$resume
+		if [[ -f $memo ]] && IFS=$'\x1f' read -r source_kind _ saved <"$memo" &&
+			[[ $source_kind == sl && $saved != *[[:cntrl:]]* ]]; then
+			pane_title=$saved
+		fi
+	fi
+	if $wsl_agent && [[ -n $pane_title ]]; then
+		[[ $pane_title != *[[:cntrl:]]* ]] || die "invalid pane title"
+		cmd+=(CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1)
+		cmd+=(sh -c 'printf "\033]2;%s\007" "$0"; exec "$@"' "$pane_title")
+	fi
 	cmd+=(claude)
 	# with no mode named, Claude starts in auto mode, which is not prompts on
 	if $ask; then cmd+=(--permission-mode default); else cmd+=(--dangerously-skip-permissions); fi
@@ -365,6 +484,8 @@ fi
 # --replace: the new pane waits for the old claude to exit, or the two would share a
 # transcript for a moment. The pane is killed below, once the new one exists
 if [[ -n $replace ]]; then
+	[[ -n $resume ]] || die "replacement requires an exact resume id"
+	"$HOME/.claude/bin/cc-codex" guard "$pane" "$resume" force || exit 1
 	old_pid=$(cc-roster --row "$pane" 2>/dev/null | cut -f7)
 	if [[ $old_pid =~ ^[0-9]+$ ]]; then
 		cmd=(/bin/sh -c 'while kill -0 "$0" 2>/dev/null; do sleep 0.2; done; exec "$@"' \
@@ -396,7 +517,16 @@ fi
 
 if $dry; then
 	printf 'would spawn %s%s in %s%s\n' "$where" "${window_ws:+ in workspace $window_ws}" "$cwd" "${replace:+, closing pane $pane}"
-	if $shell; then
+	if $codex; then
+		mode=""
+		[[ -f $HOME/.config/wezterm/codex-full-access ]] && mode=" --yolo"
+		$ask && mode=" --sandbox workspace-write --ask-for-approval on-request"
+		$fleet_ui && mode+=" (WezTerm Fleet footer)"
+		printf '  codex --no-daemon%s%s%s%s%s%s <prompt, %s chars>\n' "$mode" "${model:+ --model $model}" \
+			"${effort:+ -c model_reasoning_effort=$effort}" \
+			"${resume:+ resume $resume}" \
+			"${fork:+ fork $fork}" "${name:+ (title $name)}" "${#prompt}"
+	elif $shell; then
 		printf '  %s\n' "$SHELL"
 	else
 		wt=""
@@ -414,17 +544,96 @@ if $dry; then
 	exit 0
 fi
 
-case $where in
-tab) new=$(wzcli spawn "${tab_at[@]}" --cwd "$cwd" -- "${cmd[@]}") ;;
-window) new=$(wzcli spawn --new-window --workspace "$window_ws" --cwd "$cwd" \
-	-- "${cmd[@]}") ;;
-*) new=$(wzcli split-pane --pane-id "$pane" "$where" --cwd "$cwd" -- "${cmd[@]}") ;;
-esac
+# On Windows, spawn into an existing window selects the new tab. Moving a pane
+# into that window appends a tab without selecting it, even if the user changed
+# tabs during launch. Never activate a tab to reposition it afterwards.
+if $wsl_agent && [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
+	[[ -n $listing ]] || listing=$(wzcli list --format json) || die "cannot locate pane $pane"
+	ws_window=$(jq -er --arg p "$pane" '.[] | select((.pane_id | tostring) == $p)
+		| .window_id' <<<"$listing")
+	[[ $ws_window =~ ^[0-9]+$ ]] || die "cannot locate the window for pane $pane"
+fi
 
-[[ -n $new ]] || die "wezterm would not open a pane"
-# wezterm appends a tab after the window's last and the CLI cannot move one, so the GUI
-# does it through the action queue (wz's format): beside the tab it was opened from
-if [[ $where == tab && ${tab_at[0]} == --pane-id && $new =~ ^[0-9]+$ ]]; then
+# On WSL an agent pane starts gated: its sh runs the agent only once "start" comes through
+# a FIFO private to one attempt. A call cut off by wzcli's deadline can still open its pane
+# when a stalled GUI catches up (lists of 20s and 42s, 19 Dec); that pane hears EOF or finds
+# no FIFO and exits. So one retry with a longer deadline never starts the agent twice, where
+# an ungated one would run the task in two panes. A tab opens in a private workspace first,
+# since spawning into a window selects the new tab
+gate_dir=""
+gate_drop() {
+	[[ -n $gate_dir ]] || return 0
+	timeout 1 /bin/sh -c ': >"$0"' "$gate_dir/start" 2>/dev/null
+	rm -f "$gate_dir/start"
+	rmdir "$gate_dir" 2>/dev/null
+	gate_dir=""
+}
+gated_open() { # $1: tab, window or split. Sets opened
+	opened=""
+	gate_dir=$(mktemp -d "$HOME/.claude/.spawn.XXXXXXXXXX") || return 1
+	mkfifo "$gate_dir/start" || return 1
+	local id gated=(/bin/sh -c 'if [ "$(timeout 15 cat "$0")" = start ]; then exec "$@"; fi'
+		"$gate_dir/start" "${cmd[@]}")
+	case $1 in
+	tab) id=$(wzcli spawn --new-window --workspace "__cc_spawn_${gate_dir##*.}" \
+		--cwd "$cwd" -- "${gated[@]}") ;;
+	window) id=$(wzcli spawn --new-window --workspace "$window_ws" --cwd "$cwd" \
+		-- "${gated[@]}") ;;
+	*) id=$(wzcli split-pane --pane-id "$pane" "$where" --cwd "$cwd" -- "${gated[@]}") ;;
+	esac
+	[[ $id =~ ^[0-9]+$ ]] || return 1
+	# A move that lands after its deadline and then again leaves the pane in the same window
+	if [[ $1 == tab ]] &&
+		! wzcli move-pane-to-new-tab --pane-id "$id" --window-id "$ws_window" >/dev/null &&
+		! WZCLI_TIMEOUT=$retry_deadline wzcli move-pane-to-new-tab --pane-id "$id" \
+			--window-id "$ws_window" >/dev/null; then
+		return 1
+	fi
+	# The pane's sh may still be on its way up through the SSH domain
+	timeout 15 /bin/sh -c 'echo start >"$0"' "$gate_dir/start" || return 1
+	rm -f "$gate_dir/start"
+	rmdir "$gate_dir"
+	gate_dir=""
+	opened=$id
+}
+retry_deadline=${WZCLI_TIMEOUT:-5}
+[[ $retry_deadline =~ ^[0-9]+$ ]] && ((retry_deadline >= 20)) || retry_deadline=20
+gated_launch() {
+	trap gate_drop EXIT
+	gated_open "$1" && printf '%s\n' "$opened" && return 0
+	gate_drop
+	echo "cc-spawn: wezterm did not open the pane in ${WZCLI_TIMEOUT:-5}s; trying once more" \
+		"with ${retry_deadline}s (a late first pane exits without starting)" >&2
+	sleep 1
+	export WZCLI_TIMEOUT=$retry_deadline
+	gated_open "$1" && printf '%s\n' "$opened"
+}
+
+if [[ -n $resume$fork ]]; then
+	"$HOME/.claude/bin/cc-codex" native "$provider" "$resume$fork" "$action" || exit 1
+fi
+if $wsl_agent; then
+	form="split"
+	[[ $where == tab || $where == window ]] && form=$where
+	new=$(gated_launch "$form") ||
+		die "wezterm did not open a pane, twice; nothing started (retry when it answers)"
+else
+	case $where in
+	tab) new=$(wzcli spawn "${tab_at[@]}" --cwd "$cwd" -- "${cmd[@]}") ;;
+	window) new=$(wzcli spawn --new-window --workspace "$window_ws" --cwd "$cwd" \
+		-- "${cmd[@]}") ;;
+	*) new=$(wzcli split-pane --pane-id "$pane" "$where" --cwd "$cwd" -- "${cmd[@]}") ;;
+	esac
+fi
+
+[[ $? == 0 && $new =~ ^[0-9]+$ ]] || die "wezterm would not open a pane"
+if $wsl_agent && [[ $where == tab || $where == window ]]; then
+	title=Claude
+	$codex && title=Codex
+	"$HOME/.claude/bin/wz" notify --quiet --pane "$new" --rank 0.1 -- \
+		"$title${name:+ · $name}" "New tab${window_ws:+ in $window_ws}" </dev/null >/dev/null
+elif [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
+	# Foreground tabs can use the GUI's MoveTab to sit beside their caller.
 	actions="$HOME/.claude/fleet/actions.d"
 	mkdir -p "$actions" 2>/dev/null
 	tmp="${actions%/*}/.action.$$.$RANDOM"
@@ -437,5 +646,8 @@ else
 	printf '%s\n' "$new"
 fi
 # Last: with --replace from inside the session being replaced, this kills our own parent
-[[ -n $replace ]] && wzcli kill-pane --pane-id "$pane" >/dev/null 2>&1
+if [[ -n $replace ]]; then
+	"$HOME/.claude/bin/cc-codex" guard "$pane" "$resume" force || exit 1
+	wzcli kill-pane --pane-id "$pane" >/dev/null || exit 1
+fi
 exit 0

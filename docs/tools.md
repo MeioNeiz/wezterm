@@ -236,6 +236,40 @@ statusLine, `idle, on hold` in cc-peers, `on hold` in cc-fleet and its own list 
 `wz send`/`key` refuse a held session (`--force` is Jacob's), and `cc-handover --to`
 refuses one outright.
 
+## cc-team
+
+Run `cc-team` in a project to preview fresh tabs. It checks local CLI logins,
+including the Claude account selected for this directory. A login can outlast
+a subscription. Quota and service availability remain unknown.
+
+```sh
+cc-team chat
+cc-team lead --provider codex --dry-run
+cc-team worker --name api-tests -- 'Check the API tests'
+```
+
+Each launch opens one named tab through `cc-spawn` in the current workspace.
+The optional brief goes through unchanged. With no brief the tab opens empty.
+The role picks the tab name and provider. It grants no leadership or transfer.
+Normal launch permissions apply. Add `--ask` for permission prompts.
+
+With both logins, the initial preferences are Codex for chat and workers and
+Claude for the lead. If the preferred login is missing, automatic selection
+tries the other. No provider switch happens after launch. Set a preference in
+one project with `git config fleet.lead codex`. The other keys are `fleet.chat`
+and `fleet.worker`. Use `git config --unset fleet.lead` to restore the default.
+
+`git config fleet.provider claude` restricts all automatic choices in this repo
+to Claude, even if Codex still reports a login. Use `--global` for a personal
+default across projects. An explicit `--provider` takes priority and never
+falls back. These choices leave the client's model settings alone.
+
+For planned work, `cc-codex coord dispatch TASK --new` applies the worker
+preference before reserving a tab. The ledger records the chosen provider.
+Explicit `--new claude` and `--new codex` keep their existing behaviour.
+A preview and a later launch check independently. Use an explicit provider
+when the destination matters.
+
 ## handing work over
 
 `cc-handover` is the one that earns its place daily. The manual version is scrolling back
@@ -276,7 +310,13 @@ Two things that are not obvious and cost a while to find:
   `--shell` and `--replace` (closed again at once) are exempt, and so is a cc-handover
   `--new` beside its source, which closes and gives the width back: LEADER+H's "beside
   this pane" kept landing on a new tab at the far end of the window.
-- **a new tab lands right of the tab it came from**, not after the window's last.
+- **WSL agent tabs open in the background** at the end of the destination window.
+  This includes a narrow split that becomes a tab. A quiet Windows notification names
+  the agent. LEADER+T goes to the latest notification. A direct spawn selects the tab,
+  so cc-spawn creates a waiting shell in a temporary workspace and uses
+  `move-pane-to-new-tab` to append it without taking focus. The agent only starts
+  after a successful move. The picker and workspace saves ignore the temporary window.
+- **foreground tabs land right of the tab they came from**.
   `wezterm cli` cannot move a tab, so cc-spawn queues `tabbeside` for the GUI's
   `MoveTab`. Only the workspace on screen has a GUI window: off screen, the move waits in
   `wezterm.GLOBAL.tab_beside` until that workspace is shown. `--workspace` is exempt.

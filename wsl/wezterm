@@ -41,7 +41,7 @@ while read -r mtime s; do
 	[[ -n $s && -S $s && ! -L $s ]] || continue
 	key=$s@$mtime
 	if [[ -z ${session[$key]:-} ]]; then
-		id=$(cd / && WSL_INTEROP=$s timeout 5 /mnt/c/Windows/System32/qwinsta.exe 2>/dev/null |
+		id=$(cd / && WSL_INTEROP=$s timeout 5 /mnt/c/Windows/System32/qwinsta.exe </dev/null 2>/dev/null |
 			awk '/^>/ { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+\r?$/) { print $i + 0; exit } }')
 		session[$key]=${id:--}
 		tested=1
@@ -71,6 +71,10 @@ if [[ ${1:-} != cli ]]; then
 			"from the Windows Startup folder (shell:startup) and try again" >&2
 		exit 1
 	}
+	if [[ ${1:-} == --desktop-toast ]]; then
+		shift
+		exec /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe "$@"
+	fi
 	exec "$exe" "$@"
 fi
 
@@ -83,12 +87,26 @@ mapfile -t socks < <(ls -tr /mnt/c/Users/*/.local/share/wezterm/gui-sock-* 2>/de
 gui=${socks[0]:-}
 if ((${#socks[@]} > 1)); then
 	# a GUI that crashed leaves its socket behind
+	# WSL forwards piped input even to Windows probes that ignore it.
+	# Leave stdin for send-text, including the Enter from wz send --enter.
 	live=$(cd / && timeout 5 /mnt/c/Windows/System32/tasklist.exe /fo csv /nh \
-		/fi "imagename eq wezterm-gui.exe" 2>/dev/null)
+		/fi "imagename eq wezterm-gui.exe" </dev/null 2>/dev/null)
 	gui=""
 	for s in "${socks[@]}"; do
 		[[ $live == *\"${s##*-}\"* ]] && gui=$s && break
 	done
+	if [[ -n $gui ]]; then
+		# so the next call has one socket and needs no tasklist
+		for s in "${socks[@]}"; do
+			[[ $live == *\"${s##*-}\"* ]] || rm -f -- "$s"
+		done
+	elif [[ $live != *wezterm-gui.exe* && $live != *INFO:* ]]; then
+		# tasklist did not answer (it is slow while Windows is busy, 04:16 on 19 Dec): the
+		# newest socket is the likeliest live one, and a dead one only fails to connect,
+		# --no-auto-start keeping a mux server from starting in its place
+		gui=${socks[${#socks[@]} - 1]}
+		echo "wezterm: tasklist did not answer; trying the newest GUI socket" >&2
+	fi
 fi
 [[ -n $gui ]] || {
 	echo "wezterm: no wezterm-gui running (no live gui-sock-* in" \
@@ -136,7 +154,7 @@ if [[ $sub == spawn || $sub == split-pane ]]; then
 	if [[ -n $cwd || ${#cmd[@]} -gt 0 ]]; then
 		((${#cmd[@]})) || cmd=("${SHELL:-/usr/bin/zsh}" -l)
 		# shellcheck disable=SC2016 # expanded by the sh in the new pane
-		args=("${kept[@]}" -- /bin/sh -c '[ -z "$1" ] || cd "$1"; shift
+		args=("${kept[@]}" -- /bin/sh -c '[ -z "$1" ] || cd "$1" || exit 1; shift
 WEZTERM_PANE=${WEZTERM_PANE:-$WEZTERM_REMOTE_PANE}; export WEZTERM_PANE; exec "$@"' \
 			wezterm-ssh "$cwd" "${cmd[@]}")
 	fi

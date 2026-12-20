@@ -18,9 +18,9 @@ readonly HISTORY="$HOME/.claude/history.jsonl"
 readonly STALE_DEFAULT=8
 readonly US=$'\x1f'
 
-# Assembling the rows is too slow for a keypress, and nothing but state moves inside
-# a few seconds.
+# Reuse the expensive title lookups only while the host roster still agrees.
 readonly CACHE="$HOME/.claude/cache/fleet-rows"
+readonly LIVE="$HOME/.claude/cache/fleet-live"
 readonly CACHE_TTL=8
 readonly NOTES="$HOME/.claude/fleet/notes.tsv"
 readonly HOLDS="$HOME/.claude/fleet/hold"
@@ -78,8 +78,7 @@ cc-fleet - every live Claude session, grouped by wezterm workspace
   cc-fleet --tsv           workspace, window, tab, pane, name, state, detail, idle_secs,
                            turns, dir, title, id - one row per session, no header row
   cc-fleet --fresh         skip the few-second row cache
-  cc-fleet --stale-ok      serve the cache at any age and refresh behind you; for a
-                           caller that must not block, like the wezterm board
+  cc-fleet --stale-ok      allow one extra cache interval during background refresh
   cc-fleet --json          the same rows as JSON, for Claude and other readers
   cc-fleet --brief         only what wants you, plus a count. Prefer it when reading
                            the fleet from a session
@@ -270,8 +269,11 @@ ownerless_servers() {
 			n = split(e, t, ":")
 			return d * 86400 + (n == 3 ? t[1] * 3600 + t[2] * 60 + t[3] : t[1] * 60 + t[2])
 		}
+		# sshd: a pane on the WSL-SSH domain has its session above it, and past that the
+		# listener, which a kill would take every such pane down with
 		function owned(q) {
-			return base(cm[q]) == "claude" || cm[q] ~ /wezterm-gui/ || (q in job)
+			return base(cm[q]) == "claude" || cm[q] ~ /wezterm-gui/ || base(cm[q]) ~ /^sshd/ ||
+				(q in job)
 		}
 		# The top of the tree below launchd (or a systemd --user on Linux); empty when
 		# anything on the way up owns it.
@@ -397,18 +399,19 @@ if $want_jobs; then
 fi
 
 # pane id -> workspace, window, tab, cwd.
-pane_table() {
+pane_table() (
+	set -o pipefail
 	wzcli list --format json 2>/dev/null | jq -r '
 		.[] | [ (.pane_id|tostring), .workspace, (.window_id|tostring), (.tab_id|tostring),
 		        (.cwd // "" | sub("^file://[^/]*"; "")) ] | join("\u001f")' 2>/dev/null
-}
+)
 
 # Rank leads so every consumer can sort on one numeric column: how loudly it asks.
 # Its own temp dir, because the --stale-ok refresh outlives the process that started it.
 assemble_rows() {
-	local dir
+	local dir rc=0
 	dir=$(mktemp -d) || return
-	pane_table >"$dir/panes"
+	pane_table >"$dir/panes" || { : >"$dir/panes"; rc=2; }
 	# session id -> epoch of your last prompt, and how many you have sent.
 	jq -r 'select(.sessionId and .timestamp)
 		| [ .sessionId, ((.timestamp / 1000) | floor | tostring) ] | @tsv' "$HISTORY" \
@@ -416,7 +419,10 @@ assemble_rows() {
 			{ n[$1]++; if ($2 > last[$1]) last[$1] = $2 }
 			END { for (s in n) print s us last[s] us n[s] }
 		' >"$dir/prompts"
-	"$PEERS" --tsv 2>/dev/null | awk -F'\t' -v now="$now" -v cut="$stale_secs" -v US="$US" \
+	jq -r 'select(.promptAt > 0) | [.sessionId, (.promptAt / 1000 | floor), .turns]
+		| join("\u001f")' "$HOME"/.codex/fleet/live/*.json 2>/dev/null >>"$dir/prompts"
+	"$PEERS" --tsv >"$dir/peers" || { rm -rf "$dir"; return 1; }
+	awk -F'\t' -v now="$now" -v cut="$stale_secs" -v US="$US" \
 		-v panefile="$dir/panes" -v promptfile="$dir/prompts" '
 BEGIN {
 	while ((getline line < panefile) > 0) {
@@ -448,16 +454,55 @@ BEGIN {
 		US (pane in tb ? tb[pane] : "-") US pane US name US kind US detail US idle \
 		US (id in turns ? turns[id] : 0) US dir US title US id \
 		US (pane in cwd ? cwd[pane] : "")
-}'
+}' "$dir/peers" || rc=1
 	rm -rf "$dir"
+	return "$rc"
 }
 
 # Atomic: a half-written cache would read as a truncated roster.
 write_cache() {
-	[[ -n $1 ]] || return
 	mkdir -p "${CACHE%/*}" 2>/dev/null &&
-		printf '%s\n' "$1" >"$CACHE.$$" 2>/dev/null &&
+		printf '%s\n' "$1" 2>/dev/null >"$CACHE.$$" &&
 		mv -f "$CACHE.$$" "$CACHE" 2>/dev/null
+}
+
+# The digest can invalidate a cached row, never supply an address. Compare
+# identities too, since a replacement can have the same pane, name and state.
+matches_live() {
+	# A Codex hook replaces a live file before the next GUI digest. Check
+	# against the roster then, even when the GUI has never run a digest.
+	local current=$LIVE
+	if [[ $HOME/.codex/fleet/live -nt $CACHE ]]; then
+		current=local
+	elif [[ ! -r $LIVE ]]; then
+		return 0
+	fi
+	awk -v us="$US" '
+		FILENAME == ARGV[1] {
+			if (split($0, f, us) >= 13)
+				rows[f[13], f[5], f[6], f[7], f[8]]++
+			next
+		}
+		{ split($0, f, "\t"); rows[f[1], f[5], f[2], f[3], f[4]]-- }
+		END { for (k in rows) if (rows[k]) exit 1 }
+	' "$CACHE" <(if [[ $current == local ]]; then
+		"$HOME/.claude/bin/cc-roster"
+	else
+		cat "$LIVE"
+	fi)
+}
+
+# A missing mux still permits read-only process discovery. Never write
+# partial workspace data or a failed roster lookup over the shared cache.
+rebuild() {
+	local rc=0
+	rows=$(assemble_rows) || rc=$?
+	case $rc in
+	0) write_cache "$rows" || : ;;
+	2) echo "cc-fleet: host pane list unavailable, workspace unknown" >&2
+	   if $tab_only || [[ $mode == reap ]]; then return 1; fi ;;
+	*) return 1 ;;
+	esac
 }
 
 rows=""
@@ -466,9 +511,9 @@ if [[ -r $CACHE ]]; then
 	cache_age=$((now - $(stat "${MTIME[@]}" "$CACHE" 2>/dev/null || echo 0)))
 fi
 
-if $fresh; then
-	rows=$(assemble_rows)
-	write_cache "$rows"
+if $fresh || ((cache_age < 0 || cache_age > 2 * CACHE_TTL)) ||
+	[[ ! -r $CACHE ]] || ! matches_live; then
+	rebuild || exit 1
 elif ((cache_age <= CACHE_TTL)); then
 	rows=$(<"$CACHE")
 elif $stale_ok && [[ -r $CACHE ]]; then
@@ -481,17 +526,16 @@ elif $stale_ok && [[ -r $CACHE ]]; then
 	if mkdir "$CACHE.lock" 2>/dev/null; then
 		(
 			trap 'rmdir "$CACHE.lock" 2>/dev/null' EXIT
-			write_cache "$(assemble_rows)"
+			rebuild
 		) >/dev/null 2>&1 &
 		disown 2>/dev/null || true
 	fi
 else
-	rows=$(assemble_rows)
-	write_cache "$rows"
+	rebuild || exit 1
 fi
 
 [[ -n $rows ]] || {
-	echo "No live Claude sessions." >&2
+	echo "No live fleet sessions." >&2
 	exit 0
 }
 
@@ -508,7 +552,7 @@ if $tab_only; then
 	}
 	rows=$(printf '%s\n' "$rows" | awk -F"$US" -v t="$my_tab" '$4 == t')
 	[[ -n $rows ]] || {
-		echo "No live Claude sessions on this tab." >&2
+		echo "No live fleet sessions on this tab." >&2
 		exit 0
 	}
 fi
@@ -522,11 +566,34 @@ fi
 # and hit ratio, `-` where it had none (older files stop at three). Live sessions only,
 # and a read builtin rather than an awk: the directory holds every session that ever ran.
 # No field is ever empty, so IFS=tab is safe here.
+legacy_settings=()
 while IFS="$US" read -r _ _ _ _ _ _ _ _ _ _ _ _ c_sid _; do
 	[[ -n ${c_sid:-} && -r $CTX_DIR/$c_sid ]] || continue
 	c_pct="" c_win="" c_exp="" c_re=""
-	IFS=$'\t' read -r c_pct c_win _ c_exp _ c_re _ <"$CTX_DIR/$c_sid" 2>/dev/null
+	IFS=$'\t' read -r c_pct c_win c_at c_exp _ c_re _ _ _ _ _ c_tokens c_model c_until c_src c_firm c_sample c_effort c_reviewer _ <"$CTX_DIR/$c_sid" 2>/dev/null
 	c_key=${c_sid//-/_}
+	[[ $c_sample =~ ^[1-9][0-9]*$ ]] && c_at=$c_sample
+	if [[ -f $HOME/.codex/fleet/records/$c_sid.json ]]; then
+		if [[ $mode == json && -z $c_reviewer ]]; then legacy_settings+=("$c_sid"); fi
+		if [[ -z $c_src ]]; then
+			# Registrations predating the live projection still have an exact record.
+			IFS=' ' read -r c_tokens c_at < <(jq -r 'select(.usage != null) |
+				"\(.usage[2]) \(.sample | floor)"' "$HOME/.codex/fleet/records/$c_sid.json")
+			c_src=token_count
+		fi
+		if [[ $c_until =~ ^[1-9][0-9]*$ ]] && ((now > c_until)); then
+			c_pct= c_tokens= c_src=
+		fi
+	fi
+	printf -v "ef_$c_key" '%s' "${c_effort:-}"
+	printf -v "rv_$c_key" '%s' "${c_reviewer:-}"
+	printf -v "ct_$c_key" '%s' "${c_tokens:-}"
+	printf -v "cm_$c_key" '%s' "${c_model:-}"
+	printf -v "ca_$c_key" '%s' "${c_at:-}"
+	printf -v "cs_$c_key" '%s' "${c_src:-}"
+	if [[ $c_tokens =~ ^[0-9]+$ && $c_firm =~ ^[1-9][0-9]*$ ]] && ((c_tokens >= c_firm)); then
+		printf -v "cf_$c_key" 1
+	fi
 	printf -v "cx_$c_key" '%s' "${c_pct:-}"
 	printf -v "cw_$c_key" '%s' "${c_win:-}"
 	printf -v "ce_$c_key" '%s' "${c_exp:-}"
@@ -534,12 +601,15 @@ while IFS="$US" read -r _ _ _ _ _ _ _ _ _ _ _ _ c_sid _; do
 done <<<"$rows"
 
 # Last reply per session, for whether its prompt cache is still warm. One jq, 5ms.
-while IFS='=' read -r k_sid k_at; do
+while IFS='=' read -r k_sid k_at k_finished; do
 	[[ -n $k_sid && -n $k_at ]] || continue
 	printf -v "ck_${k_sid//-/_}" '%s' "$k_at"
+	printf -v "finished_${k_sid//-/_}" '%s' "$k_finished"
 done < <(jq -r 'select(.sessionId != null)
-	| "\(.sessionId)=\(((.statusUpdatedAt // .updatedAt // 0) / 1000) | floor)"' \
-	"$HOME"/.claude/sessions/*.json 2>/dev/null)
+	| [.sessionId, (((.statusUpdatedAt // .updatedAt // 0) / 1000) | floor),
+	   (.status == "idle" and .lastAt != null and .lastAt == .statusUpdatedAt)]
+	| join("=")' \
+	"$HOME"/.claude/sessions/*.json "$HOME"/.codex/fleet/live/*.json 2>/dev/null)
 
 # Is this session's prompt cache warm? The statusLine's expires_at when it recorded one,
 # else the last reply plus the assumed TTL, else rank 3 (prompted inside the stale window).
@@ -557,6 +627,8 @@ CTX_K=""
 ctx_k() {
 	local key=${1//-/_} k p w
 	CTX_K=""
+	k="ct_$key"
+	if [[ ${!k:-} =~ ^[0-9]+$ ]]; then CTX_K=$((${!k} / 1000)); return; fi
 	k="cx_$key"; p=${!k:-}
 	k="cw_$key"; w=${!k:-}
 	[[ $p =~ ^[0-9]+$ && $w =~ ^[0-9]+$ ]] && CTX_K=$((p * w / 100000))
@@ -568,6 +640,8 @@ COST=""
 resume_cost() {
 	local key=${1//-/_} k p w
 	COST=""
+	# Claude cache pricing does not apply to Codex.
+	[[ -f $HOME/.codex/fleet/records/$1.json ]] && return 0
 	k="cr_$key"
 	[[ ${!k:-} =~ ^[0-9]+$ ]] && { COST=${!k}; return; }
 	k="cx_$key"; p=${!k:-}
@@ -576,6 +650,15 @@ resume_cost() {
 }
 
 if [[ $mode == json ]]; then
+	if ((${#legacy_settings[@]})); then
+		while read -r c_sid c_model c_effort c_reviewer; do
+			[[ $c_sid =~ ^[0-9a-f-]{36}$ ]] || continue
+			c_key=${c_sid//-/_}
+			printf -v "cm_$c_key" '%s' "$c_model"
+			printf -v "ef_$c_key" '%s' "$c_effort"
+			printf -v "rv_$c_key" '%s' "$c_reviewer"
+		done < <("$HOME/.claude/bin/cc-codex" settings "${legacy_settings[@]}")
+	fi
 	# idle_seconds is -1 when you have never prompted it, which is not zero.
 	while IFS="$US" read -r j_rank j_rest; do
 		j_sid=${j_rest#*"$US"*"$US"*"$US"*"$US"*"$US"*"$US"*"$US"*"$US"*"$US"*"$US"*"$US"}
@@ -583,13 +666,28 @@ if [[ $mode == json ]]; then
 		w=0
 		is_warm "$j_sid" "$j_rank" && w=1
 		resume_cost "$j_sid"
-		printf '%s\n' "$j_rank$US$j_rest$US$w$US${COST:--}"
+		provider=claude
+		[[ -r $HOME/.codex/fleet/records/$j_sid.json ]] && provider=codex
+		j_key=${j_sid//-/_}
+		finished="finished_$j_key"
+		field="cx_$j_key" tokens="ct_$j_key" window="cw_$j_key" at="ca_$j_key"
+		model="cm_$j_key" src="cs_$j_key" effort="ef_$j_key" reviewer="rv_$j_key"
+		printf '%s\n' "$j_rank$US$j_rest$US$w$US${COST:--}$US$provider$US${!field:--}$US${!tokens:--}$US${!window:--}$US${!model:--}$US${!at:--}$US${!src:--}$US${!effort:--}$US${!reviewer:--}$US${!finished:-false}"
 	done <<<"$rows" | cut -d"$US" -f2-13,15- |
 		jq -c -Rs --arg us "$US" 'split("\n") | map(select(length > 0) | split($us))
 			| map({ workspace: .[0], window: .[1], tab_id: .[2], pane: .[3], name: .[4],
 			        state: .[5], blocked_on: .[6], idle_seconds: (.[7] | tonumber?),
 			        your_turns: (.[8] | tonumber?), dir: .[9], title: .[10], id: .[11],
-			        cache_warm: (.[12] == "1"), resume_tokens: (.[13] | tonumber?) })'
+			        cache_warm: (.[12] == "1"), resume_tokens: (.[13] | tonumber? // null),
+			        provider: .[14], turn_finished: (if .[14] == "codex"
+			          then .[5] == "idle" and .[23] == "true" else null end),
+			        context_percent: (.[15] | tonumber? // null),
+			        context_tokens: (.[16] | tonumber? // null), context_window: (.[17] | tonumber? // null),
+			        model: (if .[18]=="-" then null else .[18] end),
+			        context_sample: (.[19] | tonumber? // null),
+			        context_source: (if .[20]=="-" then null else .[20] end),
+			        effort: (if .[21]=="-" then null else .[21] end),
+			        approvals_reviewer: (if .[22]=="-" then null else .[22] end) })'
 	exit 0
 fi
 
@@ -706,7 +804,13 @@ if [[ $mode == brief ]]; then
 		[[ -z ${!key:-} ]] && nn_keys="$nn_keys $key" && printf -v "n$key" '%s' "$nm"
 		printf -v "$key" '%s' "${!key:-}${!key:+ }$u_pane"
 		ctx_k "$sid"
-		[[ -n $CTX_K ]] && ((CTX_K >= CTX_WARN)) && full="$full  $nm ${CTX_K}k"$'\n'
+		if [[ -f $HOME/.codex/fleet/records/$sid.json ]]; then
+			field="cx_${sid//-/_}"
+			flag="cf_${sid//-/_}"
+			[[ ${!flag:-} ]] && full="$full  $nm Codex ${!field}%"$'\n'
+		elif [[ -n $CTX_K ]] && ((CTX_K >= CTX_WARN)); then
+			full="$full  $nm ${CTX_K}k"$'\n'
+		fi
 		[[ $kind == idle ]] || continue
 		if ! is_warm "$sid" "$rk"; then
 			resume_cost "$sid"
@@ -831,8 +935,9 @@ if [[ $mode == stale || $mode == reap ]]; then
 		exit 0
 	fi
 	killed=0
-	while IFS="$US" read -r _ _ _ _ pane _ _ _ _ _ _ _ _ _; do
-		[[ $pane == "-" ]] && continue
+	while IFS="$US" read -r _ _ _ _ pane _ _ _ _ _ _ _ sid _; do
+		[[ $pane == "-" || -f $HOME/.codex/fleet/records/$sid.json ]] && continue
+		"$HOME/.claude/bin/cc-codex" guard "$pane" "$sid" close || continue
 		wzcli kill-pane --pane-id "$pane" </dev/null 2>/dev/null && ((killed++))
 	done <<<"$reapable"
 	printf '%sClosed %s panes.%s\n' "$GREEN" "$killed" "$RESET"
@@ -920,6 +1025,8 @@ while IFS="$US" read -r _ _ ws n wants old rank _ _ _ pane name kind detail idle
 		;;
 	esac
 	label=$kind
+	finished="finished_${id//-/_}"
+	if [[ $kind == idle && ${!finished:-} == true ]]; then label="done"; fi
 	[[ -n $detail ]] && label="$kind $detail"
 	# What picking a cold one up writes back, where that is worth knowing.
 	if [[ $glyph == "·" ]]; then
@@ -949,7 +1056,12 @@ while IFS="$US" read -r _ _ ws n wants old rank _ _ _ pane name kind detail idle
 	# Fullness only once it is worth acting on; below that it crowds the state. A cold
 	# label already gives the size.
 	ctx_k "$key"
-	if [[ -n $CTX_K ]] && ((CTX_K >= CTX_WARN)); then
+	if [[ -f $HOME/.codex/fleet/records/$id.json ]]; then
+		field="cx_$key"
+		if [[ -n ${!field:-} ]]; then label="${!field}% $label"; else label="?% $label"; fi
+		flag="cf_$key"
+		[[ ${!flag:-} ]] && colour=$MAUVE
+	elif [[ -n $CTX_K ]] && ((CTX_K >= CTX_WARN)); then
 		[[ $label == cold* ]] || label="$label ${CTX_K}k"
 		((CTX_K >= CTX_FULL)) && colour=$MAUVE
 	fi

@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Merge the fleet changes into the standalone WSL zshrc, preserving local additions."""
+from pathlib import Path
+import argparse
+import shutil
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--dry-run', action='store_true')
+parser.add_argument('--speed', action='store_true',
+                    help='Optimise interactive zsh only, preserving the current launchers')
+args = parser.parse_args()
+source = Path(__file__).resolve().parents[2] / 'claude-config/wsl/zshrc'
+target = Path.home() / '.zshrc'
+before = target.read_text()
+if args.speed:
+    node = Path(__file__).with_name('fast-node.zsh').read_text().rstrip()
+    highlight = 'source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh 2>/dev/null'
+    local_lookup = """
+# Only the highlighter sees a shorter PATH for unfinished commands. Keep
+# Windows lookups for explicit filenames, completion and actual execution.
+if (( $+functions[_zsh_highlight_main__type] )) &&
+        [[ ${functions[_zsh_highlight_main__type]} != *__wsl_highlight_type* ]]; then
+    functions[__wsl_highlight_type]=$functions[_zsh_highlight_main__type]
+    _zsh_highlight_main__type() {
+        if [[ $1 != *.* && $1 != */* ]]; then
+            local -a path=("${(@)path:#/mnt/[a-z]/*}")
+        fi
+        __wsl_highlight_type "$@"
+    }
+fi"""
+    changes = [
+        ('[[ -s $NVM_DIR/nvm.sh ]] && source "$NVM_DIR/nvm.sh"', node),
+        ('if [[ -n ~/.zcompdump(#qN.mh+24) ]]; then compinit; else compinit -C; fi',
+         '# Ubuntu may have run compinit already in /etc/zsh/zshrc.\n'
+         '(( $+_comps )) || compinit'),
+        (highlight, highlight + local_lookup),
+    ]
+    if all(new in before for _, new in changes):
+        print('Shell speed changes already present')
+        raise SystemExit
+    if target.is_symlink() or any(before.count(old) != 1 for old, _ in changes):
+        raise SystemExit('Unexpected zshrc layout. No changes made.')
+    after = before
+    for old, new in changes:
+        after = after.replace(old, new)
+    description = 'interactive shell startup and highlighting'
+else:
+    description = 'the Codex launcher and shell prompt marker'
+    start, end = '# A local TUI owns the pane', '# Shell integration:'
+    template = source.read_text()
+    snippet = template[template.index(start):template.index(end)]
+    old = 'command codex "${opts[@]}" "$@"'
+    new = 'command cc-codex run "${opts[@]}" "$@"'
+    if snippet in before and new in before:
+        print('Fleet shell integration already present')
+        raise SystemExit
+    if (target.is_symlink() or before.count(old)!=1 or before.count(end)!=1 or
+            start in before or '\ncodex()' in before):
+        raise SystemExit('Unexpected zshrc layout. Compare with '+str(source))
+    after = before.replace(old, new).replace(end, snippet+end)
+subprocess.run(['zsh','-n'],input=after,text=True,check=True)
+if args.dry_run:
+    print('Would update',description,'in',target)
+else:
+    with tempfile.NamedTemporaryFile('w',dir=target.parent,delete=False) as f:
+        f.write(after)
+    staged = Path(f.name)
+    shutil.copymode(target,staged)
+    if before != target.read_text():
+        staged.unlink()
+        raise SystemExit('zshrc changed during installation')
+    if args.speed:
+        with tempfile.NamedTemporaryFile('w', dir=target.parent, prefix='.zshrc.before-speed-', delete=False) as backup:
+            backup.write(before)
+        print('Backup', backup.name)
+    staged.replace(target)
+    print('Updated',target,'for new shells')

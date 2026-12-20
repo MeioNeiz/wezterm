@@ -115,7 +115,7 @@ readonly HOME_POS=$'\033[H'
 
 usage() {
 	cat <<'USAGE'
-cc-board - every Claude session in a workspace, on one screen
+cc-board - every fleet session in a workspace, on one screen
 
   cc-board                 the workspace this pane is in
   cc-board <workspace>     a named workspace instead
@@ -441,7 +441,7 @@ scan_registry() {
 	done < <(jq -r '
 		select(.sessionId != null)
 		| [ .sessionId, ((((.statusUpdatedAt // .updatedAt // 0) / 1000) | floor | tostring)) ]
-		| join("=")' "$HOME"/.claude/sessions/*.json 2>/dev/null)
+		| join("=")' "$HOME"/.claude/sessions/*.json "$HOME"/.codex/fleet/live/*.json 2>/dev/null)
 }
 
 # Seconds of prompt cache left, or -1 when there is nothing to go on.
@@ -492,6 +492,14 @@ tab_label() {
 scan_panes() {
 	local kind a b c d e f g h idx=0 prev="" label n=0
 
+	# A failed mux read does not mean every pane closed. Discard partial
+	# output before touching the previous frame or the shared tail cache.
+	if ! wzcli list --format json >"$work/mux" 2>/dev/null ||
+		! jq -e -s 'length == 1 and (.[0] | type == "array" and all(.[]; (.pane_id | type) == "number"))' \
+			"$work/mux" >/dev/null 2>&1; then
+		echo "cc-board: host pane list unavailable. Check cc-bridge-check." >&2
+		return 1
+	fi
 	stamp_now
 	map_reset
 	scan_hook_maps
@@ -579,7 +587,7 @@ scan_panes() {
 			n=$((n + 1))
 			;;
 		esac
-	done < <(wzcli list --format json 2>/dev/null | jq -r --arg us "$US" '
+	done < <(jq -r --arg us "$US" '
 		([ .[] | { w: .window_id, t: .tab_id, ti: (.tab_title // "") } ]
 		 | unique_by([.w, .t]) | sort_by(.w, .t)
 		 | .[] | [ "T", (.w|tostring), (.t|tostring), .ti ] | join($us)),
@@ -587,7 +595,7 @@ scan_panes() {
 		         ((.top_row // 0)|tostring), ((.left_col // 0)|tostring),
 		         (.title // ""), (.cwd // "" | sub("^file://[^/]*"; "")),
 		         "\(.size.rows // 0)x\(.size.cols // 0)" ] | join($us))
-	' 2>/dev/null)
+	' "$work/mux" 2>/dev/null)
 
 	local i
 	for ((i = 0; i < ${#E_PANE[@]}; i++)); do
@@ -617,6 +625,12 @@ run_tails() {
 		fi
 		printf -v "$k" '%s' "$key"
 		rm -f "$tails/tail.$p"
+		if [[ -r $HOME/.codex/fleet/records/${E_ID[i]}.json ]]; then
+			local reply=""
+			{ IFS= read -r reply <"$HOME/.codex/fleet/last/${E_ID[i]}"; } 2>/dev/null
+			printf '%s%s%s%s\n' "$reply" "$US" "$US" "$key" >"$tails/tail.$p"
+			continue
+		fi
 		read_pane "$p" "$key" &
 		pids[${#pids[@]}]=$!
 	done
@@ -634,11 +648,15 @@ readonly DRIFT_DIR="$HOME/.cache/kev/drift"
 # % of the window (1M here) past which a finished session should hand over: 300k
 readonly HANDOVER_PCT=30
 ctx_from_cache() {
-	local i=$1 f pct _rest
+	local i=$1 f pct until _rest
 	[[ -n ${E_ID[i]:-} ]] || return 0
 	f="$CTX_DIR/${E_ID[i]}"
 	[[ -r $f ]] || return 0
-	IFS=$'\t' read -r pct _rest <"$f" || return 0
+	IFS=$'\t' read -r pct _ _ _ _ _ _ _ _ _ _ _ _ until _rest <"$f" || return 0
+	if [[ $until =~ ^[1-9][0-9]*$ ]] && ((NOW > until)); then
+		E_PCT[i]=""
+		return 0
+	fi
 	[[ $pct =~ ^[0-9]+$ ]] && E_PCT[i]=$pct
 	return 0
 }
@@ -663,8 +681,12 @@ GRACE_ROWS=""
 GRACE_BASE="|"
 merge_roster() {
 	local rows=$1 ws tab pane name kind detail idle turns title id i n hk
-	[[ -n $rows ]] || return
 	ROSTER=$rows
+	# A repaint while the fetch is pending must neither evict new arrivals nor
+	# confirm workers missing from the result that follows.
+	for ((i = 0; i < ${#E_PANE[@]}; i++)); do
+		E_HAVE[i]=no
+	done
 	# A pane missing from the roster gets one distinct roster of grace: a session opened
 	# seconds ago is not in it yet. Merging the same roster again does not use it up.
 	if [[ $rows != "$GRACE_ROWS" ]]; then
@@ -703,8 +725,10 @@ merge_roster() {
 			E_ASKS[i]=no
 			E_TABLABEL[i]="no pane"
 		fi
+		[[ -z ${E_ID[i]:-} || -z $id || ${E_ID[i]} == "$id" ]] || continue
 		E_NAME[i]=$name
 		[[ -n $id ]] && E_ID[i]=$id
+		if [[ -f $HOME/.codex/fleet/records/$id.json ]]; then E_PCT[i]=""; fi
 		[[ -n ${E_PCT[i]:-} ]] || ctx_from_cache "$i"
 		# The roster is a cache of the registry; hook files are written the instant a turn
 		# ends. It names the state only where no hook wrote since it was assembled, and an
@@ -727,12 +751,20 @@ merge_roster() {
 		E_HAVE[i]=yes
 	done <<<"$rows"
 
+	if $ROSTER_PENDING; then
+		recompute_flags
+		return
+	fi
 	# A hook map pointing at a session the registry has never heard of: it exited without
 	# its SessionEnd hook.
 	local keep=() k=0 nextmiss="|"
 	for ((i = 0; i < ${#E_PANE[@]}; i++)); do
 		if [[ ${E_HAVE[i]} == yes ]]; then
 			keep[k++]=$i
+		elif [[ -f $HOME/.codex/fleet/records/${E_ID[i]}.json ]]; then
+			# The hook publishes registration before its pane state. A map alone
+			# cannot keep a killed Codex worker in a one-shot board.
+			continue
 		elif [[ $GRACE_BASE != *"|${E_PANE[i]}|"* ]]; then
 			nextmiss="${nextmiss}${E_PANE[i]}|"
 			keep[k++]=$i
@@ -741,7 +773,7 @@ merge_roster() {
 	UNCONFIRMED=$nextmiss
 	if ((k < ${#E_PANE[@]})); then
 		local P=() N=() K=() D=() I=() U=() T=() L=() C=() A=() W=() B=() BL=() O=()
-		local R=() H=() ID=() SN=() HK=() G=()
+		local R=() H=() ID=() SN=() HK=() HD=() G=()
 		ix_reset
 		for ((n = 0; n < k; n++)); do
 			i=${keep[n]}
@@ -750,6 +782,7 @@ merge_roster() {
 			C[n]=${E_PCT[i]}; A[n]=${E_ASKS[i]}; W[n]=${E_WS[i]}; B[n]=${E_TAB[i]}
 			BL[n]=${E_TABLABEL[i]}; O[n]=${E_POS[i]}; R[n]=${E_DIR[i]}; H[n]=${E_HAVE[i]}
 			ID[n]=${E_ID[i]}; SN[n]=${E_SINCE[i]}; HK[n]=${E_HKIND[i]:-}; G[n]=${E_GEOM[i]:-}
+			HD[n]=${E_HDETAIL[i]:-}
 			ix_key "${P[n]}" "${ID[n]:-${N[n]}}"
 			ix_set "$IXKEY" "$n"
 		done
@@ -760,6 +793,7 @@ merge_roster() {
 		E_TABLABEL=(${BL[@]+"${BL[@]}"}); E_POS=(${O[@]+"${O[@]}"}); E_DIR=(${R[@]+"${R[@]}"})
 		E_HAVE=(${H[@]+"${H[@]}"}); E_ID=(${ID[@]+"${ID[@]}"}); E_SINCE=(${SN[@]+"${SN[@]}"})
 		E_HKIND=(${HK[@]+"${HK[@]}"}); E_GEOM=(${G[@]+"${G[@]}"})
+		E_HDETAIL=(${HD[@]+"${HD[@]}"})
 	fi
 	recompute_flags
 }
@@ -842,8 +876,7 @@ refresh_git() {
 			wc -l | tr -d ' ')
 }
 
-# When the roster in hand was assembled: the cache file's mtime, which --stale-ok can leave
-# at any age.
+# Time of the roster in hand. A later hook wins over cached state.
 ROSTER_AT=0
 stamp_roster() {
 	ROSTER_AT=$( { stat "${MTIME[@]}" "$ROSTER_CACHE"; } 2>/dev/null) || ROSTER_AT=0
@@ -853,34 +886,37 @@ stamp_roster() {
 # In the background, for a cold cache or --fresh.
 ROSTER_PENDING=false
 start_roster() {
-	rm -f "$work/roster" "$work/roster.part" 2>/dev/null
+	rm -f "$work/roster" "$work/roster.part" "$work/roster.failed" 2>/dev/null
 	(
-		"$FLEET" --tsv "$@" 2>/dev/null | tr '\t' "$US" >"$work/roster.part"
-		mv -f "$work/roster.part" "$work/roster" 2>/dev/null
+		set -o pipefail
+		"$FLEET" --tsv "$@" 2>/dev/null | tr '\t' "$US" >"$work/roster.part" &&
+			mv -f "$work/roster.part" "$work/roster" 2>/dev/null || : >"$work/roster.failed"
 	) &
 	ROSTER_PENDING=true
 }
 
 poll_roster() {
 	$ROSTER_PENDING || return 1
+	if [[ -e $work/roster.failed ]]; then
+		ROSTER_PENDING=false
+		MESSAGE="roster unavailable, previous names may be stale"
+		return 0
+	fi
 	[[ -e "$work/roster" ]] || return 1
 	ROSTER_PENDING=false
+	remember_selection
 	stamp_roster
 	merge_roster "$(<"$work/roster")"
 	refresh_git
+	build_visible
+	restore_selection
 	return 0
 }
 
 fetch_roster() {
 	$ROSTER_PENDING && return
-	if [[ -r $ROSTER_CACHE ]]; then
-		# Stamped before the call: --stale-ok may rewrite the file behind us.
-		stamp_roster
-		merge_roster "$("$FLEET" --tsv --stale-ok 2>/dev/null | tr '\t' "$US")"
-		refresh_git
-	else
-		start_roster --stale-ok
-	fi
+	# Keep the refresh attached to this board so we can consume its result.
+	start_roster
 }
 
 # ---------------------------------------------------------------- fork-free primitives
@@ -1976,7 +2012,7 @@ HELPNOTES=(
 	"● green working, amber stopped, grey cold: its prompt cache has expired"
 	"the bar is context used, amber past half, red past 80%"
 	"• its prompt cache is still warm, so picking it up costs nothing"
-	"x closes a pane; the chat survives: claude --resume if warm, cc-handover --new if cold"
+	"x closes a pane. Resume with its provider if warm, cc-handover --new if cold"
 )
 
 showhelp=false
@@ -2047,10 +2083,15 @@ readonly KEYS_NARROW="j k move · ⏎ jump · / find · ? keys · q quit"
 # ---------------------------------------------------------------- non-interactive modes
 
 load_all() {
-	scan_panes
+	local rows
+	scan_panes || exit 1
 	run_tails
+	rows=$(set -o pipefail; "$FLEET" --tsv 2>/dev/null | tr '\t' "$US") || {
+		echo "cc-board: roster unavailable, cannot establish activity" >&2
+		exit 1
+	}
 	stamp_roster
-	merge_roster "$("$FLEET" --tsv --stale-ok 2>/dev/null | tr '\t' "$US")"
+	merge_roster "$rows"
 	refresh_git
 }
 
@@ -2217,7 +2258,7 @@ restore_selection() {
 
 refresh() {
 	remember_selection
-	scan_panes
+	scan_panes || { MESSAGE="host pane list unavailable, showing previous frame"; LOADED_AT=$SECONDS; return 1; }
 	run_tails "${1:-}"
 	if [[ ${1:-} == fresh ]]; then
 		start_roster --fresh
@@ -2286,7 +2327,7 @@ measure
 
 # Three frames: wezterm and the hook maps, then the pane reads, then the roster. Never
 # make the first wait on the roster.
-scan_panes
+scan_panes || exit 1
 build_visible
 build_frame "$KEYS"
 printf '%s' "$FRAME"
@@ -2450,6 +2491,7 @@ while :; do
 		cache_left_of "${E_ID[i]}"
 		set_clock $((NOW + CACHE_LEFT))
 		back="claude --resume brings it back while warm (till ${CLOCK})"
+		[[ -f $HOME/.codex/fleet/records/${E_ID[i]}.json ]] && back="cc-spawn --codex --resume ${E_ID[i]}"
 		((CACHE_LEFT == 0)) && back="cold, so cc-handover --new picks it up"
 		((CACHE_LEFT < 0)) && back="cache state unknown, so treat it as cold: cc-handover --new"
 		build_frame "close ${E_NAME[i]:-pane ${E_PANE[i]}}? the chat survives, $back.  y/n"
@@ -2457,8 +2499,12 @@ while :; do
 		painted=$FRAME
 		read_key ""
 		if [[ $KEY == CHARy ]]; then
-			wzcli kill-pane --pane-id "${E_PANE[i]}" 2>/dev/null
-			MESSAGE="closed ${E_NAME[i]:-pane ${E_PANE[i]}}"
+			if "$HOME/.claude/bin/cc-codex" guard "${E_PANE[i]}" "${E_ID[i]}" force &&
+				wzcli kill-pane --pane-id "${E_PANE[i]}" 2>/dev/null; then
+				MESSAGE="closed ${E_NAME[i]:-pane ${E_PANE[i]}}"
+			else
+				MESSAGE="could not verify or close pane ${E_PANE[i]}"
+			fi
 			refresh fresh
 		fi
 		;;

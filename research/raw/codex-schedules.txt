@@ -1,0 +1,6 @@
+Scheduled tasks in a chat
+https://learn.chatgpt.com/docs/automations?surface=app
+2026-12-19
+Selected excerpts or measured facts only.
+minute-based intervals for active follow-up loops
+keep the machine powered on and the ChatGPT desktop app running

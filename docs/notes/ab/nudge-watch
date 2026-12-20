@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Standard nudge for A/B arms, the same rule for every arm and provider: idle 60 s with
+# the deliverable missing gets "carry on", at most three. Done (deliverable present and
+# idle) saves the arm's metrics. Runs unattended so a capped lead loses no wall time.
+#   nudge-watch <results dir> <deliverable relpath> <session name>...
+set -u
+dir=$1 rel=$2
+shift 2
+log=$dir/nudges.log
+now() { date +%s; }
+stamp() { date '+%F %T'; }
+for name in "$@"; do
+	printf -v "n_${name//-/_}" 0
+	printf -v "t_${name//-/_}" 0
+	printf -v "d_${name//-/_}" ''
+done
+while :; do
+	left=0
+	for name in "$@"; do
+		k=${name//-/_}
+		nv=n_$k tv=t_$k dv=d_$k
+		[[ -n ${!dv} ]] && continue
+		left=1
+		# empty fields fold under IFS tab: re-split on \x1f
+		row=$(cc-roster --row "$name" 2>/dev/null | awk -F'\t' -v OFS='\037' '{print $1,$3,$5,$6,$8}') \
+			|| continue
+		IFS=$'\037' read -r sid state pane cwd updated <<<"$row"
+		[[ -n $sid && -n $cwd ]] || continue
+		updated=$((updated / 1000))
+		case $state in idle|errored) ;; *) continue ;; esac
+		(( $(now) - updated >= 60 )) || continue
+		if [[ -f $cwd/$rel ]]; then
+			cc-ab metrics --json "$sid" >"$dir/${name##*-}.json" 2>>"$log"
+			echo "$(stamp) $name done ($state), nudges ${!nv}, metrics saved" >>"$log"
+			printf -v "$dv" 1
+			continue
+		fi
+		(( updated > ${!tv} )) || continue
+		if (( ${!nv} >= 3 )); then
+			echo "$(stamp) $name stopped ($state) without $rel after 3 nudges" >>"$log"
+			cc-ab metrics --json "$sid" >"$dir/${name##*-}.json" 2>>"$log"
+			printf -v "$dv" 1
+			continue
+		fi
+		if wz send "$name" 'carry on' >>"$log" 2>&1; then
+			printf -v "$nv" $((${!nv} + 1))
+			printf -v "$tv" "$(now)"
+			echo "$(stamp) $name nudge ${!nv} ($state, pane $pane)" >>"$log"
+		else
+			echo "$(stamp) $name nudge failed, retry next pass" >>"$log"
+		fi
+	done
+	(( left )) || break
+	sleep 30
+done
+echo "$(stamp) all arms finished" >>"$log"

@@ -1,0 +1,16 @@
+WSL Ubuntu, Codex CLI 0.179.0 2026-12-19T01:00:33.355902+00:00
+gpt-6.3-astra context_window=272000 effective_context_window_percent=95 max_context_window=872000
+Source: model cache and token_count events in the four tooling threads.
+Aggregate numeric observations only. No prompts, tool results or session IDs.
+wezterm-coord [('gpt-6.3-astra', 'high')] samples 66 windows [258400] peak 156520 compacted records 0
+wezterm-context [('gpt-6.3-astra', 'high')] samples 32 windows [258400] peak 54337 compacted records 0
+wezterm-bridge [('gpt-6.3-astra', 'high')] samples 24 windows [258400] peak 61445 compacted records 0
+wezterm-handovers [('gpt-6.3-astra', 'high')] samples 45 windows [258400] peak 147698 compacted records 0
+Provisional local policy in fleet/context_budget.py at snapshot time.
+coordinator checkpoint, handover, urgent [116280, 155040, 200000]
+worker checkpoint, handover, urgent [142120, 180880, 219640]
+
+02:37 UTC, numeric replay from tests/context_eval.py in wezterm-coord
+compact 1 before gpt-6.3-astra 245181 258400 first paired after gpt-6.3-astra 19470 258400
+compact 2 before gpt-6.3-astra 245076 258400 first paired after gpt-6.3-astra 20322 258400
+samples 393 paired 389 models ['gpt-6.3-astra'] windows [258400] peak 245181 compacted 2

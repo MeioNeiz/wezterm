@@ -116,7 +116,7 @@ id_autopin() {
 	# Pruned only once long: the file is read on every statusLine render.
 	n=$(grep -c '' "$ID_PINS_AUTO" 2>/dev/null)
 	if [[ -n $n ]] && ((n > 50)); then
-		live=$(grep -ho '"sessionId":"[0-9a-f-]*"' "$HOME"/.claude/sessions/*.json 2>/dev/null)
+		live=$("$HOME/.claude/bin/cc-roster" | cut -f1 | jq -R .)
 		if tmp=$(mktemp); then
 			while IFS=$'\t' read -r pid phue; do
 				[[ -n $pid && -n $phue ]] || continue
@@ -209,20 +209,7 @@ hue_exists() {
 
 # Every live session in the registry; dead pids linger there, so drop them.
 live_sessions() {
-	local file pid name id
-	for file in "$HOME"/.claude/sessions/*.json; do
-		[[ -r $file ]] || continue
-		pid=${file##*/}
-		pid=${pid%.json}
-		kill -0 "$pid" 2>/dev/null || continue
-		# "?" for no name: an empty field before a tab folds, handing the id to name.
-		IFS=$'\t' read -r name id < <(
-			jq -r '[((.name // "") | ascii_downcase | sub("^\\s+"; "")
-				| sub("\\s+$"; "") | gsub("\\s+"; "-") | if . == "" then "?" else . end),
-			        (.sessionId // "")] | @tsv' "$file" 2>/dev/null
-		)
-		[[ -n $id ]] && printf '%s\t%s\n' "$name" "$id"
-	done
+	"$HOME/.claude/bin/cc-roster" | awk -F'\t' '{ print $2 "\t" $1 }'
 }
 
 # Name to session id. Registry names are not unique, so refuse an ambiguous one. A name
