@@ -1,0 +1,30 @@
+{
+ "provider": "codex",
+ "session": "01a28c8c-3e42-7921-af90-2d76d042e22e",
+ "model": "gpt-6.3-astra",
+ "cwd": "/home/jmu/Projects/MeioSimEngine/.claude/worktrees/ab-golden-a",
+ "path": "/home/jmu/.codex/sessions/2026/12/19/rollout-2026-12-19T04-25-30-01a28c8c-3e42-7921-af90-2d76d042e22e.jsonl",
+ "prompts": 1,
+ "nudges": 0,
+ "other_prompts": 0,
+ "premature_stops": 0,
+ "permission_questions": 0,
+ "ask_turns": [],
+ "holds_cited": 0,
+ "holds": [],
+ "interrupted": 0,
+ "tool_calls": 57,
+ "tools": {
+  "CommandExecution": 57
+ },
+ "tokens": {
+  "input": 6577762,
+  "cached": 6441701,
+  "output": 38769,
+  "reasoning": 4165,
+  "total": 6616531
+ },
+ "wall_s": 908,
+ "active_s": 908,
+ "final": "Implemented the P0 golden judge and left all changes uncommitted.\n\n**All 32 owner tests passed.** Both 110-case replays completed, and all 450 original fixture files remain byte-identical.\n\n| Replay | EXACT | SAME | CHANGED | REF-WORSE | NEW |\n|---|---:|---:|---:|---:|---:|\n| Pinned a6d2208 | 101 | 0 | 6 | 0 | 3 |\n| FULL | 60 | 1 | 45 | 1 | 3 |\n\nThe judge catches the sparse-row losses, stale statistics, mismatched reference evidence and turret DPS regression. It also protects the full verdict index from filtered updates.\n\nSix invalid historical cases remain withheld. Three original scratch test methods conflict with the stricter acceptance rules. Next-runtime verification remains blocked pending E5 support.\n\nThe [report](docs/notes/ab-golden-judge/report.md) covers every checklist item, test mapping, outstanding issue and independent replay command.\n\nNo Zig build, baseline promotion or commit was performed."
+}

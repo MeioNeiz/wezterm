@@ -151,8 +151,13 @@ bash_cmd() {
 # what Jacob types counts
 prompt() {
 	local sid p
-	held_sids || exit 0
 	sid=$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null)
+	# A scheduled prompt must not restart a reserved or transferred source.
+	if [[ $sid =~ $UUID && -f $HOME/.codex/fleet/transfers/$sid ]]; then
+		echo "Fleet handover recorded. Check cc-codex status and continue only in the accepted receiver." >&2
+		exit 2
+	fi
+	held_sids || exit 0
 	[[ -n $sid && $HELD == *" $sid "* ]] || exit 0
 	p=$(printf '%s' "$payload" | jq -r '.prompt // empty' 2>/dev/null)
 	p=${p#"${p%%[![:space:]]*}"}

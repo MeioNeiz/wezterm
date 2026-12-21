@@ -1,0 +1,8 @@
+WSL coordinator observations
+file:docs/notes/wezterm-coord/state.md
+2026-12-19
+Selected excerpts or measured facts only.
+CronCreate recurring 7,22,37,52 * * * *
+scheduled_task_fire count 11
+CLI 0.179.0 stable client methods 110, thread/goal/set, thread/goal/get, thread/goal/clear. Current native Goal absent.
+test_mixed_workers_and_claude_succession passed. Two results, one wake, two independent checks.

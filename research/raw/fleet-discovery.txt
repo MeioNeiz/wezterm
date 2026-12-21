@@ -1,0 +1,7 @@
+test_personal_skill_link (__main__.Instructions.test_personal_skill_link) ... ok
+test_start_directory_and_fallback (__main__.Instructions.test_start_directory_and_fallback) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.196s
+
+OK

@@ -1,0 +1,4 @@
+Matt Shumer on delegating to Astra
+https://somethingbig.ai/gpt-6-3-review
+Recorded 2026-12-19. Selected excerpts.
+Opus as the orchestrator, with 6.3 workers.

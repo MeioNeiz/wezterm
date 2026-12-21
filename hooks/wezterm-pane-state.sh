@@ -70,7 +70,7 @@ ping() {
 
 case $state in
 notify)
-	msg=$(field message '^"')
+	msg=$(printf '%s' "$payload" | jq -r '.message // empty' 2>/dev/null)
 	# A session can say something on purpose: its PushNotification tool, a background
 	# worker waiting on approval, a refusal that fell back to another model. A toast each,
 	# ranked for LEADER+t. The type decides the state, never the message: a push that
@@ -153,6 +153,11 @@ errored)
 esac
 
 sid=$(field session_id '0-9a-fA-F-')
+
+# cc-hold blocks further prompts to a reserved source, including scheduled ones.
+if [ "$state" = working ] && [ -n "$sid" ] && [ -f "$HOME/.codex/fleet/transfers/$sid" ]; then
+	exit 0
+fi
 
 # The pane -> session map is rewritten on every event, not just SessionStart: anything
 # that took it (a nested claude before the guard above, a crashed restart) is taken back

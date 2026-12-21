@@ -9,6 +9,7 @@
 # goes to an account with room, so two can never pass a session back and forth. With no
 # pane to resume in (no WEZTERM_PANE) it stops, saying how to resume it by hand.
 # Usage comes from the statusLine's per-account cache, so it lags by at most one response.
+# That lag lets a turn die on the server's own limit (`failed`, StopFailure): failed().
 
 [[ -s $HOME/.claude/account-limits ]] || exit 0
 source "$HOME/.claude/bin/cc-account" --lib
@@ -17,6 +18,80 @@ acct_load
 acct_current
 account=$ACCT
 dir=${CLAUDE_PROJECT_DIR:-$PWD}
+
+# Arg `failed`, StopFailure: a turn died. On a usage limit (the transcript's last API
+# error, else the message text; a throttle shares error rate_limit and is left alone) the server
+# has said what the cache could not yet: its window is written in as 100% to its reset, so
+# every other session on the account and every new one sees the stop at once. Then the
+# session moves to the fallback as above, if that is below its own caps: nothing else
+# would, as no prompt or tool call comes until Jacob types, and Claude sits waiting for
+# the reset (readers show "resumes HH:MM"). With no room anywhere, that wait stands
+failed() {
+	local input err sid transcript msg info="" kind="" reset="" now f r5 r5_at r7 r7_at
+	local spend to name follow mark
+	input=$(cat)
+	IFS=$'\x1f' read -r err sid transcript msg < <(jq -r '[.error // .error_type // "",
+		.session_id // "", .transcript_path // "",
+		(.last_assistant_message // "" | tostring | gsub("[\n\u001f]"; " "))]
+		| join("\u001f")' <<<"$input" 2>/dev/null)
+	[[ $err == rate_limit && -n $sid ]] || return 0
+	[[ -r $transcript ]] && info=$(tail -c 262144 "$transcript" |
+		grep '"isApiErrorMessage":true' | tail -1 | jq -r 'select(.apiError ==
+		"usage_limit_reached") | .apiErrorParams.rate_limit_info // {}
+		| "\(.rateLimitType // "-") \(.resetsAt // "-")"' 2>/dev/null)
+	if [[ -n $info ]]; then
+		read -r kind reset <<<"$info"
+	elif [[ $msg == *"hit your "*limit* ]]; then
+		case $msg in
+		*5-hour*) kind=five_hour ;;
+		*week*) kind=seven_day ;;
+		esac
+	else
+		return 0
+	fi
+	now=$(date +%s)
+	if [[ $kind == five_hour || $kind == seven_day ]] && [[ $reset =~ ^[0-9]+$ ]] &&
+		((reset > now)); then
+		acct_suffix "$account"
+		f="$HOME/.claude/cache/rate-limits$ACCT_SUFFIX"
+		r5=- r5_at=- r7=- r7_at=- spend=-
+		[[ -r $f ]] && IFS=$'\t' read -r _ r5 r5_at r7 r7_at spend <"$f"
+		if [[ $kind == five_hour ]]; then
+			r5=100 r5_at=$reset
+		else
+			r7=100 r7_at=$reset
+		fi
+		printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$r5" "$r5_at" "$r7" "$r7_at" \
+			"${spend:--}" >"$f.$$" && mv -f "$f.$$" "$f"
+	fi
+	acct_fallback "$account" "$dir"
+	to=$ACCT_FALLBACK
+	[[ -n $to ]] || return 0
+	acct_limits "$to" "$dir"
+	[[ -z $LIM_STOP ]] || return 0
+	# one move a session, shared with the refusals below: a switch already queued waits
+	mark="$HOME/.claude/cache/limits/moving-$sid"
+	[[ -z $(find "$mark" -mmin -15 2>/dev/null) ]] || return 0
+	mkdir -p "${mark%/*}" && : >"$mark"
+	follow="Resumed on $to: $account hit its usage limit and your last turn died"
+	follow+=" unanswered. Carry on where you left off."
+	if "$HOME/.claude/bin/cc-account" switch "$sid" --to "$to" --force --then "$follow" \
+		</dev/null >/dev/null 2>&1; then
+		name=$(jq -r --arg s "$sid" 'select(.sessionId == $s) | .name // empty' \
+			"$HOME"/.claude/sessions/*.json 2>/dev/null | head -1)
+		("$HOME/.claude/bin/wz" notify ${WEZTERM_PANE:+--pane "$WEZTERM_PANE"} \
+			"Usage limit: ${name:-a session} to $to" \
+			"Its turn died on $account's limit. Resuming it on $to." \
+			</dev/null >/dev/null 2>&1 &)
+	else
+		rm -f "$mark"
+	fi
+}
+if [[ ${1:-} == failed ]]; then
+	failed
+	exit 0
+fi
+
 acct_limits "$account" "$dir"
 [[ -n $LIM_KEY ]] || exit 0
 

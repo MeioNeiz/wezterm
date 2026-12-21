@@ -9,9 +9,10 @@ Every path here is under `~/.claude`, whichever account a session runs on: anoth
 account's folder (`~/.claude-personal`) is links back into it (cc-account), so readers
 never look anywhere else. **`~/.claude/accounts`** is the map, `<name> <folder> <email>
 <dirs>...`, out of the repo; read by cc-account, and via `--lib` by statusline.sh,
-cc-spawn and hooks/cc-limits.sh. Beside it, both out of the repo and written by hand or
+cc-spawn and hooks/cc-limits.sh. Beside it, out of the repo and written by hand or
 cc-account: **`account-overrides`** `<name> <folder> <until epoch>`, a folder lent to
-another account, expired lines ignored and dropped on the next write; and
+another account, expired lines ignored and dropped on the next write. Shared by every
+machine, the repo's `account-limits` linked by setup.sh (a real file is moved aside):
 **`account-limits`** `<name|*> <folder|*> <5h|7d> <stop> [warn]`, stop a percentage or one
 a calendar day of the window (`11,23,47,65,90`); `<name|*> <folder|*> unlock <Mon..Sun>
 <HH:MM> [stop]` lifts the 7d ones there from then to the weekly reset, but for its own stop; 5h caps hold. `<name|*> <folder|*> fallback <account>` moves a session there
@@ -66,7 +67,9 @@ pruned after 8 days.
     Claude resumes it then (`autoContinueAtUsageLimit`). Notification writes
     `rate_limit_stale` (slept through the reset, waits for Enter) or `rate_limit_disabled`
     when it will not, which stay errored. Rule in wezterm.lua's `rate.resume_at`,
-    cc-roster, cc-board
+    cc-roster, cc-board. cc-roster reports it busy with that detail; the switch watcher
+    reads that as idle, and `cc-limits.sh failed` (StopFailure) moves such a session to
+    its fallback when that has room
   - an **asking** record is dropped once the registry has moved past it: Esc on a dialog
     ends the turn with no Stop
   - `detail` is the tool for asking, the error kind for errored, the task type for parked,
@@ -85,7 +88,11 @@ pruned after 8 days.
   statusLine and nowhere else: not the registry, and a transcript has tokens but not the
   window to divide by. Readers: cc-board, cc-fleet, cc-handover, wz, wezterm.lua, kev-mcp
   stop-asks (field 1), cc-context-nag (fields 1-2: tokens = pct x window). Old files have
-  three fields. cc-board can also scrape the visible statusLine, which needs the pane on
+  three fields. Fields 12 to 16, where present, are measured tokens, model ID,
+  display deadline (0 for last idle or Claude), source, and Codex handover
+  threshold in tokens. Field 17 is the measurement epoch, distinct
+  from an update of Claude rate fields. Codex fields 18 and 19 are effort
+  and reviewer. Unknown values are `-`. cc-board can also scrape the visible statusLine, which needs the pane on
   screen
 - **`cache/context-nag/<sid>`** one number, the last threshold (thousands of tokens) the
   context nag told this session about, so each is said once. cc-context-nag only.
@@ -101,7 +108,10 @@ pruned after 8 days.
   its figures changed since its own last render (a new response), else at most every 5s
   refreshes the epoch only if it agrees with the file: an idle pane re-renders its last
   response's, maybe another login's. Never merge on "later reset wins": another account's
-  window can reset later and sticks.
+  window can reset later and sticks. One other writer: `cc-limits.sh failed`, when a turn
+  dies on the usage limit, writes that window as 100 with the server's reset
+  (`rate_limit_info.resetsAt`), the rest kept. A statusLine overwrites it only with a
+  newer response's figures, as it does any other.
   Right status: `5h N% HH:MM`, hidden once 10 minutes old or past its reset; `▲ out
   <when>` once a window is 10 points ahead of an even burn (not in its first tenth) or,
   from 75%, on any burn that runs out before the reset; red when that is under a quarter
@@ -110,9 +120,28 @@ pruned after 8 days.
   what holds the privacy dot or location, ignored apps left out; empty field is nothing on.
   Appended forever (a few lines a day). Reader: `cc-privacy`
 - **`cache/fleet-digest`** `#<epoch>`, then `pane, sid, status, waitingFor, seen_ms` per
-  pane with a live session. `cc-roster --digest` writes it whole and renames it; wezterm.lua
+  pane with a live session. Claude rows with a known absolute folder append
+  `claude, cwd`. Windows matches the session map before using the folder.
+  Older five-field rows fall back to the shell or workspace folder on Windows.
+  Codex rows append `codex, name, cwd`. `cc-roster --digest` writes it whole and renames it; wezterm.lua
   asks for one when it is over 5s old. It is how the registry reaches Lua, which cannot
   afford a jq over 38 files a second; the epoch is inside because Lua has no stat
+- **`cache/share-snap`** Windows only. `#<pid> <tick> <ticks>`, then per file
+  `\x01<path under ~/.claude>\x02<bytes>`: every file in wezterm-state/, wezterm-sessions/,
+  cache/context/, plus fleet-digest, notes.tsv, succession, session-colours,
+  session-colours-auto and the complete rate-limits files. The synthetic `@poll`
+  entry is 0 for an empty action queue and 1 for pending work in either queue.
+  A moving snapshot with this entry covers the pins and rates. Older writers
+  omit it, so the GUI still probes those paths and the queue directly.
+  `bin/cc-share-snap` (perl, one
+  copy by flock on `share-snap.lock`) rewrites it every 0.5s for 30 min; wezterm.lua starts
+  it and serves those paths from it while the counter moves, so up to ~1.5s stale
+- **`fleet/restore/<run>.tsv`** `#<saved epoch>`, then `sid, name, account, workspace, pane,
+  cwd, cold_at, state, last reply` per roster session with a pane, `-` when absent. A run is
+  one GUI process (wezterm.lua `GLOBAL.run_id`); every workspace save rewrites its run's
+  file through `cc-restore --save`, handing it the pane -> workspace map. **`current`** the
+  running run, written at gui-startup (`--mark`) and by each save, so the newest other run
+  is what the last shutdown left. Reader: `cc-restore`. Pruned after 8 days
 - **`cache/pane-read`** `focus\t<pane|->\t<looking>`, then `pane, left_at, marked`: what
   Jacob has read. wezterm.lua writes it on focus moves (it lives in `wezterm.GLOBAL`, this is
   the mirror); cc-board and cc-toast read it. Unread: hook record done or parked with an
@@ -139,9 +168,15 @@ pruned after 8 days.
   under `~/Library/Application Support/wezterm/plugins/`) one name a line. The manifest is
   what gui-startup restores, rewritten each save; a name on it that a save finds gone is
   prepended to the closed list (max 20), which LEADER+w offers back. `state/workspace/
-  <ws>.json` is never deleted, so the files decide what returns, not the dir
+  <ws>.json` is never deleted, so the files decide what returns, not the dir. Saves go
+  to `<ws>.json.tmp`, then renamed in with the last good one kept as `.json.bak`; a load
+  takes the first of json, tmp, bak that parses. A workspace with none comes back as one
+  shell in its home (`workspace_homes`)
 - **`fleet/actions.d/`** the shell -> Lua queue, one file per action, written aside and
-  renamed in; Lua drains by name every 0.1s. `jump\t<pane>` is a toast click, run
+  renamed in. Lua drains by name every 0.1s, or on Windows every second after
+  the previous scan finishes. On Windows only the fallback timer skips empty
+  queues based on `@poll`. A `wz_poke` bypasses this hint. Action bodies never
+  enter the snapshot and still require a successful rename. `jump\t<pane>` is a toast click, run
   in-process like LEADER+t; `goto` is wz go; `tabbeside\t<new pane>\t<anchor pane>` is
   cc-spawn's, moving a new tab right of the anchor's; `save` is `wz rmws`'s, rewriting the
   resurrect manifest at once, after `forget\t<ws>` takes it off the manifest and the closed
@@ -179,9 +214,13 @@ pruned after 8 days.
 - **`session-colours-auto`** hand-pin format, by cc-tint when a new session would reuse the
   colour of the one it replaced. Hand pins win. `cache/cc-tint-painted/<pane>`
   `<sid>\t<hue>`: what was last painted, since a pane's colour cannot be read back
-- **`cache/titles/<sid>`** `mtime\x1fchecked_at\x1ftitle`, cc-peers' memo. `checked_at`
-  of `sl` means the statusLine wrote it from `session_name` and it needs no transcript read.
-  `cache/fleet-rows` cc-fleet's rows, 8s. `cache/jobs-seen/<id>`, `cache/job-rows`
+- **`cache/titles/<sid>`** `mtime\x1fchecked_at\x1ftitle`, cc-peers' memo. An `mtime`
+  of `sl` means the statusLine wrote it from `session_name`. On WSL, cc-spawn can
+  reuse that name as a static pane title on resume without renaming the session.
+  `cache/fleet-rows` cc-fleet's rows, 8s. A difference from `fleet-live` in
+  session ID, pane, name, state or detail forces a rebuild. Explicit
+  `--stale-ok` allows one extra 8s interval for matching rows only.
+  `cache/jobs-seen/<id>`, `cache/job-rows`
 - **`cache/statusline/<sid>.line`** the statusLine's own: the payload key, epoch, then the
   line's pieces before fitting (key starts `v3`; bump it when the layout changes). A 2s refreshInterval render with the same payload only
   refits them to `$COLUMNS`; 30s old or older than `fleet/notes.tsv` renders in full.
@@ -213,3 +252,96 @@ Cold is past `expires_at`, which drops to 5m in overage; without it, `statusUpda
 pane is a different question from what resuming it costs. A transcript's mtime is not this
 clock: transcripts are appended long after the last exchange, and by it every session looks
 warm.
+
+## WSL Codex
+
+`~/.codex/fleet/records/<sid>.json` holds the native UUID, launch name, pane,
+foreground PID and process start tick, worktree, hook status, bounded visible
+history, rollout offset and latest context sample. `live/<pane>.json` is the
+registry projection with path, usage [integer percent, effective window, exact
+tokens], sample epoch, source, model, role, token thresholds, effort, approvals reviewer and the last
+attempt count. Never use a raw attempt count without a matching window.
+Older projections lack these fields. The thread record keeps the verified
+rollout offset and last native measurement across resumes. cc-roster checks process identity and the existing pane map.
+The hook also writes the standard state and context files. SessionStart uses
+`done` with detail `start` so the picker can distinguish startup from Stop.
+For a registered Codex UUID the hook publishes the pane file after the live
+record under the same lock. Lua prefers a matching hook at or after the
+digest row's status second, including a same-second Stop. Codex digest rows add
+provider, name and cwd after the five standard fields. `cache/fleet-live` under
+.claude is the merged roster with former names for read-only sandbox discovery.
+The usual digest retains raw registry state for Lua's hook merge.
+
+Under the Codex fleet directory, `notes/<sid>` is the current note, `last/<sid>`
+the board line and `checkpoints/<sid>.md` the working checkpoint. A separate
+`.before.md` survives compaction. `briefs/<token>.md` and `transfers/<sid>`
+record a transfer and its receipt. The latter stores dispatch state, token,
+source identities and clocks, worktree and intended receiver. Writes use private
+temporary files and replacement under a lock. These files can contain private
+project text and persist locally until removed. See docs/codex.md for recovery.
+
+For a new Codex receiver, `inherited` holds the launch transfer token.
+The receiver's UUID record binds `claimPrompt` to a prompt timestamp until
+Stop, Interrupt, SessionEnd or a new SessionStart. On a change of pane,
+`claimPane` preserves the launch pane only for a warm native resume in
+the same directory. A null value with `claimRejected` set prevents recovery.
+For older null records, only a case-only alias proven by filesystem
+identity, the native resume process, and a unique warm launch row in
+`fleet/restore/<run>.tsv` can supply the missing pane. This read-only
+check leaves the record untouched. The pending reservation keeps the
+original pane until an explicit claim is
+accepted. The receipt then records the receiver UUID and current pane.
+
+The optional `work` object in the UUID record holds the last explicit worker
+report, with `state` (open, paused, blocked or done) and `text` (up to 1000
+characters). `cc-codex work` writes it under the thread lock and refreshes
+the checkpoint. Interrupt and a change of starting directory pause an open
+report. The checkpoint and recovery guidance include the report. Status
+shows only the state. A Stop alert can flag open work. This field has no
+effect on routing, turn state, ownership, continuation or wake eligibility.
+
+Claude gathers use matching `.receiver` and `.confirmed` UUIDs before closure.
+Queued switches append a fifth boolean for an explicit warmth override.
+Restore rows reserve account `codex` for Codex threads. A restore reservation
+`.resuming-<sid>` is cleared on a verified live save or an explicit named retry.
+
+The digest also carries Linux display comments. `#picker` fields are pane,
+interactive or exec, launch name, directory basename, PID and start tick.
+`#topic` carries a registered Codex UUID and its one-line display title.
+Both come from `topics()` (fleet/topics.py): `~/.codex/fleet/titles/<sid>`, one line
+the hook's first UserPromptSubmit has luna write from the task or inherited brief, else
+the latest complete `id`, `thread_name` entry in `~/.codex/session_index.jsonl`. A
+second index row for the id is a `/rename` and beats the title file. Neither has
+authority over addresses.
+The optional cc-codex footer uses the native displayed thread's snapshot
+and reads live projections, pins, notes and symbolic Git HEAD. It never
+writes context or registration state.
+`#inactive` fields are pane and last session UUID, including abandoned Claude hook records. The picker reads them
+separately from the session table. They do not populate fleet-live.
+
+Project coordination uses `docs/notes/.fleet-coordinator.json`, locked on
+the notes directory. It holds worktree, workspace, lead UUID, goal, brief
+path, updates and tasks by ID. Each task stores its owner, TEAM scope, work,
+attempt, delivery state, worker identity and history. The readable projection
+is `docs/notes/<role>/fleet-status.md`. The accepted transfer chain authorises
+leadership succession. A plan ID changes on reconciliation. Report and
+collection clocks are milliseconds. An independent check reserves `checking`
+and shares a lock on the readable projection directory with its child.
+The optional wake record stores leader UUID, session start, prompt clock,
+event list, epoch and delivery state. An uncertain delivery needs explicit
+reconciliation. Open decisions are keyed separately from worker reports.
+A Codex record's `lastAt` is the Stop timestamp in milliseconds. Without
+fresh Stop evidence the coordinator cannot collect an old reply.
+See docs/coordinator.md.
+
+The coordinator ledger also holds leader steps with a stable key, revision,
+state, next action or evidence and native continuation preference. A private
+`~/.codex/fleet/continuations/<sid>` ticket binds one authorised Stop request
+to a step revision, worktree, session start and prompt time. The hook
+consumes it once. Native observation keeps its offset in memory and writes
+no registry, pane, cache or routing information.
+
+The Linux picker digest adds `#codex-mode`, pane and launch mode for
+interactive Codex processes. Only global options are inspected. A default
+launch may use a shared server. This hint never identifies a native thread
+or authorises sending to it.

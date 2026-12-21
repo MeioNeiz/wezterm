@@ -1,0 +1,4 @@
+Claude Code users on working with Astra
+https://www.reddit.com/r/ClaudeCode/comments/1ymt6wc/how_to_make_claude_to_collaborate_with_astra_63/
+Recorded 2026-12-19. Selected excerpts.
+only need to steer the orchestrator session in Claude.

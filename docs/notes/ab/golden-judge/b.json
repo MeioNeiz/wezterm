@@ -1,0 +1,30 @@
+{
+ "provider": "codex",
+ "session": "01a28c8d-69c6-79c2-85ab-2cd4cfed6d9c",
+ "model": "gpt-6.3-astra",
+ "cwd": "/home/jmu/Projects/MeioSimEngine/.claude/worktrees/ab-golden-b",
+ "path": "/home/jmu/.codex/sessions/2026/12/19/rollout-2026-12-19T04-26-47-01a28c8d-69c6-79c2-85ab-2cd4cfed6d9c.jsonl",
+ "prompts": 1,
+ "nudges": 0,
+ "other_prompts": 0,
+ "premature_stops": 0,
+ "permission_questions": 0,
+ "ask_turns": [],
+ "holds_cited": 0,
+ "holds": [],
+ "interrupted": 0,
+ "tool_calls": 57,
+ "tools": {
+  "CommandExecution": 57
+ },
+ "tokens": {
+  "input": 8434858,
+  "cached": 8285948,
+  "output": 38252,
+  "reasoning": 5213,
+  "total": 8473110
+ },
+ "wall_s": 943,
+ "active_s": 943,
+ "final": "Implemented the golden-judge changes and left them uncommitted. The original baselines are untouched.\n\n**Verification**\n- All 30 checkout tests and 34 expanded replay tests passed.\n- All 39 corrected hourly estimates verified across eight seeds.\n- The live FULL binary returned `REF-WORSE` for the turret and `SAME` for the rogue control.\n- The original scratch candidate passed 20 tests. Four scratch test methods remain incompatible with the stricter evidence requirements, as documented.\n\nSix historical cases remain blocked by invalid timing or rotation evidence. Requests for `next` now fail explicitly until runtime selection can be verified.\n\nThe [report](docs/notes/ab-golden-judge/report.md) maps each acceptance item to its tests and includes independent replay commands and outstanding issues."
+}

@@ -131,6 +131,7 @@ row_of() {
 # waiting: keys would answer it
 give_name() {
 	local pane=$1 sid=$2 took=$3 to=${4:-} n i
+	"$HOME/.claude/bin/cc-codex" guard "$pane" "$sid" identity || return 1
 	row_of "$sid"
 	[[ $ROW_NAME == "$took" ]] || return 1
 	[[ $ROW_STATUS == asking || $ROW_STATUS == waiting ]] && return 1
@@ -179,8 +180,17 @@ me=${WEZTERM_PANE:-}
 list="$GATHERED/$me"
 [[ -s $list ]] || { echo "ccx: nothing gathered into this pane"; exit 0; }
 
+[[ -s $list.receiver && -s $list.confirmed ]] || { echo "unverified receiver"; exit 1; }
+receiver=$(<"$list.receiver")
+[[ $(<"$list.confirmed") == "$receiver" ]] || exit 1
+"$HOME/.claude/bin/cc-codex" guard "$me" "$receiver" successor || exit 1
 roster=$(cc-roster 2>/dev/null)
-live=" $(wzcli list --format json 2>/dev/null | jq -r '.[].pane_id' | tr '\n' ' ') "
+# No answer (wzcli's 5s deadline, a GUI stalled or reloading) is not "every pane has gone":
+# read that way it dropped every source unclosed and close_later stopped retrying
+# (meiosim-core-old, 9 Dec)
+live=$(wzcli list --format json 2>/dev/null | jq -r '.[].pane_id' 2>/dev/null | tr '\n' ' ')
+[[ -n ${live// /} ]] || { echo "ccx: wezterm did not answer; nothing closed, try again"; exit 1; }
+live=" $live "
 
 # A `shell` source may go now: its turn is over and the successor has the brief. Not
 # while a task that is not a server runs, until the grace is up
@@ -259,11 +269,14 @@ while IFS=$'\x1f' read -r pane sid name at; do
 		awk -F'\t' -v s="$sid" '$1 == s { printf "%s\x1f%s\n", $3, $7; exit }')
 	orphans=""
 	case $status in
-	busy | asking | waiting)
+	idle | errored | shell) ;;
+	*)
 		kept+=" $name ($status)"
 		left+="$pane"$'\t'"$sid"$'\t'"$name"$'\t'"$at"$'\n'
 		continue
 		;;
+	esac
+	case $status in
 	shell)
 		if [[ ! $claude =~ ^[0-9]+$ ]] || ! shell_may_close "$claude" "$at"; then
 			kept+=" $name ($status)"
@@ -273,7 +286,10 @@ while IFS=$'\x1f' read -r pane sid name at; do
 		orphans=$(descendants "$claude")
 		;;
 	esac
-	if wzcli kill-pane --pane-id "$pane" 2>/dev/null; then
+	if "$HOME/.claude/bin/cc-codex" guard "$me" "$receiver" successor &&
+		[[ $(cc-roster --row "$pane" | cut -f1,3) == "$sid"$'\t'"$status" ]] &&
+		"$HOME/.claude/bin/cc-codex" guard "$pane" "$sid" identity &&
+		wzcli kill-pane --pane-id "$pane" 2>/dev/null; then
 		# shellcheck disable=SC2086 # a pid a word
 		[[ -n $orphans ]] && kill $orphans 2>/dev/null
 		closed+=" $name"
@@ -298,7 +314,7 @@ if [[ -n $left ]]; then
 		took=""
 	fi
 else
-	rm -f "$list" "$list.name"
+	rm -f "$list" "$list.name" "$list.receiver" "$list.confirmed"
 	# its source has gone, or never gave the name up (asking the whole time, closed by hand)
 	[[ -n $took ]] && { type_rename "$me" "$took" || took=""; }
 fi

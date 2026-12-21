@@ -1,0 +1,6 @@
+Build skills
+https://learn.chatgpt.com/docs/build-skills
+2026-12-19
+Selected excerpts only.
+Codex supports symlinked skill folders
+Starting in 0.176.0, the default list includes only names and locations.

@@ -16,19 +16,17 @@ readonly TITLE_TTL=60
 
 usage() {
 	cat <<'USAGE'
-cc-peers - live Claude Code sessions on this machine
+cc-peers - live Claude and Codex sessions on this machine
 
   cc-peers         aligned table: NAME, STATE, PANE, DIR, TITLE
   cc-peers --tsv   name, session id, state, pane, dir, title
 
-NAME is the address SendMessage routes by: SendMessage({to: "<name>", message: "..."}).
+Use wz send --enter NAME TEXT across providers. SendMessage is Claude only.
 Match a window by TITLE rather than asking which one is meant.
 
-Names default to the cwd basename plus a random suffix, so panes in one repo all look
-alike. /rename <name> in a pane sets a real one, bare /rename derives it from the
-conversation, and either way it is unique among live sessions. Each pane's statusLine
-ends with its own @name; in wezterm, LEADER+@ types another session's name at the
-cursor and CTRL+SHIFT+SPACE lifts one off the screen.
+Codex /rename changes the displayed topic. Set its fleet address at launch with
+cc-codex ui --name NAME or cc-spawn --codex --name NAME. LEADER+@ types another
+session's name at the cursor and CTRL+SHIFT+SPACE lifts @name off the screen.
 
 cc-roster is this without the titles. Anything resolving an address wants that instead.
 USAGE
@@ -130,17 +128,37 @@ cached_title() {
 
 now=$(date +%s)
 rows=""
+roster=$("$HOME/.claude/bin/cc-roster") || {
+	echo "cc-peers: roster unavailable, cannot establish activity" >&2
+	exit 1
+}
+if [[ -n $roster && -r $HOME/.codex/session_index.jsonl && -x $HOME/.claude/bin/cc-codex ]]; then
+	while IFS=$'\x1f' read -r sid topic; do
+		printf -v "topic_${sid//-/_}" '%s' "$topic"
+	done < <("$HOME/.claude/bin/cc-codex" topics <<<"$roster")
+fi
 # Unit separator: tab is IFS whitespace, so read would fold an empty detail.
 while IFS=$'\x1f' read -r sid name status detail pane cwd pid seen started; do
 	[[ -n $sid ]] || continue
 	state=$status
 	[[ -n $detail ]] && state="$status $detail"
-	cached_title "$sid" "$cwd" "$now"
+	if [[ -r $HOME/.codex/fleet/records/$sid.json ]]; then
+		key="topic_${sid//-/_}"
+		TITLE="Codex · ${!key:-$name}"
+		if ! $tsv && [[ -r $HOME/.claude/cache/context/$sid ]]; then
+			IFS=$'\t' read -r pct _ _ _ _ _ _ _ _ _ _ _ _ until _ <"$HOME/.claude/cache/context/$sid"
+			if [[ $pct =~ ^[0-9]+$ ]] && { [[ ! $until =~ ^[1-9][0-9]*$ ]] || ((now <= until)); }; then
+				TITLE="$TITLE · $pct%"
+			fi
+		fi
+	else
+		cached_title "$sid" "$cwd" "$now"
+	fi
 	rows="$rows$name	$sid	$state	$pane	${cwd##*/}	$TITLE"$'\n'
-done < <("$HOME/.claude/bin/cc-roster" 2>/dev/null | tr '\t' '\037')
+done < <(tr '\t' '\037' <<<"$roster")
 
 if [[ -z $rows ]]; then
-	$tsv || echo "No live Claude sessions." >&2
+	$tsv || echo "No live fleet sessions." >&2
 	exit 0
 fi
 
@@ -150,7 +168,7 @@ printf '%s' "$rows" |
 	else
 		# On hold (cc-note): no other session may message it, so it says so where names
 		# are picked from
-		awk -F'\t' -v self="${CLAUDE_CODE_SESSION_ID:-}" -v notes="$NOTES" '
+		awk -F'\t' -v self="${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}" -v notes="$NOTES" '
 			BEGIN {
 				print "NAME\tSTATE\tPANE\tDIR\tTITLE"
 				while ((getline line < notes) > 0)

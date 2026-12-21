@@ -1,0 +1,6 @@
+Claude Code session scheduling
+https://code.claude.com/docs/en/scheduled-tasks
+2026-12-19
+Selected excerpts or measured facts only.
+Schedule a new task.
+Tasks only fire while Claude Code is running and idle.

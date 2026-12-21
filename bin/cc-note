@@ -67,9 +67,9 @@ die() {
 resolve_sid() {
 	local target=${1:-}
 	if [[ -z $target || $target == . ]]; then
-		[[ -n ${CLAUDE_CODE_SESSION_ID:-} ]] ||
-			die "no --for given and CLAUDE_CODE_SESSION_ID is unset"
-		printf '%s' "$CLAUDE_CODE_SESSION_ID"
+		target=${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}
+		[[ $target =~ ^[0-9a-f-]{36}$ ]] || die "no calling session id"
+		printf '%s' "$target"
 		return
 	fi
 	case $target in

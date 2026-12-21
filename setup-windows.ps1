@@ -1,6 +1,7 @@
 # Points WezTerm on Windows at this repo's wezterm.lua. No symlinks: those need admin or
 # developer mode, and WEZTERM_CONFIG_FILE outranks every other config location.
-# The cc-* fleet layer is bash and stays off here; wezterm.lua gates it on POSIX.
+# The cc-* fleet layer is bash and lives in WSL (setup.sh there); wezterm.lua runs it
+# through wsl.exe. A change to the config needs Ctrl+Shift+R: the watcher misses the share.
 # Run: powershell -ExecutionPolicy Bypass -File setup-windows.ps1
 # WezTerm itself: the nightly, as on the Mac (the config is tested against it). winget's
 # wez.wezterm.nightly fails its hash check (the installer is rebuilt daily at one URL), so

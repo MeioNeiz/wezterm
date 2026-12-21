@@ -1,0 +1,85 @@
+--- a/tools/check.sh
++++ b/tools/check.sh
+@@ -182,13 +182,16 @@
+ 
+ # Takes token $2 on a new fd, appending it to held. $1: try (once) or wait.
+ take() {
+-  local fd seen="" h
++  local fd next_report=0 h
+   exec {fd}<>"$2"
+   until flock -n "$fd"; do
+     [[ $1 == try ]] && { exec {fd}>&-; return 1; }
+-    h=$(holders)
+-    if [[ $h != "$seen" ]]; then echo "check: waiting for meiosim zig token: $h" >&2; fi
+-    seen=$h
++    # Holder ages change every poll. Bound both diagnostic work and output.
++    if (( SECONDS >= next_report )); then
++      next_report=$((SECONDS + 60))
++      h=$(holders)
++      echo "check: waiting for meiosim zig token: $h" >&2
++    fi
+     sleep 3
+   done
+   held+=("$2")
+@@ -203,15 +206,18 @@
+ 
+ # Takes either token (test). $1: try, wait, or guard (wait, and yield to heavy runs).
+ take_one() {
+-  local t seen="" h
++  local t next_report=0 h
+   while :; do
+     if [[ $1 == wait ]] || ! heavy_others; then
+       for t in "${tokens[@]}"; do take try "$t" && return 0; done
+     fi
+     [[ $1 == try ]] && return 1
+-    h="$(holders)$(if heavy_others; then echo ' | a heavy run goes first'; fi)"
+-    if [[ $h != "$seen" ]]; then echo "check: waiting for a meiosim zig token: $h" >&2; fi
+-    seen=$h
++    # Holder ages change every poll. Bound both diagnostic work and output.
++    if (( SECONDS >= next_report )); then
++      next_report=$((SECONDS + 60))
++      h="$(holders)$(if heavy_others; then echo ' | a heavy run goes first'; fi)"
++      echo "check: waiting for a meiosim zig token: $h" >&2
++    fi
+     sleep 3
+   done
+ }
+@@ -231,6 +237,13 @@
+   fi
+   info_head=$(printf '%s\n%s\n%s\n%s' "$$" "$(session)" "$(date +%s)" "zig build $*")
+   for t in "${held[@]}"; do echo "$info_head" > "$t.info"; cleanup+=("$t.info"); done
++  # wow-gate inherits the open file description. Release only after the
++  # final token acquisition, including any retries, so two tests can overlap.
++  if [[ $mode == try && ${MEIOSIM_TURN_FD:-} =~ ^[0-9]+$ &&
++        /proc/$$/fd/$MEIOSIM_TURN_FD -ef $lock.turn ]]; then
++    flock -u "$MEIOSIM_TURN_FD"
++    unset MEIOSIM_TURN_FD
++  fi
+   export MEIOSIM_ZIG_HELD=1
+   build "$@"
+ }
+@@ -285,6 +298,15 @@
+   zig fmt --check "${zig_files[@]}" || { echo "check: zig fmt <files> above" >&2; exit 1; }
+ fi
+ 
++# Queue before registering heavy priority. A later heavy must not block the
++# older test at the front. Never wait here from inside a slot or nested build.
++if [[ -z ${MEIOSIM_ZIG_HELD:-} && -z ${WOW_GATE_HELD:-} ]]; then
++  exec {turn}<>"$lock.turn"
++  if ! flock -n "$turn"; then
++    echo "check: waiting for build admission" >&2
++    flock "$turn"
++  fi
++fi
+ if [[ -z ${MEIOSIM_ZIG_HELD:-} && $step != test ]]; then
+   printf '%s\n%s\n%s\n' "$(session)" "$(date +%s)" "zig build ${args[*]}" \
+     > "$heavy_dir/$$"
+@@ -304,7 +326,7 @@
+     release
+     echo "check: token free, waiting for a wow-gate slot (wow-gate status)" >&2
+     rc=0
+-    "$gate" "$self" --gated "${args[@]}" || rc=$?
++    MEIOSIM_TURN_FD=$turn "$gate" "$self" --gated "${args[@]}" || rc=$?
+     (( rc == retry )) || break
+     echo "check: lost the token ($(holders)), slot given back" >&2
+   done

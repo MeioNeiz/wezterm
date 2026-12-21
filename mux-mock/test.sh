@@ -72,7 +72,7 @@ echo "== cold refusal"
 cp "$C/cache/context/$S2" "$RIG/ctx.bak"
 awk -F'\t' -v OFS='\t' '{ $4 = 1000; print }' "$RIG/ctx.bak" >"$C/cache/context/$S2"
 check "wz send refuses a cold idle session" bash -c "! $R at 0 wz send beta 'should not arrive'"
-check "wz send --force types anyway" at 0 wz send --force beta ""
+check "wz send --force types anyway" at 0 wz send --force beta "ping"
 cp "$RIG/ctx.bak" "$C/cache/context/$S2"
 
 echo "== cc-spawn"

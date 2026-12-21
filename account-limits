@@ -1,0 +1,17 @@
+# <account|*> <folder|*> <5h|7d> <stop%> [warn%]   every matching line applies (cc-account)
+# One file for every machine: setup.sh links ~/.claude/account-limits here. Accounts by
+# name, folders with ~, so it reads the same on the Mac and the PC
+# 7d caps a day: the window's first day (it resets Mon 10:00) first, the last holding
+work	*	5h	95	90
+personal	*	5h	100	95
+# work 95: meiosim-watchdog (PC) shuts the PC down at work's week 95%
+work	*	7d	95	85
+# personal never stops short of its quota (Jacob, 10 Dec)
+personal	*	7d	100	95
+work	~/personal/meiolol	7d	15,34,52,71,90
+personal	~/personal	unlock	Fri	17:00
+work	~/personal	unlock	Fri	17:00	90
+work	*	unlock	Mon	08:25	95
+work	*	fallback	personal
+# off till Jacob turns it back on (no work account before Thu 10 Dec 18:00, asked 9 Dec 22:4x)
+# personal	*	fallback	work

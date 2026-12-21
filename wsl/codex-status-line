@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Install or undo the native Codex status line in WSL."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import tomllib
+
+ITEMS = ['context-used', 'context-remaining', 'model-with-reasoning', 'current-dir']
+MARK = ' # wsl/codex-status-line'
+LINE = 'status_line = ' + json.dumps(ITEMS) + MARK
+HEADER = '[tui]' + MARK
+SAVED = '# wsl/codex-status-line saved '
+
+
+def locate(text, pattern, replacement):
+    # Check the scope with TOML itself. A match may be in another table or a string.
+    for match in re.finditer(pattern, text, re.M):
+        probe = text[:match.start()] + replacement + text[match.end():]
+        try:
+            if '_wsl_probe' in tomllib.loads(probe).get('tui', {}):
+                return match
+        except tomllib.TOMLDecodeError:
+            pass
+    raise SystemExit('Unsupported TOML layout. No changes made.')
+
+
+def update(text, remove):
+    config = tomllib.loads(text)
+    tui = config.get('tui', {})
+    if not isinstance(tui, dict):
+        raise SystemExit('Expected a [tui] table.')
+    old = tui.get('status_line')
+    nl = '\r\n' if '\r\n' in text else '\n'
+    if '_wsl_probe' in tui:
+        raise SystemExit('Unexpected _wsl_probe key.')
+    if remove:
+        if MARK not in text:
+            return text
+        if old != ITEMS:
+            raise SystemExit('Status line changed since installation. Check it manually.')
+        match = locate(text, r'^' + re.escape(LINE) + r'(?=\r?$)', '_wsl_probe = true')
+        head, tail = text[:match.start()], text[match.end():]
+        if SAVED in text:
+            if not tail.startswith(nl + SAVED):
+                raise SystemExit('Saved status line moved. Check it manually.')
+            tail = tail[len(nl):]
+            while tail.startswith(SAVED):
+                row, sep, tail = tail[len(SAVED):].partition('\n')
+                head += row + sep
+        else:
+            head = head.removesuffix(nl)
+            if head.endswith(HEADER) and len(tui) == 1:
+                head = head.removesuffix(HEADER).removesuffix(nl)
+                if tail == nl:
+                    tail = ''
+            else:
+                # Keep the table if other settings have since been added.
+                head = re.sub(r'(?m)^' + re.escape(HEADER) + r'(?=\r?$)', '[tui]', head)
+        result = head + tail
+    elif old == ITEMS:
+        return text
+    elif MARK in text or SAVED in text:
+        raise SystemExit('Found an edited installation. Check it manually.')
+    elif old is not None:
+        if not isinstance(old, list) or not all(isinstance(item, str) for item in old):
+            raise SystemExit('Expected status_line to be an array of strings.')
+        match = locate(text, r'''^[ \t]*(?:status_line|"status_line"|'status_line')[ \t]*=''',
+                       '_wsl_probe =')
+        # Keep the complete original assignment, including comments, for undo.
+        start = end = match.start()
+        while end < len(text):
+            row, sep, _ = text[end:].partition('\n')
+            end += len(row) + len(sep)
+            try:
+                tomllib.loads(text[start:end])
+                break
+            except tomllib.TOMLDecodeError:
+                continue
+        saved = re.sub(r'(?m)^(?!\Z)', SAVED, text[start:end])
+        result = text[:start] + LINE + nl + saved + text[end:]
+    elif 'tui' in config:
+        match = locate(text, r'''^[ \t]*\[[ \t]*(?:tui|"tui"|'tui')[ \t]*\][ \t]*(?:#[^\r\n]*)?(?=\r?$)''',
+                       '[tui]\n_wsl_probe = true')
+        result = text[:match.end()] + nl + LINE + text[match.end():]
+    else:
+        result = text + (nl if text else '') + HEADER + nl + LINE + nl
+
+    after = tomllib.loads(result)
+    value = after.get('tui', {}).pop('status_line', None)
+    tui.pop('status_line', None)
+    for data in (config, after):
+        if data.get('tui') == {}:
+            del data['tui']
+    if after != config or (not remove and value != ITEMS):
+        raise SystemExit('Unexpected TOML change. No changes made.')
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dry-run', action='store_true', help='preview without writing')
+    parser.add_argument('--remove', action='store_true', help='restore the previous status line')
+    args = parser.parse_args()
+    path = Path(os.getenv('CODEX_HOME') or Path.home() / '.codex') / 'config.toml'
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise SystemExit(f'Expected a regular file at {path}')
+    before = path.read_bytes() if path.exists() else None
+    result = update((before or b'').decode(), args.remove).encode()
+    if result == (before or b''):
+        print('No change needed in', path)
+        return
+    action = 'Restore previous status line' if args.remove else LINE
+    if args.dry_run:
+        print('Would update', path)
+        print(action)
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        staged.write_bytes(result)
+        staged.chmod(path.stat().st_mode & 0o777 if before is not None else 0o600)
+        if path.is_symlink() or (path.read_bytes() if path.exists() else None) != before:
+            raise SystemExit('Config changed during installation. Please retry.')
+        staged.replace(path)
+    print('Updated', path)
+    print(action)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error))

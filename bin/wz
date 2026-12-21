@@ -65,18 +65,23 @@ watching
   wz events --daemon [--interval S]   start the poller that fills the log
   wz events --stop | --status
   wz wait <target> --state <s> [--timeout S]
+                                      allow up to 20s of the timeout for name registration
+                                      Codex: idle includes startup, finished needs Stop
   wz wait --event <name> [--pane N] [--timeout S]
   wz pipe <target> [--command <cmd>] [--interval S]
 
 driving
-  wz send [--enter] <target> <text>   type text into a pane
+  wz send [--idle] [--enter | --paste | --receipt [--timeout S]] <target> <text>
+                                      submit by default (--enter), --paste leaves a draft
+                                      --receipt waits for a matching prompt, no retry
+                                      --idle requires an empty idle prompt
   wz key <target> <key>...            enter esc tab up down ctrl-c ...
                                       both refuse an idle session whose prompt cache is
                                       cold (cc-handover <name> --new); --force types anyway
   wz go <target>                      focus a pane, switching tab and workspace
   wz rmws <ws>|. [--force]            delete a workspace: closes every pane in it, the
                                       only way past keeping its last pane as a shell;
-                                      refuses while a session in it works or asks
+                                      refuses working, asking and unknown panes
   wz join <src> <target> [--right|--left|--top|--bottom]
   wz break <target>                   move a pane out to its own tab
   wz reflow [--window <id>]... [--min <cols>] [--dry-run]
@@ -95,9 +100,9 @@ driving
 <target> is a wezterm pane id, a session name, a session id, or "." for this pane.
 A name it used to have works too, and cc-roster says so on stderr when one is used.
 tree, grep and top cover the current workspace; -a covers every one.
--c limits tree to panes holding a Claude session.
+-c limits tree to panes holding a fleet session.
 
-  wz tree -c -a                       every Claude session on the machine
+  wz tree -c -a                       every fleet session on the machine
   wz grep -a -i 'traceback' -s        find the pane that blew up and jump to it
   wz wait d5-lca-48 --state idle      block until that session stops working
   wz events --follow --name state-changed
@@ -253,7 +258,7 @@ cmd_read() {
 # the pane closes. ends_in_question is a heuristic; the registry state is the better
 # signal when it says waiting or asking.
 cmd_last() {
-	local target="" json=false sid cwd transcript text at now
+	local target="" json=false sid cwd transcript text at now reply stamp="" finished=null seen
 	while (($#)); do
 		case $1 in
 		--json) json=true ;;
@@ -268,22 +273,39 @@ cmd_last() {
 		target=$(resolve .) || exit 1
 	fi
 
-	IFS=$'\x1f' read -r sid cwd name state < <(
+	IFS=$'\x1f' read -r sid cwd name state seen < <(
 		"$ROSTER" --row "$target" |
-			awk -F'\t' '{ printf "%s\x1f%s\x1f%s\x1f%s", $1, $6, $2, $3 }'
+			awk -F'\t' '{ printf "%s\x1f%s\x1f%s\x1f%s\x1f%s", $1, $6, $2, $3, $8 }'
 	)
-	[[ -n ${sid:-} ]] || die "no Claude session at \"$target\""
+	[[ -n ${sid:-} ]] || die "no fleet session at \"$target\""
 
-	transcript="$HOME/.claude/projects/${cwd//[^A-Za-z0-9]/-}/$sid.jsonl"
-	[[ -r $transcript ]] ||
-		transcript=$(ls -t "$HOME"/.claude/projects/*/"$sid.jsonl" 2>/dev/null | head -1)
-	[[ -r $transcript ]] || die "no transcript for $name"
+	if [[ -r $HOME/.codex/fleet/records/$sid.json ]]; then
+		transcript="$HOME/.codex/fleet/records/$sid.json"
+		# A resume retains the previous reply. Only this turn's Stop counts.
+		finished=false
+		reply=$(jq -c --arg sid "$sid" --arg seen "$seen" --arg state "$state" '
+			select(.sessionId == $sid and .status == $state and
+				(.statusUpdatedAt | tostring) == $seen)
+			| if .lastAt then
+				[(.lastAt / 1000 | floor | todateiso8601), .last,
+				 (.status == "idle" and .lastAt == .statusUpdatedAt)]
+			  else [] end' "$transcript")
+		[[ -n $reply ]] || die "session changed while reading $name"
+		finished=$(jq -r '.[2] // false' <<<"$reply")
+	else
+		transcript="$HOME/.claude/projects/${cwd//[^A-Za-z0-9]/-}/$sid.jsonl"
+		[[ -r $transcript ]] ||
+			transcript=$(ls -t "$HOME"/.claude/projects/*/"$sid.jsonl" 2>/dev/null | head -1)
+		[[ -r $transcript ]] || die "no transcript for $name"
 
-	# tail -n +2 drops the half-record a byte offset lands in: jq would discard the batch.
-	text=$(tail -c 400000 "$transcript" | tail -n +2 |
-		jq -r 'select(.type == "assistant")
-			| [ .message.content[]? | select(.type == "text") | .text ] | join("")
-			| select(. != "")' 2>/dev/null | tail -1)
+		# tail -n +2 drops the half-record a byte offset lands in: jq would discard the batch.
+		reply=$(tail -c 400000 "$transcript" | tail -n +2 |
+			jq -c 'select(.type == "assistant")
+				| [.timestamp, ([.message.content[]? | select(.type == "text") | .text] | join(""))]
+				| select(.[1] != "")' 2>/dev/null | tail -1)
+	fi
+	text=$(jq -r '.[1] // ""' <<<"$reply")
+	stamp=$(jq -r '.[0] // ""' <<<"$reply")
 	at=$(stat "${MTIME[@]}" "$transcript" 2>/dev/null || echo 0)
 	now=$(date +%s)
 
@@ -293,13 +315,15 @@ cmd_last() {
 	esac
 
 	if $json; then
-		jq -n --arg name "$name" --arg state "$state" --arg text "$text" \
-			--arg asking "$asking" --argjson ago "$((now - at))" \
-			'{name: $name, state: $state, ends_in_question: ($asking == "yes"),
+		jq -n --arg sid "$sid" --arg name "$name" --arg state "$state" --arg text "$text" \
+			--argjson finished "$finished" --arg stamp "$stamp" --arg asking "$asking" --argjson ago "$((now - at))" \
+			'{sid: $sid, reply_time: $stamp, turn_finished: $finished, name: $name, state: $state, ends_in_question: ($asking == "yes"),
 			  seconds_since_transcript: $ago, text: $text}'
 		return
 	fi
 	printf '%s  %s' "$name" "$state"
+	[[ $finished == true ]] && printf '  · turn finished'
+	[[ $finished == false && -n $stamp ]] && printf '  · previous turn'
 	[[ $asking == yes ]] && printf '  · ends in a question'
 	printf '\n\n%s\n' "$text"
 }
@@ -442,7 +466,7 @@ refuse_cold() {
 	IFS=$'\x1f' read -r sid name status seen <<<"$row"
 	local why
 	if why=$("$HOME/.claude/bin/cc-note" held --for "$sid" 2>/dev/null); then
-		die "$name is on hold ($why): only Jacob wakes it. Ask him (--force types anyway)"
+		die "refused: $name is on hold ($why): only Jacob wakes it. Ask him (--force types anyway)"
 	fi
 	case $status in idle | errored) ;; *) return 0 ;; esac
 	now=$(date +%s)
@@ -455,15 +479,22 @@ refuse_cold() {
 	else
 		return 0
 	fi
-	die "$name is $status and its prompt cache is cold: waking it rewrites its whole" \
+	die "refused: $name is $status and its prompt cache is cold: waking it rewrites its whole" \
 		"context. Hand it over instead: cc-handover $name --new (--force types anyway)"
 }
 
 cmd_send() {
-	local enter=false force=false
+	local action=submit force=false idle=false timeout=""
 	while (($#)); do
 		case ${1:-} in
-		--enter) enter=true; shift ;;
+		--enter) shift ;;
+		--timeout)
+			[[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "refused: need positive timeout seconds"
+			timeout=$2; shift 2 ;;
+		--paste | --receipt)
+			[[ $action == submit ]] || die "refused: choose --paste or --receipt"
+			action=${1#--}; shift ;;
+		--idle) idle=true; shift ;;
 		--force) force=true; shift ;;
 		-h | --help) usage; return ;;
 		--) shift; break ;;
@@ -471,16 +502,23 @@ cmd_send() {
 		*) break ;;
 		esac
 	done
+	[[ -z $timeout || $action == receipt ]] || die "refused: --timeout needs --receipt"
 	(($#)) || die "send: need a target"
 	local target=$1 pane
 	shift
 	(($#)) || die "send: need something to type"
-	pane=$(resolve "$target") || exit 1
-	$force || refuse_cold "$pane" || exit 1
-	wzcli send-text --pane-id "$pane" -- "$*"
-	if $enter; then
-		printf '\r' | wzcli send-text --pane-id "$pane" --no-paste
+	local sid row mode=message
+	if $idle; then
+		$force && die "--idle cannot override safeguards"
+		mode=compose
 	fi
+	[[ $target == . ]] && target=${WEZTERM_PANE:-}
+	row=$("$ROSTER" --row "$target") || die "refused: unverified receiver"
+	IFS=$'\x1f' read -r sid _ _ _ pane _ <<<"${row//$'\t'/$'\x1f'}"
+	[[ $pane =~ ^[0-9]+$ ]] || die "refused: receiver has no pane"
+	$force && mode=force
+	$force || refuse_cold "$pane" || exit 1
+	"$HOME/.claude/bin/cc-codex" send "$pane" "$sid" "$mode" "$action" "$*" "$timeout"
 }
 
 cmd_key() {
@@ -490,11 +528,18 @@ cmd_key() {
 	local target=$1 pane k bytes
 	shift
 	(($#)) || die "key: need at least one key"
-	pane=$(resolve "$target") || exit 1
+	local sid row mode=key
+	[[ $target == . ]] && target=${WEZTERM_PANE:-}
+	row=$("$ROSTER" --row "$target") || die "unverified receiver"
+	IFS=$'\x1f' read -r sid _ _ _ pane _ <<<"${row//$'\t'/$'\x1f'}"
+	[[ $pane =~ ^[0-9]+$ ]] || die "receiver has no pane"
+	$force && mode=force
 	$force || refuse_cold "$pane" || exit 1
+	"$HOME/.claude/bin/cc-codex" guard "$pane" "$sid" "$mode" || exit 1
 	for k in "$@"; do
 		bytes=$(key_bytes "$k") || exit 1
-		printf '%s' "$bytes" | wzcli send-text --pane-id "$pane" --no-paste
+		"$HOME/.claude/bin/cc-codex" guard "$pane" "$sid" "$mode" || exit 1
+		wzcli send-text --pane-id "$pane" --no-paste -- "$bytes" || exit 1
 	done
 }
 
@@ -578,9 +623,12 @@ cmd_rmws() {
 
 	busy=$(awk -F'\t' -v w="$ws" '
 		NR == FNR { if ($1 == w) mine[$4] = 1; next }
-		($5 in mine) && ($3 == "busy" || $3 == "asking" || $3 == "waiting") {
+		($5 in mine) && ($3 == "idle" || $3 == "errored") { delete mine[$5]; next }
+		($5 in mine) {
+			delete mine[$5]
 			printf "%s%s (%s)", sep, $2, $3; sep = ", "
-		}' <(printf '%s\n' "$PANES") <(session_tsv))
+		}
+		END {for (p in mine) printf "%sunknown pane %s", sep, p}' <(printf '%s\n' "$PANES") <(session_tsv))
 	[[ -z $busy ]] || $force || rmws_fail "still working: $busy (--force kills them)"
 
 	# where the GUI goes: the workspace last looked at, else any other
@@ -770,6 +818,37 @@ cmd_mute() {
 	echo "wz notify: silent till $(date -r "$until" +%H:%M 2>/dev/null || date -d "@$until" +%H:%M)"
 }
 
+# WSL: WSLg forwards no Linux notifications, so a Windows toast. Encoded, so no quote in a
+# title meets the Windows command line; shown as from PowerShell, an app Windows knows.
+# It plays the sound itself, as cc-toast does, so a ding never comes without its banner
+# (paplay through WSLg did, and Do Not Disturb could not silence it). Distinct from Windows'
+# default ding; sticky stays up until dismissed
+win_toast() {
+	local ps title=${1//\'/\'\'} body=${2//\'/\'\'} sound=${3:-true} sticky=${4:-false}
+	ps="[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,"
+	ps+="ContentType=WindowsRuntime];\$m=[Windows.UI.Notifications.ToastNotificationManager];"
+	ps+="\$x=\$m::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+	ps+="\$t=\$x.GetElementsByTagName('text');"
+	ps+="[void]\$t.Item(0).AppendChild(\$x.CreateTextNode('$title'));"
+	ps+="[void]\$t.Item(1).AppendChild(\$x.CreateTextNode('$body'));"
+	ps+="\$r=\$x.DocumentElement;\$u=\$x.CreateElement('audio');"
+	if $sound; then
+		ps+="\$u.SetAttribute('src','ms-winsoundevent:Notification.IM');"
+	else
+		ps+="\$u.SetAttribute('silent','true');"
+	fi
+	ps+="[void]\$r.AppendChild(\$u);"
+	# a reminder stays on screen, and Windows wants a button on one
+	$sticky && ps+="\$r.SetAttribute('scenario','reminder');\$a=\$x.CreateElement('actions');\
+\$b=\$x.CreateElement('action');\$b.SetAttribute('activationType','system');\
+\$b.SetAttribute('arguments','dismiss');\$b.SetAttribute('content','');\
+[void]\$a.AppendChild(\$b);[void]\$r.AppendChild(\$a);"
+	ps+="\$app='{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
+	ps+="\$m::CreateToastNotifier(\$app).Show([Windows.UI.Notifications.ToastNotification]::new(\$x))"
+	"$HOME/.claude/bin/wezterm" --desktop-toast -NoProfile -NonInteractive \
+		-EncodedCommand "$(printf %s "$ps" | iconv -t UTF-16LE | base64 -w0)"
+}
+
 cmd_notify() {
 	local sound=true speak=false secs=20 pane="" rank="" sticky=false compact=false
 	while (($#)); do
@@ -823,6 +902,14 @@ cmd_notify() {
 	elif [[ $OSTYPE == darwin* ]]; then
 		osascript -e "display notification \"$(osa_quote "$body")\" \
 			with title \"$(osa_quote "$title")\"" 2>/dev/null
+	elif grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+		# not nohup: it runs programs, and win_toast is a function, so no toast ever showed
+		(
+			trap '' HUP
+			(win_toast "$title" "$body" "$sound" "$sticky" </dev/null >/dev/null 2>&1 ||
+				printf '%s\tpane %s\tWindows toast failed\n' "$(date +%s)" "$pane" >>"$CACHE/notify-errors") &
+		)
+		sound=false
 	elif wzcli list --format json >/dev/null 2>&1; then
 		queue_action toast "$title" "$body"
 	else
@@ -1135,9 +1222,11 @@ wait_event() {
 
 # Polls cc-roster rather than the event log, so it works with no daemon.
 wait_state() {
-	local pane=$1 state=$2 timeout=$3 waited=0 cur
+	local pane=$1 state=$2 timeout=$3 sid=$4 waited=0 cur
 	while ((waited < timeout)); do
-		cur=$(session_tsv | awk -F'\t' -v p="$pane" '$5 == p { print $3; exit }')
+		cur=$(session_tsv | awk -F'\t' -v p="$pane" -v id="$sid" '
+			$5 == p && $1 == id { print $3; exit }')
+		[[ -n $cur ]] || die "wait: target left pane $pane"
 		case $cur in
 		"$state"*) echo "$cur"; return 0 ;;
 		esac
@@ -1162,16 +1251,41 @@ cmd_wait() {
 		shift
 	done
 	case $timeout in '' | *[!0-9]*) die "wait: --timeout needs seconds" ;; esac
-	if [[ -n $target ]]; then
-		pane=$(resolve "$target") || exit 1
-	fi
 	if [[ -n $event ]]; then
+		[[ -z $target ]] || pane=$(resolve "$target") || exit 1
 		wait_event "$event" "$pane" "$timeout"
 		return
 	fi
-	[[ -n $pane ]] || die "wait: need a target"
+	local sid row start=$SECONDS
+	[[ -n $target ]] || target=$pane
+	[[ $target == . ]] && target=$(resolve .)
+	[[ -n $target ]] || die "wait: need a target"
 	[[ -n $state ]] || die "wait: need --state or --event"
-	wait_state "$pane" "$state" "$timeout"
+	# cc-spawn can return before SessionStart. Only an absent name gets
+	# grace. Never retry a diagnostic (ambiguous name, expired roster, etc.).
+	until row=$("$ROSTER" --row "$target" 2>&1); do
+		[[ -z $row ]] || die "$row"
+		if [[ $target =~ ^[0-9]+$ || $target =~ ^[0-9a-f-]{36}$ ]]; then
+			die "wait: unverified target"
+		fi
+		((SECONDS - start < 20 && SECONDS - start < timeout)) ||
+			die "wait: timed out awaiting registration of $target"
+		sleep 0.3
+	done
+	# A successful former-name lookup can include a warning before its row.
+	if [[ $row == *$'\n'* ]]; then
+		printf '%s\n' "${row%$'\n'*}" >&2
+		row=${row##*$'\n'}
+	fi
+	IFS=$'\x1f' read -r sid _ _ _ pane _ <<<"${row//$'\t'/$'\x1f'}"
+	[[ $pane =~ ^[0-9]+$ ]] || die "wait: target has no pane"
+	timeout=$((timeout - (SECONDS - start)))
+	((timeout >= 0)) || die "wait: timed out during registration"
+	if [[ -r $HOME/.codex/fleet/records/$sid.json ]]; then
+		"$HOME/.claude/bin/cc-codex" wait-state "$pane" "$sid" "$state" "$timeout"
+	else
+		wait_state "$pane" "$state" "$timeout" "$sid"
+	fi
 }
 
 # --- pipe -----------------------------------------------------------------------

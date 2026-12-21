@@ -4,6 +4,8 @@ Only this file is always in context. `.claude/rules/` loads itself when you read
 file it covers; `.claude/context/` and `docs/` load when a task needs them
 (`docs/INDEX.md`). Anything true of one area only belongs there, not here.
 
+- Research: research/ via josearch. Check research/index.md and josearch find first.
+
 ## the map
 
 Everything is symlinked into place: **edit the file in this repo, never the link**.
@@ -14,17 +16,21 @@ wezterm.lua and the hooks call the scripts by their `~/.claude/bin` paths.
 | `wezterm.lua` | `~/.wezterm.lua` | the config: tab bar, keys, `pane_status` |
 | `aerospace.toml` | `~/.config/aerospace/` | tiling WM (macOS): ctrl-alt keys, app to workspace |
 | `karabiner/` | `~/.config/karabiner` | Option+Caps = ctrl-alt for AeroSpace; Caps alone untouched |
+| `bin/cc-codex`, `fleet/` | both bin links | WSL Codex hooks, budget and transfers, see `docs/codex.md` |
 | `bin/cc-roster` | `~/.claude/bin/` | who is alive, what state, which pane; names resolve here |
 | `bin/cc-peers`, `cc-fleet` | same | plus titles; grouped and aged, `--brief` |
 | `bin/cc-board`, `cc-colour` | same | the board (LEADER+b); the identity palette |
 | `bin/wz` | same | panes as a queryable surface, the event log, notify |
 | `bin/cc-tint`, `cc-note` | same | paints a pane at SessionStart; what a session says |
 | `bin/cc-spawn`, `cc-handover` | same | starts a session cleanly; moves work to a fresh one |
+| `bin/cc-restore` | same | what a shutdown closed: lists it, resumes warm ones, hands cold ones over |
 | `bin/cc-account` | same | which claude.ai login a session runs on, by folder; switches one |
+| `bin/cc-pace` | same | coordinators: on course to spend the 5h window just before reset? |
 | `bin/cc-doctor` | same | drift between copies; new values in a Claude Code binary |
 | `bin/ccx` | same | closes what a handover came from: `--new` itself, a gather on `!ccx` |
 | `bin/cc-sort`, `cc-watch`, `cc-handovers` | same | Kev: topic sort, output watch (off), digest |
 | `bin/cc-privacy` | same | a toast when an app lights the privacy dot; its history |
+| `bin/cc-share-snap` | same | Windows: the hot state in one file, so the GUI reads the share once |
 | `bin/cc-toast` | same | built by setup.sh from `toast/`, gitignored |
 | `wsl/wezterm` | same, WSL only | `wezterm` in WSL: drives the Windows wezterm.exe |
 | `skills/fleet` | `~/.claude/skills/fleet` | the skill sessions use to drive all of it |
@@ -32,10 +38,13 @@ wezterm.lua and the hooks call the scripts by their `~/.claude/bin` paths.
 
 **Every script needs both links**, `~/.claude/bin/<name>` and `~/.local/bin/<name>`; only
 the second is on PATH and a missing one fails silently (full-path callers keep working).
-`setup.sh` makes every link, registers the hooks and installs sync (sync/: each commit
-pushes, Linux/WSL pulls hourly), rerunnable on macOS and Linux.
-macOS and Linux run everything; Windows runs the config only (`setup-windows.ps1`), with
-the scripts in WSL: wezterm.lua passes WEZTERM_PANE in through WSLENV.
+`setup.sh` makes every link, registers the hooks and accepts --sync to install
+sync (each commit pushes, Linux/WSL pulls hourly). Existing sync is left in place.
+--codex-only adds Codex to an installed WSL fleet without running general setup.
+macOS and Linux run everything. Windows: only the GUI is Windows (`setup-windows.ps1`);
+the fleet, `~/.claude` and setup.sh are in WSL. wezterm.lua's Windows block makes every
+path Linux, reads files through `//wsl.localhost` and runs commands through `wsl.exe`;
+WEZTERM_PANE reaches WSL through WSLENV. WSL's shell is zsh (`claude-config/wsl/`).
 
 ## rules for every change
 

@@ -15,6 +15,18 @@ link() {
 	fi
 }
 
+# Explicitly scoped installation for a machine with an existing Claude fleet.
+if [[ ${1:-} == --codex-only ]]; then
+	link "$repo/bin/cc-codex" "$HOME/.claude/bin/cc-codex"
+	link "$HOME/.claude/bin/cc-codex" "$HOME/.local/bin/cc-codex"
+	link "$repo/bin/cc-bridge-check" "$HOME/.claude/bin/cc-bridge-check"
+	link "$HOME/.claude/bin/cc-bridge-check" "$HOME/.local/bin/cc-bridge-check"
+	exec "$repo/bin/cc-codex" install
+fi
+if [[ ${1:-} == --sync ]]; then sync=true
+elif [[ $# == 0 ]]; then sync=false
+else echo "usage: setup.sh [--codex-only|--sync]" >&2; exit 2; fi
+
 # cc-toast: the on-screen toast wz notify raises on macOS. A build product, so gitignored;
 # rebuilt when the source is newer
 if [ "$(uname)" = Darwin ] && [ -f "$repo/toast/cc-toast.swift" ]; then
@@ -32,6 +44,7 @@ link "$repo/wezterm.lua" "$HOME/.wezterm.lua"
 [ "$(uname)" = Darwin ] && link "$repo/karabiner" "$HOME/.config/karabiner"
 link "$repo/statusline.sh" "$HOME/.claude/statusline.sh"
 link "$repo/skills/fleet" "$HOME/.claude/skills/fleet"
+link "$repo/fonts" "$HOME/.claude/fonts" # wezterm.lua font_dirs: the agent logos
 for f in "$repo"/hooks/*; do
 	link "$f" "$HOME/.claude/hooks/${f##*/}"
 done
@@ -40,12 +53,18 @@ for f in "$repo"/bin/*; do
 	link "$f" "$HOME/.claude/bin/${f##*/}"
 	link "$HOME/.claude/bin/${f##*/}" "$HOME/.local/bin/${f##*/}"
 done
-# WSL: the GUI is the Windows wezterm.exe, driven through a `wezterm` of our own
+# WSL: the GUI is the Windows wezterm.exe, driven through a `wezterm` of our own. Linux
+# WezTerm through WSLg was tried: soft text and a bare frame
 if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
 	link "$repo/wsl/wezterm" "$HOME/.claude/bin/wezterm"
 	link "$HOME/.claude/bin/wezterm" "$HOME/.local/bin/wezterm"
 fi
-# sync: each commit pushes itself; on systemd an hourly pull reruns this script (sync/)
+if command -v codex >/dev/null && grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+	"$repo/bin/cc-codex" install
+fi
+if $sync; then
+# sync: each commit pushes itself; an hourly pull (systemd, or launchd on macOS) reruns
+# this script (sync/)
 link "$repo/sync/post-commit" "$repo/.git/hooks/post-commit"
 if [ "$(uname)" = Linux ] && systemctl --user show-environment >/dev/null 2>&1; then
 	units="$HOME/.config/systemd/user"
@@ -56,6 +75,41 @@ if [ "$(uname)" = Linux ] && systemctl --user show-environment >/dev/null 2>&1; 
 	systemctl --user daemon-reload
 	systemctl --user enable --now -q wezterm-pull.timer
 fi
+# macOS: the same hourly pull from launchd, which expands no ~ and has a bare PATH
+if [ "$(uname)" = Darwin ]; then
+	agent="$HOME/Library/LaunchAgents/local.wezterm-pull.plist"
+	want=$(cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>local.wezterm-pull</string>
+	<key>ProgramArguments</key><array><string>$repo/sync/pull.sh</string></array>
+	<key>EnvironmentVariables</key><dict>
+		<key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>StartInterval</key><integer>3600</integer>
+	<key>RunAtLoad</key><true/>
+	<key>StandardErrorPath</key><string>$HOME/Library/Logs/wezterm-pull.log</string>
+</dict>
+</plist>
+PLIST
+)
+	if [ "$(cat "$agent" 2>/dev/null)" != "$want" ]; then
+		mkdir -p "${agent%/*}"
+		printf '%s\n' "$want" >"$agent"
+		launchctl bootout "gui/$(id -u)/local.wezterm-pull" 2>/dev/null || true
+		launchctl bootstrap "gui/$(id -u)" "$agent"
+	fi
+fi
+fi
+# Caps are shared by every machine. A machine's own copy predates that: kept beside it
+lim="$HOME/.claude/account-limits"
+if [ -f "$lim" ] && [ ! -L "$lim" ]; then
+	mv "$lim" "$lim.local-$(date +%Y%m%d)"
+	echo "moved $lim to $lim.local-$(date +%Y%m%d): the repo's account-limits replaces it"
+fi
+link "$repo/account-limits" "$lim"
 # Every other account's config folder is links back into ~/.claude (cc-account); new
 # entries Claude has made there since are linked on each run. Nothing without
 # ~/.claude/accounts
@@ -98,17 +152,17 @@ def norm: gsub("\""; "") | sub("^~"; "$HOME") | split($home) | join("$HOME");
 	{ key: "Notification", value: { matcher: "permission_prompt|push_notification|worker_permission_prompt|model_refusal_fallback|quota_auto_resume_stale|quota_auto_resume_disabled|auth_storage_failure", hooks: [hook("notify")] } },
 	{ key: "Stop", value: { hooks: [hook("done")] } },
 	{ key: "SessionEnd", value: { hooks: [hook("ended")] } },
-	{ key: "StopFailure", value: { hooks: [hook("errored")] } },
+	{ key: "StopFailure", value: { hooks: [hook("errored"), limits("failed")] } },
 	{ key: "PermissionRequest", value: { hooks: [hook("asking")] } }
 ] as $want
 | reduce $want[] as $e (.;
-	([.hooks[$e.key][]?.hooks[]?.command | norm]) as $got
+	([.hooks[$e.key][]?.hooks[]? | select(.type == "command" and (.command | type) == "string") | .command | norm]) as $got
 	| [$e.value.hooks[] | select((.command | norm) as $c | $got | any(.[]; . == $c) | not)] as $missing
 	| if ($missing | length) == 0 then .
 	  else .hooks[$e.key] = ((.hooks[$e.key] // []) + [$e.value + { hooks: $missing }]) end
 	| if ($e.value | has("matcher")) then
 		[$e.value.hooks[].command | norm] as $mine
-		| .hooks[$e.key] |= map(if any(.hooks[]?.command | norm; IN($mine[]))
+		| .hooks[$e.key] |= map(if any(.hooks[]? | select(.type == "command" and (.command | type) == "string") | .command | norm; IN($mine[]))
 			then .matcher = $e.value.matcher else . end)
 	  else . end)
 | .statusLine //= { type: "command", command: "\"$HOME/.claude/statusline.sh\"" }

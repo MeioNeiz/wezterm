@@ -5,6 +5,11 @@ editing cover the rules. Come here for the reasoning, a measurement, or a format
 
 | read it when | file |
 |---|---|
+| WSL Codex, the picker and project coordination | [Codex](codex.md), [coordinator](coordinator.md) |
+| comparing AGENTS.md, CLAUDE.md and shared workflows | [Claude and Codex](notes/claude-codex.md) |
+| WSL typing lag, shell startup and Windows status updates | [WSL responsiveness](notes/wsl-speed.md) |
+| named Codex launches, the fleet footer and the built-in footer | [Status lines](status-line.md) |
+| context by provider, role and model, thresholds and evidence | [Context evaluation](context-evaluation.md) |
 | a state file's format, who writes it, who reads it | `.claude/context/state-files.md` |
 | about to build a bridge or a source that may already be ruled out | `.claude/context/dead-ends.md` |
 | changing anything that puts colour on screen | `colour.md` |

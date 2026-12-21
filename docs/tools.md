@@ -167,7 +167,11 @@ and on a `pick` action, which each new toast queues and waits 0.25s on so it lan
 place; cc-toast falls back to `--rank` for a pane not listed or a file 10s stale. **LEADER+T** goes to the newest toast, and pressed again
 within 8s to the one before it, pane by pane. cc-toast is Swift, built by setup.sh from
 `toast/cc-toast.swift` into the gitignored `bin/cc-toast`; without it notify falls back to
-osascript (Script Editor's banner), and on Linux to notify-send.
+osascript (Script Editor's banner), and on Linux to notify-send. On WSL it is a Windows
+toast shown as from Windows PowerShell, carrying its own sound (Notification.IM, or silent
+with `--quiet`; sticky as a reminder with a dismiss button) as cc-toast does. It used to
+paplay through WSLg beside the toast: a ding with no banner, which Do Not Disturb (on by
+default while a game runs) could not silence.
 
 Not built, and why: there is no `swap-pane` or `respawn-pane` because wezterm has no
 primitive for either. There is no status/notes store because nothing would render it; that
@@ -232,6 +236,40 @@ statusLine, `idle, on hold` in cc-peers, `on hold` in cc-fleet and its own list 
 `wz send`/`key` refuse a held session (`--force` is Jacob's), and `cc-handover --to`
 refuses one outright.
 
+## cc-team
+
+Run `cc-team` in a project to preview fresh tabs. It checks local CLI logins,
+including the Claude account selected for this directory. A login can outlast
+a subscription. Quota and service availability remain unknown.
+
+```sh
+cc-team chat
+cc-team lead --provider codex --dry-run
+cc-team worker --name api-tests -- 'Check the API tests'
+```
+
+Each launch opens one named tab through `cc-spawn` in the current workspace.
+The optional brief goes through unchanged. With no brief the tab opens empty.
+The role picks the tab name and provider. It grants no leadership or transfer.
+Normal launch permissions apply. Add `--ask` for permission prompts.
+
+With both logins, the initial preferences are Codex for chat and workers and
+Claude for the lead. If the preferred login is missing, automatic selection
+tries the other. No provider switch happens after launch. Set a preference in
+one project with `git config fleet.lead codex`. The other keys are `fleet.chat`
+and `fleet.worker`. Use `git config --unset fleet.lead` to restore the default.
+
+`git config fleet.provider claude` restricts all automatic choices in this repo
+to Claude, even if Codex still reports a login. Use `--global` for a personal
+default across projects. An explicit `--provider` takes priority and never
+falls back. These choices leave the client's model settings alone.
+
+For planned work, `cc-codex coord dispatch TASK --new` applies the worker
+preference before reserving a tab. The ledger records the chosen provider.
+Explicit `--new claude` and `--new codex` keep their existing behaviour.
+A preview and a later launch check independently. Use an explicit provider
+when the destination matters.
+
 ## handing work over
 
 `cc-handover` is the one that earns its place daily. The manual version is scrolling back
@@ -272,7 +310,13 @@ Two things that are not obvious and cost a while to find:
   `--shell` and `--replace` (closed again at once) are exempt, and so is a cc-handover
   `--new` beside its source, which closes and gives the width back: LEADER+H's "beside
   this pane" kept landing on a new tab at the far end of the window.
-- **a new tab lands right of the tab it came from**, not after the window's last.
+- **WSL agent tabs open in the background** at the end of the destination window.
+  This includes a narrow split that becomes a tab. A quiet Windows notification names
+  the agent. LEADER+T goes to the latest notification. A direct spawn selects the tab,
+  so cc-spawn creates a waiting shell in a temporary workspace and uses
+  `move-pane-to-new-tab` to append it without taking focus. The agent only starts
+  after a successful move. The picker and workspace saves ignore the temporary window.
+- **foreground tabs land right of the tab they came from**.
   `wezterm cli` cannot move a tab, so cc-spawn queues `tabbeside` for the GUI's
   `MoveTab`. Only the workspace on screen has a GUI window: off screen, the move waits in
   `wezterm.GLOBAL.tab_beside` until that workspace is shown. `--workspace` is exempt.
@@ -386,6 +430,24 @@ closes the receiver. Claude answers a bash-mode command with a turn of its own, 
 one line says what it did and that nothing else is needed: without that the session
 guessed at why a source was kept, wrongly.
 
+## after a shutdown: cc-restore
+
+A restart used to bring every closed agent back as an empty zsh (Windows: a WSL-SSH pane
+shows wezterm no process, so nothing can be tagged to resume). Now the save leaves out a
+live Claude pane it could not tag (a leaf; a workspace that loses every tab keeps one bare
+shell in its home), and `cc-restore` holds the sessions instead: each save writes the
+roster for this GUI run (`fleet/restore/`, state-files.md), gui-startup marks the new run
+current and toasts how many the last one left.
+
+- `cc-restore` lists the run before this one: warm (till HH:MM) or cold, account,
+  workspace, folder, what it was doing and its last reply. `--run <id>` for an older one
+- `cc-restore resume <names|sids>|--all [--dry-run]`: a warm one is `cc-spawn --resume` on
+  its account in its workspace, told its pane and background tasks are gone; a cold one is
+  `cc-handover <sid> --new --window` (never resumed, the cache rule). One live again, or
+  whose name a live session holds, is skipped. 3s apart: the GUI choked on 8 at once
+
+The Mac still restores Claude panes armed (its panes are tagged); cc-restore lists them too.
+
 ## Kev's three: cc-sort, cc-watch, cc-handovers
 
 Local Kev (kev-mcp) answers yes/no and choice questions in under a second for no Claude
@@ -430,9 +492,17 @@ says what stays apart), so all sessions share settings, hooks, skills, `projects
 registry and every state file, and nothing in the fleet has to know there are two.
 
 The map is `~/.claude/accounts`, out of the repo: `<name> <folder> <email> <dirs>...`, `*`
-for the default. The account is fixed when a session starts:
+for the default. The account is fixed when a session starts (`acct_start`): the folder's,
+or its fallback while that is at a cap and the fallback is not. A **fresh** session
+(`cc-spawn` without `--resume`/`--fork`, so `cc-handover --new`; `cc-account for`; `env
+--new`) goes to the fallback already at the folder's account's **warn**, if the fallback is
+below its own warn: the cache lags a response, so personal at 99% of a 100% stop started
+wow-tooling (2026-11-25), whose first turn died on the server's limit. Warn, not a margin
+of its own, because it is per account and window in account-limits already. A resume or
+fork keeps the stop rule: it reads its context warm only on its own account.
 
-- the zsh `claude` function asks `cc-account env --cwd $PWD`; `claude --<name>` overrides
+- the zsh `claude` function asks `cc-account env --cwd $PWD` (stop rule: it cannot tell a
+  resume from a new session); `claude --<name>` overrides
 - `cc-spawn` always sets it, from `--account` or `--cwd`, since a spawned session would
   otherwise inherit its parent's folder. cc-handover passes `--account` through
 - `~/.claude` is reached by **unsetting** `CLAUDE_CONFIG_DIR`, never by setting it to
@@ -479,7 +549,8 @@ says `unlocked to 90% till Mon 10:00`. `hooks/cc-limits.sh` runs on UserPromptSu
 PreToolUse: under the cap it prints nothing (no tokens, ~11ms); at warn it toasts once a
 window; at stop it blocks the prompt or denies the tool call, toasts sticky, and ends an
 override lending the folder to that account. Usage is the statusLine's cache, so it lags by
-at most one response. `cc-account limits [dir]` shows where each account stands, and `use`
+at most one response; a turn that dies on the server's usage limit writes the truth in
+(below). `cc-account limits [dir]` shows where each account stands, and `use`
 refuses to lend a folder already over its cap.
 
 **Fallback**: `<name|*> <folder|*> fallback <account>`. At a cap there the hook moves the
@@ -487,9 +558,29 @@ session rather than stopping it: `cc-account switch --force --then`, resumed in 
 its turn ends. A refused prompt is resent on the new account as the `--then`, and a turn cut
 off at a tool call gets "carry on". Only to an account below its own caps, so a session
 never bounces between two; one move per session (`cache/limits/moving-<sid>`, 15 min); a
-switch that fails stops it as before. Jacob's rule (2026-10-29) is `work * fallback
-personal`: work can always move to personal, personal stops at its caps and never takes
-work.
+switch that fails stops it as before. Jacob's rule was `work * fallback personal` only
+(2026-10-29); now each falls back to the other, personal spent to 100% first, work to 90%.
+
+**Pacing the 5h window: `cc-pace [dir] [-v]`.** For a coordinator's periodic check: is
+the pool (dir's account plus its fallback, if account-limits gives one) on course to reach
+every 5h stop `PACE_EARLY` (900s) before the earliest reset? One line when not (`slow`,
+`fast` with a rough share to park, `capped`), nothing when on pace, `-v` always. Burn per
+account from `cache/pace` (its own samples, `epoch acct 5h_pct 5h_resets`, last 400 kept;
+the oldest 20-90 min back in the same window), else the window's average. A window past
+its reset counts as empty and unburnt; an account stopped on a weekly cap counts no room.
+Accounts are summed as equal-sized points: rough on purpose.
+
+**A turn that dies on the usage limit** fires StopFailure (`error: rate_limit`) and no
+prompt or tool hook, so the refusals above never see it: Claude just waits for the reset
+(readers show parked "resumes HH:MM"). `cc-limits.sh failed`, on StopFailure, checks it
+was the usage limit (the transcript's last API error is `apiError: usage_limit_reached`
+with `rate_limit_info` `{rateLimitType, resetsAt}`; else the message "You've hit your
+... limit"; a throttle or an org switch-off shares `rate_limit` and is left alone), writes
+that window as 100% to its reset into the account's `cache/rate-limits*`, so every other
+session there and every new one sees the stop now, and then moves the session to the
+fallback as above if that is below its caps, `--then` "carry on". No room anywhere: the
+wait for the reset stands. The switch watcher treats a busy "resumes HH:MM" row as idle
+(nothing runs while Claude waits), else a switch queued for it waited till the reset.
 
 The statusLine names the account once there are two, as a peach badge when it is not the
 folder's own (`personal, not work`, or `work till 18:00` under an override, with the

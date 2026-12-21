@@ -5,6 +5,20 @@ description: See and drive the live Claude Code sessions and wezterm panes on th
 
 # The fleet
 
+For mixed WSL sessions use `cc-roster --provider NAME`. SendMessage reaches Claude
+only. For a Codex session use `wz send --receipt NAME "text"`: one submit, then one
+line. `confirmed by ...` or `queued in ...` exit 0; `refused: ...` or `no receipt`
+exit 1, so `wz read NAME` before sending again, never resend blind. The receiver sees
+`[from <your name>]`: a peer, not Jacob. To hear when a Codex worker is done, send,
+then run `wz wait NAME --state finished` in the background: it returns on that turn's
+Stop, no polling and no DONE files. Delegate visibly with
+`cc-spawn --tab --from "$WEZTERM_PANE" --cwd "$PWD" --codex --name repo-topic -- "task"`
+or omit --codex for Claude.
+Use `cc-handover NAME --new --tab --codex` or `--claude` for a fresh provider.
+Read the explicit brief, then run the included acceptance command before doing work.
+Keep sources open. Check `cc-codex status` before retrying. Never fork or resume
+across providers. For Codex recovery see docs/codex.md in the WezTerm checkout.
+
 20-40 live Claude sessions across a dozen wezterm workspaces. **workspace** ≈ project
 (one GUI window), **tab** = a screen of panes, **pane** = one session. Session names
 (`d5-lca-49`) are SendMessage addresses, and every tool here takes one wherever it takes
@@ -40,6 +54,7 @@ only for a field it does not carry, and prefer `--tsv` to `--json` when you do.
 | organise panes by topic | `cc-sort` (dry), `--apply` after Jacob agrees | 0: Kev |
 | what was handed over yesterday | `cc-handovers` (`-d 0` today) | ~1-2k |
 | what a background job ended with | `cc-fleet --job <id>` | the job's last output |
+| what was open before a shutdown or restart; bring it back | `cc-restore`, then `cc-restore resume <names>\|--all` | ~60 a session |
 
 `cc-fleet --brief` also names any session past 200k tokens of context, fullest first
 (`cc-handover --new` is what to do about it; hooks/cc-context-nag.sh tells the session
@@ -169,11 +184,22 @@ conversation, first reply at full price (refused cold); `cc-handover --new --acc
 on that login. Signing a folder in is Jacob's: `! cc-account login <name>`.
 `cc-account use <name> [dir] --until 18:00` lends a folder to an account for a while;
 `cc-account limits` shows usage against the caps in `~/.claude/account-limits`, which a hook
-enforces by refusing prompts and tool calls. At a work cap the hook moves the session to
-personal itself (a `fallback` line): end the turn with a one-line status when told to, and
-it resumes in place on personal and carries on. A refusal that does not say it is moving
-is final: stop and tell Jacob, never switch account or retry to get round it, and never
-move a personal session to work.
+enforces by refusing prompts and tool calls. At a cap the hook moves the session to the
+other account itself (a `fallback` line, each way): end the turn with a one-line status
+when told to, and it resumes in place there and carries on. A turn that dies on the usage
+limit moves the same way, and a new session starts on the other account once the folder's
+is at its warning. A refusal that does not say it is moving is final: stop and tell
+Jacob, never switch account or retry to get round it.
+
+**Coordinators pace the 5h window: `cc-pace` in the periodic check.** The aim is to spend
+the window about 15 minutes before it resets, then carry on after, never to track it
+closely. Silent when on pace (costs nothing); else one line: `slow` give idle sessions
+work or start more, `fast` park sessions that can wait, `capped` the pool is spent, so after
+the reset nudge the sessions the cap stopped ("carry on"; still warm, so no handover). The
+pool is the folder's account plus its fallback: with a `fallback` line in account-limits
+both windows are spent, without it sessions stop at the cap. That line is Jacob's switch;
+an account that must last the week gets a per-day 7d stop there, not a rule in a prompt.
+Never add a cron or wakeup for it: one call in the existing check is enough.
 
 **Claude panes go side by side, not stacked.** A session reads down: its output, diffs
 and scrollback want height. So split `--right` (the default), never `--bottom`. cc-spawn
@@ -185,6 +211,13 @@ A `--shell` pane watching a log is the exception.
 **Choose `--effort` when you write the brief.** Effort is per session, so spawn time is
 the only moment it can be set; the default is xhigh. `low` for a lookup, a verifier, a
 one-shot answer or a standby session; leave it out for real work. `--model` likewise.
+
+**Give a worker its limits as a list it can check.** A Codex worker told "replace X only
+if it must change" rewrote more: a qualifier inside a sentence reads as advice. Write
+`Task:`, `Limits:` (one per line, each checkable: files it may touch, what stays as it
+is, what to ask first) and `Done when:` (the command that proves it). Before accepting
+the work, check its diff against the Limits yourself. Codex sessions are also told to
+treat limits as hard (`fleet/working-style.md`).
 
 **`--worktree` when two sessions would otherwise edit the same repo at once.** Claude
 Code makes it at `<repo>/.claude/worktrees/<name>` on `worktree-<name>`, locked for the

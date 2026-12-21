@@ -1,0 +1,6 @@
+Using Goals in Codex
+https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex
+2026-12-19
+Selected excerpts or measured facts only.
+Goals are persistent objectives in Codex
+paused, resumed, cleared, completed, or stopped by budget

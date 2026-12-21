@@ -1,0 +1,6 @@
+Extend Claude with skills
+https://code.claude.com/docs/en/skills
+2026-12-19
+Selected excerpts only.
+~/.claude/skills/<skill-name>/SKILL.md
+.claude/skills/<skill-name>/SKILL.md

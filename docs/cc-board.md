@@ -4,17 +4,18 @@ Pointed at from CLAUDE.md and docs/INDEX.md.
 
 ## the point of cc-board
 
-Only a pane read can tell a session that finished from one that stopped to ask a question:
-the Stop hook fires either way, so the tab bar and cc-fleet show both the same. cc-board
-reads `wezterm cli get-text` and flags a closing line ending in `?`. Do not lose that.
+The Stop hook fires both on completion and when a reply ends with a question.
+The board reads Claude's closing line with `wezterm cli get-text` and Codex's
+from the last reply saved by its hook. A trailing `?` flags a possible question.
 
 Two views by width. Grid above 88 columns, rows below, `v` toggles where both fit. Rows put
 identity and state on the line and everything that needs a sentence in the block that opens
 under the cursor, which is why it survives a 50 column split.
 
-Loads in three frames: `wezterm cli list` + the hook maps (~40ms, navigable), then the pane
-reads (~150ms, bars and closing lines), then the roster (names and ages only, and it goes to
-the background if its cache is cold). Never make the first frame wait on the roster.
+The interactive board first loads the mux and hook maps, then context and closing
+lines, then names and ages. The roster runs in the background and the board
+consumes its result on the next poll. A previous frame can supply names while
+waiting. Only the completed scan removes missing Codex workers.
 
 **Two clocks, and which is which.** The age column counts from *your last prompt*, out of
 `history.jsonl` via the roster. The column beside it is when the session stopped, and it is
@@ -27,14 +28,24 @@ Formatted by arithmetic on `TZOFF`, never by a `date` fork - `stamp_now` takes N
 local offset in one call. So a timestamp from the far side of a DST change reads an hour out,
 which moves a day name never and a clock face only on the two days a year after one.
 
-**The hook files outrank the roster.** `merge_roster` used to take the roster's state
-unconditionally, and the roster is `cc-fleet`'s cache of the registry - eight seconds old at
-best and, on the `--stale-ok` path every interactive caller uses, older than that by however
-long the rebuild takes. A session that had just stopped went on showing as working until the
-cache caught up. Now the roster names the state only where no hook wrote after the roster was
-assembled (`ROSTER_AT`, the cache file's mtime, stamped *before* the fetch because
-`--stale-ok` rewrites the file behind you). The stale-hook case still corrects itself: a hook
-that stopped firing has an epoch that only falls further behind.
+**Freshness and identity.** The board uses the normal eight-second fleet cache.
+A changed UUID, pane, name, state or detail in the host snapshot invalidates it
+immediately. A mismatch triggers a new roster lookup. The snapshot alone grants
+no authority. One-shot views wait for the result so an abandoned background
+refresh cannot hide workers. A newer hook outranks the assembled roster.
+An idle row preserves parked and errored hooks apart from the shell exception.
+Use `cc-board --tsv --all` to compare pane, state and context with
+`cc-fleet --fresh --json`. A waiting approval is labelled asking on the board.
+Use `cc-codex status` to distinguish automatic review from a manual request.
+
+**When the GUI is slow.** In WSL, a list request spans the Windows CLI and
+the path conversion pipeline. The default five-second deadline covers the
+group. A failed or malformed list must leave the tail cache intact. A
+one-shot board reports failure. The interactive board warns when keeping
+the previous frame. On an authorised host, `cc-roster` can check processes
+without the GUI. `cc-fleet --fresh --json` can still show measured context
+with unknown workspace marked `-`. These partial rows never replace the
+shared cache. Do not infer a routing target or a vacancy from a failed scan.
 
 **Every frame has to fit its pane.** The grid wrote every cell it had and left the pane to
 cope, which for a fleet of thirty is seventy lines: in any shorter pane the top scrolled off
@@ -135,6 +146,16 @@ What is still not solved: ten tabs in a 111 column window cannot show topics at 
 the honest answer, and identity is carried by the pane tint instead. Nor can anything here
 buy a split tab more than its ninth of a nine-tab bar; that one is wezterm's rule, and the
 levers on it are the frame font size, the retro bar, or fewer tabs.
+
+### the agent logo
+
+After each status dot, the model's own shape and colour (`late.agent_icon`, model ID from
+field 13 of the context file): Opus the Claude logo, Fable a book, Astra stars; others the
+maker's logo. The bar draws only text, so the logos are glyphs in
+`fonts/cc-agents.ttf` at U+100000 up, built by `fonts/build.py` from simple-icons paths and
+loaded through `font_dirs` as a fallback to Roboto. `frame` prices them at the font's own
+advance plus hinting's pixel (`LOGO`, one em). A new logo: an SVG in `fonts/src/`, a codepoint in both.
+Windows reads the font from the share at GUI start: a changed font needs a restart.
 
 ## measured, not estimated (2026-10)
 

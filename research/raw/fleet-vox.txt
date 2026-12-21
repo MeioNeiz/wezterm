@@ -1,0 +1,5 @@
+Vox compares three coordinators
+https://x.com/Voxyz_ai/status/2132158611249836163
+Recorded 2026-12-19. Selected excerpts.
+It keeps the lead coding role, with its own subagents.
+55 of the 76 agent sessions it started ran GPT models.

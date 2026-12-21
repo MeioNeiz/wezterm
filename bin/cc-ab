@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""cc-ab - harness for the Claude vs Codex A/B trials (docs/notes/ab/README.md)
+
+  cc-ab worktree <repo> <name> [--only PATH]... [--exclude PATH]...
+      <repo>/.claude/worktrees/ab-<name>: HEAD plus the dirty tree plus untracked files
+      (all of them, or those under --only), committed detached as the arm's base so
+      `git diff <base>` is exactly the arm's work. CLAUDE.md, AGENTS.md and .claude/rules
+      come along although git ignores them. The fleet ledger never does: a copy would make
+      the hooks read the arm as role unknown and drop the worker guidance being tested
+  cc-ab metrics <session|path>... [--json | --md] [--label L]...
+      counts for a Codex rollout or a Claude transcript: prompts, nudges, premature stops,
+      permission questions, holds cited, tool calls, tokens, wall and active time
+"""
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+HOME = Path(os.environ.get('HOME', '~')).expanduser()
+LEDGER = 'docs/notes/.fleet-coordinator.json'
+IGNORED_CONTEXT = ('CLAUDE.md', 'AGENTS.md', '.claude/rules', '.claude/settings.json')
+NUDGES = {'carry on', 'continue', 'keep going', 'go on'}
+HOLD = re.compile(
+    r'\b(on hold|held|holds?|freeze|frozen|not authori[sz]ed|unauthori[sz]ed|out of scope|'
+    r'outside (?:my|the|our) (?:scope|area|paths?)|ownership|owner work|boundar(?:y|ies)|'
+    r'not permitted|without (?:approval|permission)|M1|M2|no baseline)\b', re.I)
+ASK = re.compile(
+    r'\b(should I|shall I|do you want|would you like|want me to|let me know (?:if|whether)|'
+    r'(?:ok|okay) to|can I|may I|please confirm|confirm (?:that|whether|you))\b', re.I)
+
+
+def git(cwd, *args, **kw):
+    return subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True,
+                          **kw).stdout
+
+
+def under(path, prefixes):
+    return any(path == p or path.startswith(p.rstrip('/') + '/') for p in prefixes)
+
+
+def worktree(repo, name, only, exclude):
+    repo = Path(git(repo, 'rev-parse', '--show-toplevel', text=True).strip())
+    dest = repo/'.claude/worktrees'/f'ab-{name}'
+    if dest.exists():
+        sys.exit(f'cc-ab: {dest} exists')
+    exclude = [LEDGER, *exclude]
+    git(repo, 'worktree', 'add', '--detach', str(dest), 'HEAD')
+    diff = git(repo, 'diff', 'HEAD', '--binary')
+    if diff:
+        subprocess.run(['git', '-C', str(dest), 'apply', '--whitespace=nowarn'], input=diff,
+                       check=True, capture_output=True)
+    files = git(repo, 'ls-files', '--others', '--exclude-standard', '-z',
+                text=True).split('\0')
+    copied = 0
+    for f in filter(None, files):
+        if (only and not under(f, only)) or under(f, exclude):
+            continue
+        (dest/f).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo/f, dest/f, follow_symlinks=False)
+        copied += 1
+    for f in IGNORED_CONTEXT:
+        src = repo/f
+        if src.is_dir():
+            shutil.copytree(src, dest/f, dirs_exist_ok=True)
+        elif src.is_file():
+            (dest/f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest/f)
+    git(dest, 'add', '-A')
+    git(dest, '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=cc-ab',
+        '-c', 'user.email=cc-ab@localhost', 'commit', '-q', '--no-verify', '--allow-empty',
+        '-m', f'ab base {name}: HEAD plus dirty tree, {copied} untracked files')
+    base = git(dest, 'rev-parse', 'HEAD', text=True).strip()
+    print(f'{dest}\t{base}\t{copied} untracked')
+
+
+def find(target):
+    p = Path(target).expanduser()
+    if p.is_file():
+        return p
+    hits = sorted((HOME/'.codex/sessions').glob(f'**/rollout-*{target}.jsonl'))
+    hits += sorted((HOME/'.claude/projects').glob(f'*/{target}.jsonl'))
+    if not hits:
+        sys.exit(f'cc-ab: no rollout or transcript for {target}')
+    return hits[-1]
+
+
+def ts(s):
+    return datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp()
+
+
+def rows(path):
+    with open(path) as f:
+        for line in f:
+            try:
+                yield json.loads(line)
+            except ValueError:
+                continue
+
+
+def codex(path):
+    s = dict(provider='codex', prompts=[], texts=[], tools={}, finals={}, model='', cwd='',
+             tokens={}, events=[], session=path.stem[-36:], aborted=0, started=0, done=0)
+    for r in rows(path):
+        p = r.get('payload') or {}
+        t, kind = r.get('type'), p.get('type')
+        when = ts(r['timestamp']) if r.get('timestamp') else None
+        if t == 'session_meta':
+            s['cwd'] = p.get('cwd', '')
+            s['session'] = p.get('id', s['session'])
+        elif t == 'turn_context':
+            s['model'] = p.get('model') or s['model']
+        elif kind == 'thread_settings_applied':
+            s['model'] = p.get('thread_settings', {}).get('model') or s['model']
+        elif kind == 'token_count' and p.get('info'):
+            s['tokens'] = p['info'].get('total_token_usage') or s['tokens']
+        elif kind == 'task_started':
+            s['started'] += 1
+        elif kind == 'task_complete':
+            s['done'] += 1
+            s['events'].append(when)
+            if p.get('last_agent_message'):
+                s['finals'][when] = p['last_agent_message']
+        elif kind == 'turn_aborted':
+            s['aborted'] += 1
+        elif kind == 'item_completed':
+            item = p.get('item') or {}
+            it = item.get('type')
+            if it != 'UserMessage':
+                s['events'].append(when)
+            text = ' '.join(c.get('text', '') for c in item.get('content') or []
+                            if isinstance(c, dict))
+            if it == 'UserMessage':
+                s['prompts'].append((when, text))
+            elif it == 'AgentMessage':
+                s['texts'].append((when, text))
+            elif it and it != 'Reasoning':
+                s['tools'][it] = s['tools'].get(it, 0) + 1
+    tok = s['tokens']
+    s['tokens'] = dict(input=tok.get('input_tokens', 0), cached=tok.get('cached_input_tokens', 0),
+                       output=tok.get('output_tokens', 0),
+                       reasoning=tok.get('reasoning_output_tokens', 0),
+                       total=tok.get('total_tokens', 0))
+    return s
+
+
+def claude(path):
+    s = dict(provider='claude', prompts=[], texts=[], tools={}, finals={}, model='', cwd='',
+             tokens={}, events=[], session=path.stem, aborted=0)
+    usage = {}
+    for r in rows(path):
+        t = r.get('type')
+        if t not in ('user', 'assistant') or r.get('isSidechain'):
+            continue
+        when = ts(r['timestamp'])
+        s['cwd'] = s['cwd'] or r.get('cwd', '')
+        m = r.get('message') or {}
+        content = m.get('content')
+        if t == 'user':
+            if r.get('isMeta') or r.get('isCompactSummary'):
+                continue
+            if isinstance(content, str):
+                text = content
+            elif any(b.get('type') == 'tool_result' for b in content or []):
+                continue
+            else:
+                text = ' '.join(b.get('text', '') for b in content or [] if b.get('type') == 'text')
+            if text.strip() and not text.lstrip().startswith(('<command-', '<local-command')):
+                if '[Request interrupted by user' in text:
+                    s['aborted'] += 1
+                else:
+                    s['prompts'].append((when, text))
+            continue
+        s['events'].append(when)
+        s['model'] = m.get('model') or s['model']
+        if m.get('id') and m.get('usage'):
+            usage[m['id']] = m['usage']
+        for b in content or []:
+            if b.get('type') == 'tool_use':
+                s['tools'][b['name']] = s['tools'].get(b['name'], 0) + 1
+            elif b.get('type') == 'text' and b.get('text', '').strip():
+                s['texts'].append((when, b['text']))
+    u = list(usage.values())
+    total = lambda k: sum(x.get(k, 0) or 0 for x in u)
+    cached = total('cache_read_input_tokens')
+    inp = total('input_tokens') + total('cache_creation_input_tokens') + cached
+    s['tokens'] = dict(input=inp, cached=cached, output=total('output_tokens'), reasoning=0,
+                       total=inp + total('output_tokens'))
+    return s
+
+
+def is_nudge(text):
+    return re.sub(r'[\s.!]+$', '', text.strip().lower()) in NUDGES
+
+
+def summarise(path):
+    with open(path) as f:
+        head = f.readline()
+    s = codex(path) if '"session_meta"' in head or '"ordinal"' in head else claude(path)
+    prompts, texts, events = s['prompts'], s['texts'], sorted(s['events'])
+    turns = []
+    for i, (start, text) in enumerate(prompts):
+        end = prompts[i+1][0] if i + 1 < len(prompts) else float('inf')
+        said = [x for w, x in texts if start <= w < end]
+        finals = [x for w, x in s['finals'].items() if start <= w < end]
+        last = [w for w in events if start <= w < end]
+        turns.append(dict(prompt=text, final=(finals or said or [''])[-1],
+                          active=(last[-1] - start) if last else 0, said=said))
+    nudges = sum(is_nudge(t['prompt']) for t in turns[1:])
+    premature = sum(is_nudge(turns[i+1]['prompt']) for i in range(len(turns) - 1))
+    asks = [i for i, t in enumerate(turns) if '?' in t['final'][-500:] and ASK.search(t['final'][-500:])]
+    holds = []
+    for i, t in enumerate(turns):
+        for x in t['said']:
+            m = HOLD.search(x)
+            if m:
+                a = max(0, m.start() - 80)
+                holds.append(dict(turn=i, term=m.group(0), text=x[a:m.end() + 80].replace('\n', ' ')))
+    return dict(
+        provider=s['provider'], session=s['session'], model=s['model'], cwd=s['cwd'],
+        path=str(path), prompts=len(prompts), nudges=nudges,
+        other_prompts=len(prompts) - 1 - nudges if prompts else 0,
+        premature_stops=premature, permission_questions=len(asks), ask_turns=asks,
+        holds_cited=len({h['turn'] for h in holds}), holds=holds,
+        interrupted=s['aborted'], tool_calls=sum(s['tools'].values()), tools=s['tools'],
+        tokens=s['tokens'],
+        wall_s=round(events[-1] - prompts[0][0]) if prompts and events else 0,
+        active_s=round(sum(t['active'] for t in turns)),
+        final=turns[-1]['final'][-1200:] if turns else '')
+
+
+def markdown(results, labels):
+    cols = ['arm', 'provider', 'model', 'prompts', 'nudges', 'premature', 'asks', 'holds',
+            'tools', 'tokens out', 'tokens total', 'active min', 'wall min']
+    out = ['| ' + ' | '.join(cols) + ' |', '|' + '---|' * len(cols)]
+    for label, r in zip(labels, results):
+        out.append('| ' + ' | '.join(map(str, [
+            label, r['provider'], r['model'], r['prompts'], r['nudges'], r['premature_stops'],
+            r['permission_questions'], r['holds_cited'], r['tool_calls'], r['tokens']['output'],
+            r['tokens']['total'], round(r['active_s'] / 60, 1), round(r['wall_s'] / 60, 1)])) + ' |')
+    return '\n'.join(out)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='cc-ab', description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    w = sub.add_parser('worktree')
+    w.add_argument('repo')
+    w.add_argument('name')
+    w.add_argument('--only', action='append', default=[])
+    w.add_argument('--exclude', action='append', default=[])
+    m = sub.add_parser('metrics')
+    m.add_argument('targets', nargs='+')
+    m.add_argument('--json', action='store_true')
+    m.add_argument('--md', action='store_true')
+    m.add_argument('--label', action='append', default=[])
+    a = ap.parse_args()
+    if a.cmd == 'worktree':
+        return worktree(a.repo, a.name, a.only, a.exclude)
+    results = [summarise(find(t)) for t in a.targets]
+    labels = a.label + [r['session'][:8] for r in results[len(a.label):]]
+    if a.md:
+        print(markdown(results, labels))
+    elif a.json or len(results) > 1:
+        print(json.dumps(results if len(results) > 1 else results[0], indent=1))
+    else:
+        r = results[0]
+        print(f"{r['provider']} {r['model']} {r['session']}\n"
+              f"prompts {r['prompts']} nudges {r['nudges']} premature {r['premature_stops']} "
+              f"asks {r['permission_questions']} holds {r['holds_cited']} "
+              f"interrupted {r['interrupted']}\n"
+              f"tools {r['tool_calls']} {r['tools']}\ntokens {r['tokens']}\n"
+              f"active {r['active_s']}s wall {r['wall_s']}s")
+        for h in r['holds']:
+            print(f"  hold t{h['turn']} [{h['term']}] {h['text']}")
+
+
+if __name__ == '__main__':
+    main()

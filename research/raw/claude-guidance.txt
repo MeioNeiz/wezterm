@@ -1,0 +1,6 @@
+How Claude remembers your project
+https://code.claude.com/docs/en/memory
+2026-12-19
+Selected excerpts only.
+Your `CLAUDE.md` files only
+A path-scoped rule loads when Claude uses the Read, Write, or Edit tool on a matching file.
