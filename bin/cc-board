@@ -24,6 +24,11 @@ readonly PANE_STATE="$HOME/.claude/wezterm-state"
 readonly PANE_READ="$HOME/.claude/cache/pane-read"
 # --tsv's pane tails, kept between runs: each picker would otherwise re-read every screen
 readonly TAIL_CACHE="$HOME/.claude/cache/board-tails"
+# T3 Code threads (docs/notes/t3.md). Without either, nothing here runs
+readonly T3_CLI="$HOME/.claude/bin/cc-t3"
+readonly T3_RUNTIME="${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json"
+# T3 keeps every thread for good: past this one shows only while busy or asking
+readonly T3_KEEP_SECS=$((3 * 86400))
 readonly US=$'\x1f'
 # Cold is the prompt cache expiring; STALE_SECS only when there is no registry clock.
 readonly STALE_SECS=$((8 * 3600))
@@ -302,6 +307,8 @@ E_SINCE=()
 E_HAVE=()
 E_HKIND=()
 E_GEOM=()
+# T3 thread id, on rows that are T3 threads and nothing else
+E_T3=()
 BRANCH=""
 DIRTY=0
 WAITING=0
@@ -524,6 +531,8 @@ scan_panes() {
 	E_HAVE=()
 	E_HKIND=()
 	E_GEOM=()
+	E_T3=()
+	T3_BASE=-1
 	scan_registry
 
 	while IFS="$US" read -r kind a b c d e f g h; do
@@ -550,6 +559,7 @@ scan_panes() {
 			state_of_pane "$a"
 			# A pane whose Stop hook last said "ended" is a shell that used to be Claude.
 			[[ $PSTATE == ended ]] && continue
+			map_set "inpane_${SID//-/_}" 1
 			if ! $all && [[ -n $workspace && $b != "$workspace" ]]; then continue; fi
 			pane_topic "$f"
 			E_PANE[n]=$a
@@ -681,6 +691,7 @@ GRACE_ROWS=""
 GRACE_BASE="|"
 merge_roster() {
 	local rows=$1 ws tab pane name kind detail idle turns title id i n hk
+	drop_t3
 	ROSTER=$rows
 	# A repaint while the fetch is pending must neither evict new arrivals nor
 	# confirm workers missing from the result that follows.
@@ -798,6 +809,144 @@ merge_roster() {
 	recompute_flags
 }
 
+# T3 threads no pane holds, on the end of the E_ arrays. T3 releases an idle Claude after two
+# minutes and the registry forgets it, so the roster has only the recent ones: those are
+# marked where they stand and keep the state the registry gives.
+T3_ROWS=""
+T3_BASE=-1
+drop_t3() {
+	local n
+	E_T3=()
+	((T3_BASE >= 0)) || return 0
+	for ((n = ${#E_PANE[@]} - 1; n >= T3_BASE; n--)); do
+		unset "E_PANE[n]" "E_NAME[n]" "E_KIND[n]" "E_DETAIL[n]" "E_IDLE[n]" "E_TURNS[n]" \
+			"E_TITLE[n]" "E_LAST[n]" "E_PCT[n]" "E_ASKS[n]" "E_WS[n]" "E_TAB[n]" \
+			"E_TABLABEL[n]" "E_POS[n]" "E_DIR[n]" "E_ID[n]" "E_SINCE[n]" "E_HAVE[n]" \
+			"E_HKIND[n]" "E_HDETAIL[n]" "E_GEOM[n]"
+	done
+	T3_BASE=-1
+}
+
+# A thread belongs to the workspaces with a pane in its folder, or above or below it
+t3_here() {
+	local cwd=${1%/} i dir
+	$all || [[ -z $workspace ]] && return 0
+	[[ $cwd == /* && $cwd != "$HOME" ]] || return 1
+	for ((i = 0; i < T3_BASE; i++)); do
+		dir=${E_DIR[i]%/}
+		[[ -n $dir && $dir != "$HOME" ]] || continue
+		[[ $cwd/ == "$dir"/* || $dir/ == "$cwd"/* ]] && return 0
+	done
+	return 1
+}
+
+merge_t3() {
+	local thread sid name state cwd at i k exp
+	[[ -n $T3_ROWS ]] || return 0
+	drop_t3
+	T3_BASE=${#E_PANE[@]}
+	while IFS="$US" read -r thread sid name state _ cwd at; do
+		[[ -n $thread && $at =~ ^[0-9]+$ ]] || continue
+		[[ $sid == "-" ]] && sid=""
+		if [[ -n $sid ]]; then
+			k="inpane_${sid//-/_}"
+			[[ -z ${!k:-} ]] || continue
+			k="ix_s_${sid//-/_}"
+			i=${!k:--1}
+			if ((i >= 0)); then
+				E_T3[i]=$thread
+				E_WS[i]=T3
+				E_TABLABEL[i]=T3
+				continue
+			fi
+		fi
+		case $state in
+		busy | asking) ;;
+		*) ((NOW - at <= T3_KEEP_SECS)) || continue ;;
+		esac
+		t3_here "$cwd" || continue
+		[[ $name == "-" ]] && name="untitled"
+		i=${#E_PANE[@]}
+		E_T3[i]=$thread
+		E_PANE[i]="-"
+		E_WS[i]=T3
+		E_TAB[i]="-"
+		E_TABLABEL[i]=T3
+		E_POS[i]=999999999
+		E_DIR[i]=$cwd
+		E_ID[i]=$sid
+		E_NAME[i]=$name
+		E_TITLE[i]=$name
+		E_KIND[i]=$state
+		E_DETAIL[i]=""
+		E_IDLE[i]=$((NOW > at ? NOW - at : 0))
+		E_TURNS[i]=""
+		E_LAST[i]=""
+		E_PCT[i]=""
+		E_ASKS[i]=no
+		E_SINCE[i]=$at
+		[[ $state == busy ]] && E_SINCE[i]=0
+		E_HAVE[i]=yes
+		E_HKIND[i]=""
+		E_HDETAIL[i]=""
+		E_GEOM[i]=""
+		[[ -n $sid ]] || continue
+		# Warm by cc-t3 open's rule: the later of T3's last turn and a terminal's record
+		exp=""
+		[[ -r $CTX_DIR/$sid ]] && IFS=$'\t' read -r _ _ _ exp _ <"$CTX_DIR/$sid"
+		[[ $exp =~ ^[0-9]+$ ]] && ((exp > at + CACHE_TTL)) || exp=$((at + CACHE_TTL))
+		map_set "ce_${sid//-/_}" "$exp"
+	done <<<"$T3_ROWS"
+	recompute_flags
+	return 0
+}
+
+# In the background: a slow or broken T3 must cost the board nothing
+T3_PENDING=false
+T3_PID=""
+T3_WARNED=false
+start_t3() {
+	$T3_PENDING && return 0
+	if [[ ! -x $T3_CLI || ! -e $T3_RUNTIME ]]; then
+		T3_ROWS=""
+		return 0
+	fi
+	rm -f "$work/t3" "$work/t3.rc"
+	(
+		"$T3_CLI" list </dev/null 2>"$work/t3.err" >"$work/t3.tsv"
+		rc=$?
+		tr '\t' "$US" <"$work/t3.tsv" >"$work/t3"
+		echo "$rc" >"$work/t3.part" && mv -f "$work/t3.part" "$work/t3.rc"
+	) 2>/dev/null &
+	T3_PID=$!
+	T3_PENDING=true
+}
+
+poll_t3() {
+	local rc line=""
+	$T3_PENDING && [[ -e $work/t3.rc ]] || return 1
+	T3_PENDING=false
+	read -r rc <"$work/t3.rc"
+	case $rc in
+	0) T3_ROWS=$(<"$work/t3") ;;
+	6) T3_ROWS="" ;;
+	*)
+		$T3_WARNED && return 1
+		T3_WARNED=true
+		IFS= read -r line <"$work/t3.err"
+		MESSAGE=${line:-"cc-t3 list failed ($rc): T3 threads not shown"}
+		return 0
+		;;
+	esac
+	remember_selection
+	drop_t3
+	merge_t3
+	recompute_flags
+	build_visible
+	restore_selection
+	return 0
+}
+
 # Asking is the hook state, else Kev's verdict on the final reply, else a closing line
 # ending in a question: the reason this reads screens at all. The "?" rule alone missed 23
 # of 28 real blocked stops and flagged 10 optional offers (jevlab stop-asks), so a verdict
@@ -883,6 +1032,33 @@ stamp_roster() {
 	[[ $ROSTER_AT =~ ^[0-9]+$ ]] || ROSTER_AT=0
 }
 
+# Selection follows the session through a re-sort, since x closes whatever it rests on.
+KEEP=""
+ROWKEY=""
+row_key() {
+	ROWKEY=${E_PANE[$1]}
+	[[ $ROWKEY == "-" ]] && ROWKEY="-${E_ID[$1]:-${E_T3[$1]:-${E_NAME[$1]}}}"
+	return 0
+}
+remember_selection() {
+	KEEP=""
+	((${#IDX[@]} > 0)) || return 0
+	row_key "${IDX[selected]}"
+	KEEP=$ROWKEY
+}
+
+restore_selection() {
+	local i
+	[[ -n $KEEP ]] || return
+	for ((i = 0; i < ${#IDX[@]}; i++)); do
+		row_key "${IDX[i]}"
+		if [[ $ROWKEY == "$KEEP" ]]; then
+			selected=$i
+			return
+		fi
+	done
+}
+
 # In the background, for a cold cache or --fresh.
 ROSTER_PENDING=false
 start_roster() {
@@ -907,6 +1083,7 @@ poll_roster() {
 	remember_selection
 	stamp_roster
 	merge_roster "$(<"$work/roster")"
+	merge_t3
 	refresh_git
 	build_visible
 	restore_selection
@@ -1135,7 +1312,8 @@ group_sort_key() {
 	prefix)
 		if [[ $g == unprefixed ]]; then SORTKEY="zzzz"; else SORTKEY=$g; fi
 		;;
-	*) SORTKEY=$g ;;
+	# T3 threads are not a workspace: under all of them
+	*) if [[ $g == T3 ]]; then SORTKEY="zzzz"; else SORTKEY=$g; fi ;;
 	esac
 }
 
@@ -1547,6 +1725,12 @@ gpush() {
 	BODY[${#BODY[@]}]=$2
 }
 
+# A row with no pane of its own says what it is
+t3_label() {
+	[[ -n ${E_T3[$1]:-} ]] && FLAG="T3${FLAG:+ · ${FLAG}}"
+	return 0
+}
+
 emit_row() {
 	local pos=$1 i=$2 line cursor mark bg meta labelcol
 	style_of "$i"
@@ -1565,6 +1749,7 @@ emit_row() {
 	meta=$AGE
 	row_label "$i"
 	flag_of "$i"
+	t3_label "$i"
 	[[ -n $FLAG ]] && ROWLABEL="${FLAG} · ${ROWLABEL}"
 	labelcol=$TEXT
 	[[ $STATE == cold ]] && labelcol=$FAINT
@@ -1698,7 +1883,10 @@ emit_expansion() {
 		seg=" · ${E_PCT[i]}% context"
 		((${#meta} + ${#seg} <= w)) && meta="${meta}${seg}"
 	fi
-	if [[ ${E_PANE[i]} != "-" ]] && ! $haspane; then
+	if [[ -n ${E_T3[i]:-} ]]; then
+		seg=" · T3 thread, enter opens it"
+		((${#meta} + ${#seg} <= w)) && meta="${meta}${seg}"
+	elif [[ ${E_PANE[i]} != "-" ]] && ! $haspane; then
 		seg=" · pane ${E_PANE[i]}"
 		((${#meta} + ${#seg} <= w)) && meta="${meta}${seg}"
 	fi
@@ -1922,6 +2110,7 @@ build_grid() {
 				pad_to "${E_PCT[i]:+${E_PCT[i]}%}" 4
 				l1+="${PAD} ${COLOUR}"
 				flag_of "$i"
+				t3_label "$i"
 				pad_to "${FLAG:+${FLAG} · }${E_TITLE[i]}" "$topic_w"
 				l1+="${PAD}${RESET}"
 
@@ -2039,7 +2228,7 @@ build_help() {
 		FRAME+="${EOL}"$'\n'
 		left=$((left - 1))
 	}
-	for entry in "${HELPNOTES[@]}"; do
+	for entry in "${HELPNOTES[@]}" ${T3_ROWS:+"T3 · a T3 Code thread with no pane: enter opens it in one"}; do
 		((left > 0)) || break
 		pad_to "$entry" $((COLS - 4))
 		FRAME+="${FAINT}  ${PAD}${RESET}${EOL}"$'\n'
@@ -2084,6 +2273,8 @@ readonly KEYS_NARROW="j k move · ⏎ jump · / find · ? keys · q quit"
 
 load_all() {
 	local rows
+	# The pickers that read --tsv jump to panes
+	[[ $mode == tsv ]] || start_t3
 	scan_panes || exit 1
 	run_tails
 	rows=$(set -o pipefail; "$FLEET" --tsv 2>/dev/null | tr '\t' "$US") || {
@@ -2092,6 +2283,12 @@ load_all() {
 	}
 	stamp_roster
 	merge_roster "$rows"
+	if $T3_PENDING; then
+		wait "$T3_PID"
+		MESSAGE=""
+		poll_t3
+		[[ -z $MESSAGE ]] || echo "$MESSAGE" >&2
+	fi
 	refresh_git
 }
 
@@ -2238,23 +2435,7 @@ move_vertical() {
 	((selected >= ROW_START[target + 1])) && selected=$((ROW_START[target + 1] - 1))
 }
 
-# Selection follows the session through a re-sort, since x closes whatever it rests on.
-KEEP_PANE=""
-remember_selection() {
-	KEEP_PANE=""
-	((${#IDX[@]} > 0)) && KEEP_PANE=${E_PANE[${IDX[selected]}]}
-}
 
-restore_selection() {
-	local i
-	[[ -n $KEEP_PANE ]] || return
-	for ((i = 0; i < ${#IDX[@]}; i++)); do
-		if [[ ${E_PANE[${IDX[i]}]} == "$KEEP_PANE" ]]; then
-			selected=$i
-			return
-		fi
-	done
-}
 
 refresh() {
 	remember_selection
@@ -2267,6 +2448,8 @@ refresh() {
 	fi
 	# Gone to the background: put the last roster back on, or every name blinks out.
 	$ROSTER_PENDING && [[ -n $ROSTER ]] && merge_roster "$ROSTER"
+	merge_t3
+	start_t3
 	build_visible
 	restore_selection
 }
@@ -2315,6 +2498,24 @@ move_marked() {
 	fi
 }
 
+# Its own tab: the board is usually zoomed over this one, and a split would unzoom it
+open_t3() {
+	local i=$1 out line
+	build_frame "opening ${E_NAME[i]}…"
+	printf '%s' "$FRAME"
+	painted=$FRAME
+	if out=$("$T3_CLI" open "${E_T3[i]}" --new-tab 2>"$work/t3.err" </dev/null); then
+		out=${out##*$'\n'}
+		[[ $out =~ ^[0-9]+$ ]] && jump "$out"
+		paused=true
+	else
+		out=""
+		while IFS= read -r line; do [[ -n $line ]] && out=$line; done <"$work/t3.err"
+		MESSAGE=${out#cc-t3: }
+		[[ -n $MESSAGE ]] || MESSAGE="cc-t3 could not open ${E_NAME[i]}"
+	fi
+}
+
 # The title LEADER+b and format-tab-title recognise the board by.
 printf '\033]0;%s\007' "${CC_BOARD_TITLE:-▤ board}"
 
@@ -2342,6 +2543,7 @@ build_frame "$KEYS"
 }
 
 fetch_roster
+start_t3
 build_visible
 
 filtering=false
@@ -2387,6 +2589,7 @@ while :; do
 
 	if [[ $key == TIMEOUT ]]; then
 		poll_roster && continue
+		poll_t3 && continue
 		# Not while you are driving it: a refresh between two presses of j is felt.
 		if ! $filtering &&
 			((now - LAST_KEY_AT >= 2)) &&
@@ -2462,6 +2665,10 @@ while :; do
 	CHARm)
 		((${#IDX[@]} == 0)) && continue
 		i=${IDX[selected]}
+		if [[ -n ${E_T3[i]:-} ]]; then
+			MESSAGE="a T3 thread has no pane to move: enter opens it in one"
+			continue
+		fi
 		if is_marked "${E_PANE[i]}"; then
 			MARKED_PANES=${MARKED_PANES/"|${E_PANE[i]}|"/"|"}
 		else
@@ -2473,6 +2680,10 @@ while :; do
 	ENTER)
 		((${#IDX[@]} == 0)) && continue
 		i=${IDX[selected]}
+		if [[ -n ${E_T3[i]:-} ]]; then
+			open_t3 "$i"
+			continue
+		fi
 		if [[ ${E_PANE[i]} == "-" ]]; then
 			MESSAGE="${E_NAME[i]:-that session} is live but has no pane on screen"
 			continue

@@ -1,7 +1,10 @@
 """Run with python3 tests/t3_guard.py. Scratch HOME, planted registry, fake cc-t3 and mux."""
 import json
 import os
+import pty
 from pathlib import Path
+import re
+import select
 import subprocess
 import tempfile
 import time
@@ -34,7 +37,8 @@ class Scratch(unittest.TestCase):
         self.cc = self.home/'.claude'
         self.bin = self.cc/'bin'
         self.bin.mkdir(parents=True)
-        self.env = dict(HOME=str(self.home), PATH='/usr/bin:/bin:/usr/sbin:/sbin', LANG='en_GB.UTF-8')
+        self.env = dict(HOME=str(self.home), PATH='/usr/bin:/bin:/usr/sbin:/sbin', LANG='en_GB.UTF-8',
+                        TMPDIR=str(self.home))
         self.sid = str(uuid.uuid4())
 
     def live(self):
@@ -130,6 +134,141 @@ class Guard(Scratch):
             mine = [h for g in groups for h in g['hooks'] if 'cc-t3-guard' in h['command']]
             self.assertEqual(mine, [dict(
                 type='command', command='"$HOME/.claude/hooks/cc-t3-guard.sh"', timeout=5)])
+
+
+class Board(Scratch):
+    """Pane 5 holds one session; the rest is what cc-t3 says."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ('cc-board', 'cc-colour'):
+            (self.bin/name).symlink_to(REPO/'bin'/name)
+        self.proj = self.home/'proj'
+        self.proj.mkdir()
+        put(self.home/'panes', [dict(pane_id=5, workspace='main', tab_id=1, window_id=1, title='zsh',
+            cwd=self.proj.as_uri() + '/', size=dict(rows=40, cols=160))])
+        put(self.bin/'wzcli', """#!/bin/bash
+case $1 in list) cat "$HOME/panes" ;; get-text) ;; *) echo "$@" >>"$HOME/actions" ;; esac
+""", 0o755)
+        self.roster = [['main', '1', '1', '5', 'in-pane', 'idle', '', '60', '1', 'proj', 'In pane', self.sid]]
+        put(self.cc/'wezterm-sessions/5', self.sid + '\n')
+        put(self.bin/'cc-fleet', '#!/bin/bash\ncat "$HOME/roster"\n', 0o755)
+        self.threads = []
+
+    def thread(self, name, state='idle', age=60, sid=None, cwd=None):
+        row = [f'mcp:{name}', sid or str(uuid.uuid4()), name, state, 'work',
+               str(cwd or self.proj), str(int(time.time()) - age)]
+        self.threads.append(row)
+        return row
+
+    def write(self, rc=0, opens='echo 9'):
+        put(self.home/'roster', ''.join('\t'.join(r) + '\n' for r in self.roster))
+        put(self.home/'threads', ''.join('\t'.join(r) + '\n' for r in self.threads))
+        put(self.home/'.t3/userdata/server-runtime.json', '{}')
+        put(self.bin/'cc-t3', f"""#!/bin/bash
+echo "$@" >>"$HOME/calls"
+case $1 in
+list) cat "$HOME/threads"; (({rc})) && echo "cc-t3: says why" >&2; exit {rc} ;;
+open) {opens} ;;
+esac
+""", 0o755)
+
+    def board(self, *args, size='40x160'):
+        r = subprocess.run([self.bin/'cc-board', *args], env=dict(self.env, CC_BOARD_SIZE=size),
+                           capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        self.err = r.stderr
+        return re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', r.stdout)
+
+    def test_rows(self):
+        self.thread('released')
+        self.thread('older', age=4*86400)
+        self.thread('older-busy', 'busy', age=4*86400)
+        self.thread('open-in-pane', sid=self.sid)
+        live = self.thread('live-idle')
+        self.roster.append(['-', '-', '-', '-', 'live-idle', 'idle', '', '-1', '0', 'proj', 'Live idle', live[1]])
+        self.write()
+        for view in ('--rows', '--grid'):
+            out = self.board('--once', '--all', view)
+            self.assertEqual(self.err, '')
+            self.assertIn('4 chats', out)
+            self.assertIn('T3 · released', out)
+            self.assertIn('T3 · older-busy', out)
+            self.assertIn('T3 · Live idle', out)
+            self.assertNotIn('open-in-pane', out)
+            self.assertNotRegex(out, r'older +\d')
+            for size in ('14x30', '24x44', '40x96', '24x180'):
+                lines = self.board('--once', '--all', view, size=size).rstrip('\n').split('\n')
+                h, w = map(int, size.split('x'))
+                self.assertLessEqual(len(lines), h)
+                self.assertLessEqual(max(map(len, lines)), w)
+        self.assertNotIn('T3', self.board('--tsv', '--all'))
+
+    def test_workspace_by_folder(self):
+        self.thread('here')
+        self.thread('below', cwd=self.proj/'sub')
+        self.thread('elsewhere', cwd=self.home/'project-two')
+        self.thread('at-home', cwd=self.home)
+        self.write()
+        out = self.board('--once', 'main')
+        self.assertIn('T3 · here', out)
+        self.assertIn('T3 · below', out)
+        self.assertNotIn('elsewhere', out)
+        self.assertNotIn('at-home', out)
+
+    def test_nothing_without_t3(self):
+        self.thread('gone')
+        self.write()
+        (self.home/'.t3/userdata/server-runtime.json').unlink()
+        plain = self.board('--once', '--all')
+        self.assertFalse((self.home/'calls').exists())
+        self.write(rc=6)
+        self.assertEqual(self.board('--once', '--all'), plain)
+        self.assertEqual(self.err, '')
+        self.write(rc=1)
+        self.assertEqual(self.board('--once', '--all'), plain)
+        self.assertIn('says why', self.err)
+
+    def drive(self, steps):
+        """steps: (text to wait for, keys to send then). Returns everything drawn."""
+        pid, fd = pty.fork()
+        if not pid:
+            try:
+                os.execve(self.bin/'cc-board', ['cc-board', '--all', '--rows'],
+                          dict(self.env, CC_BOARD_SIZE='30x120', TERM='xterm-256color'))
+            finally:
+                os._exit(1)
+        seen = ''
+        try:
+            for want, keys in steps:
+                part, end = '', time.time() + 8
+                while want not in part:
+                    self.assertLess(time.time(), end, f'no {want!r} in {part[-1500:]!r}')
+                    if select.select([fd], [], [], 0.2)[0]:
+                        part += re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', os.read(fd, 65536).decode(errors='replace'))
+                seen += part
+                os.write(fd, keys)
+        finally:
+            os.kill(pid, 9)  # the board's TERM trap cleans up and carries on
+            os.close(fd)  # first: macOS holds a dead child until its output is read
+            os.waitpid(pid, 0)
+        return seen
+
+    def test_enter_shows_the_refusal(self):
+        self.thread('chatty')
+        self.write(opens='echo "cc-t3: T3 is mid-turn on chatty" >&2; exit 4')
+        self.drive([('T3 · chatty', b'G'), ('T3 thread, enter opens it', b'm'),
+                    ('no pane to move', b'\r'), ('T3 is mid-turn on chatty', b'q')])
+        self.assertIn('open mcp:chatty --new-tab', (self.home/'calls').read_text())
+        self.assertFalse((self.home/'actions').exists())
+
+    def test_enter_opens_and_jumps(self):
+        self.thread('first', age=30)
+        self.thread('second', age=90)
+        self.write()
+        self.drive([('T3 · second', b'G'), ('second · ', b'\r'), ('opening second', b''),
+                    ('enter jump', b'')])
+        self.assertIn('open mcp:second --new-tab', (self.home/'calls').read_text())
+        self.assertEqual((self.home/'actions').read_text(), 'activate-pane --pane-id 9\n')
 
 
 if __name__ == '__main__':
