@@ -73,6 +73,9 @@ cc-spawn - start a Claude session in a new pane, with a task
                      session pays for its whole context again (cc-handover --fork checks)
   --resume <session> carry on that session itself, same id. Never while it is open
                      elsewhere: both would write one transcript (--replace closes it)
+  --cache-checked    with a Claude --resume: skip the cold check here. Only for a caller
+                     that did its own (cc-t3 open: T3's turns never reach the record this
+                     one reads). A cold session still needs Jacob's --force there
   --replace <pane>   start in that pane's place: split from it, close it, and start once
                      the claude in it has exited. How cc-account switch moves a session
   --print-sid        print the new session's id after the pane id, then its name if it
@@ -201,6 +204,7 @@ effort=""
 model=""
 fork=""
 resume=""
+cache_checked=""
 replace=""
 account=""
 codex=false
@@ -244,6 +248,7 @@ while (($#)); do
 	--worktree=*) worktree=true; wtname=${1#--worktree=} ;;
 	--fork) shift; fork=${1:-}; [[ -n $fork ]] || die "--fork needs a session id" ;;
 	--resume) shift; resume=${1:-}; [[ -n $resume ]] || die "--resume needs a session id" ;;
+	--cache-checked) cache_checked=cache-checked ;;
 	--replace) shift; replace=${1:-}; [[ -n $replace ]] || die "--replace needs a pane" ;;
 	--account)
 		shift
@@ -285,6 +290,8 @@ $codex || $shell || $interactive || [[ -n $fork$resume ]] || (($#)) ||
 [[ -n $resume ]] && $shell && die "--resume needs a Claude session, not --shell"
 [[ -z $resume || $resume =~ ^[0-9a-f-]{36}$ ]] ||
 	die "--resume needs a full session id, not \"$resume\""
+[[ -n $cache_checked ]] && { $codex || [[ -z $resume ]]; } &&
+	die "--cache-checked needs a Claude --resume"
 $worktree && $shell && die "--worktree needs a Claude session, not --shell"
 [[ -n $fork ]] && $shell && die "--fork needs a Claude session, not --shell"
 [[ -z $fork || $fork =~ ^[0-9a-f-]{36}$ ]] ||
@@ -300,7 +307,8 @@ if [[ -n $resume$fork ]]; then
 	action=resume
 	[[ -n $replace ]] && action=replace
 	[[ -n $fork ]] && action=fork
-	"$HOME/.claude/bin/cc-codex" native "$provider" "$resume$fork" "$action" || exit 1
+	"$HOME/.claude/bin/cc-codex" native "$provider" "$resume$fork" "$action" \
+		${cache_checked:+"$cache_checked"} || exit 1
 fi
 pane=""
 # --replace splits from the pane it replaces
@@ -761,7 +769,8 @@ gated_launch() {
 }
 
 if [[ -n $resume$fork ]]; then
-	"$HOME/.claude/bin/cc-codex" native "$provider" "$resume$fork" "$action" || exit 1
+	"$HOME/.claude/bin/cc-codex" native "$provider" "$resume$fork" "$action" \
+		${cache_checked:+"$cache_checked"} || exit 1
 fi
 case $where in
 tab | window) ;;

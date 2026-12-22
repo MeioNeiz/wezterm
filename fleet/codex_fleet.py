@@ -952,7 +952,8 @@ def verify(pane, sid, mode):
     return row
 
 
-def native(provider, sid, action):
+def native(provider, sid, action, cache=''):
+    check(cache in ('', 'cache-checked'), 'invalid cache argument')
     check(ID.fullmatch(sid), 'invalid id')
     check(not (TRANSFERS/sid).exists(), 'already transferred or pending')
     check(not (CC/'fleet/hold'/sid).exists(), 'session on hold')
@@ -984,7 +985,7 @@ def native(provider, sid, action):
     else:
         check(not (path or record), 'cannot open a Codex thread in Claude')
         ctx = read(CACHE/'context'/sid).split()
-        if len(ctx) > 3 and ctx[3].isdigit():
+        if not cache and len(ctx) > 3 and ctx[3].isdigit():
             check(time.time() < int(ctx[3]), 'cold Claude thread, use a fresh handover')
 
 

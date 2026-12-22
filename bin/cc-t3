@@ -426,8 +426,9 @@ cmd_open() {
 	fi
 	# Else the pane goes by a name Claude derives from the folder
 	[[ -n $T_NAME ]] && flags+=(--name "$T_NAME")
-	pane=$("$HOME/.claude/bin/cc-spawn" --resume "$T_SID" --cwd "$T_CWD" ${flags[@]+"${flags[@]}"}) ||
-		exit 1
+	# refuse_cold or Jacob's --force has settled the cache; cc-spawn knows no T3 turns
+	pane=$("$HOME/.claude/bin/cc-spawn" --resume "$T_SID" --cache-checked --cwd "$T_CWD" \
+		${flags[@]+"${flags[@]}"}) || exit 1
 	printf '%s\n' "$pane"
 	$dry && return 0
 	# So that a send right after this one sees the terminal

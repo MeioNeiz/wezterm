@@ -4,6 +4,7 @@ import os
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -360,7 +361,7 @@ class T3(unittest.TestCase):
             {'pid': os.getpid(), 'sessionId': sid(1), 'entrypoint': 'cli'}))
         self.assertEqual(self.run_t3('open', 'my-thread', '--workspace', 'w', '--tab'), '77\n')
         self.assertEqual(self.sent('spawn'), [
-            '--resume', sid(1), '--cwd', str(self.repo), '--workspace', 'w', '--tab',
+            '--resume', sid(1), '--cache-checked', '--cwd', str(self.repo), '--workspace', 'w', '--tab',
             '--account', 'home', '--name', 'my-thread'])
         self.run_t3('open', 'my-thread', rc=3)
 
@@ -381,6 +382,87 @@ class T3(unittest.TestCase):
         self.assertIn('no account', self.run_t3('open', 'lost', rc=1))
         (self.home/'spawn.fail').touch()
         self.assertIn('cc-spawn', self.run_t3('open', 'a', rc=1))
+
+    # the cold check, through the real cc-spawn and native()
+
+    def real_spawn(self, age):
+        self.thread(1, 'a', age=age)
+        (self.bin/'cc-spawn').unlink()
+        (self.bin/'cc-spawn').symlink_to(REPO/'bin/cc-spawn')
+        self.script('cc-codex', f'''#!/bin/bash
+echo "$@" >>"$HOME/codex.args"
+exec "{sys.executable}" -B "{REPO}/bin/cc-codex" "$@"
+''')
+        registry = json.dumps({'pid': os.getpid(), 'sessionId': sid(1), 'entrypoint': 'cli'})
+        self.script('wzcli', f'''#!/bin/bash
+[[ $1 == list ]] && echo "[]" && exit
+echo "$@" >>"$HOME/wz.args"
+echo '{registry}' >"$HOME/.claude/sessions/9.json"
+echo 77
+''')
+        (self.home/'.claude/projects/p').mkdir(parents=True)
+        (self.home/f'.claude/projects/p/{sid(1)}.jsonl').touch()
+        (self.context/sid(1)).write_text(f'3\t200000\t1\t{int(time.time()) - 600}\t3600\t-\n')
+
+    def spawned(self):
+        return (self.home/'wz.args').exists()
+
+    def native_calls(self):
+        return [line for line in (self.home/'codex.args').read_text().splitlines()
+                if line.startswith('native ')]
+
+    def tool(self, name, *args):
+        return subprocess.run([self.bin/name, *args], text=True, capture_output=True, cwd=self.repo,
+                              timeout=30, env={'HOME': str(self.home), 'LANG': 'en_GB.UTF-8',
+                                               'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'})
+
+    def test_expired_record_with_a_recent_t3_turn_opens(self):
+        self.real_spawn(age=60)
+        self.assertEqual(self.run_t3('open', 'a', '--workspace', 'w'), '77\n')
+        self.assertEqual(self.native_calls(), [f'native claude {sid(1)} resume cache-checked']*2)
+
+    def test_really_cold_opens_only_by_force(self):
+        self.real_spawn(age=3700)
+        self.run_t3('open', 'a', '--workspace', 'w', rc=5)
+        self.assertFalse(self.spawned())
+        self.assertEqual(self.run_t3('open', 'a', '--workspace', 'w', '--force'), '77\n')
+
+    def test_held_session_is_refused_with_the_flag(self):
+        self.real_spawn(age=60)
+        hold = self.home/'.claude/fleet/hold'/sid(1)
+        hold.parent.mkdir(parents=True)
+        hold.touch()
+        self.assertIn('on hold', self.run_t3('open', 'a', '--workspace', 'w', '--force', rc=1))
+        self.assertFalse(self.spawned())
+
+    def test_the_flag_in_cc_spawn(self):
+        self.real_spawn(age=60)
+        resume = ('--resume', sid(1), '--account', 'work', '--workspace', 'w')
+        r = self.tool('cc-spawn', *resume)
+        self.assertIn('cold Claude thread', r.stderr)
+        self.assertEqual(self.native_calls(), [f'native claude {sid(1)} resume'])
+        for args in (('--name', 'n', 'prompt'), ('--fork', sid(1)), ('--codex', '--resume', sid(1))):
+            r = self.tool('cc-spawn', '--cache-checked', *args)
+            self.assertEqual((r.returncode, r.stderr),
+                             (1, 'cc-spawn: --cache-checked needs a Claude --resume\n'))
+        self.assertFalse(self.spawned())
+
+    def test_native_skips_only_the_cold_check(self):
+        self.real_spawn(age=60)
+        native = lambda *a: self.tool('cc-codex', 'native', *a)
+        flag = 'cache-checked'
+        self.assertIn('cold', native('claude', sid(1), 'resume').stderr)
+        self.assertEqual(native('claude', sid(1), 'resume', flag).returncode, 0)
+        self.assertIn('invalid cache', native('claude', sid(1), 'resume', 'yes').stderr)
+        self.assertIn('invalid id', native('claude', 'x', 'resume', flag).stderr)
+        self.assertIn('no matching Codex', native('codex', sid(1), 'resume', flag).stderr)
+        fleet = self.home/'.codex/fleet'
+        for path, why in ((fleet/'transfers'/sid(1), 'already transferred'),
+                          (fleet/'records'/f'{sid(1)}.json', 'ambiguous provider')):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{"cwd": "/"}')
+            self.assertIn(why, native('claude', sid(1), 'resume', flag).stderr)
+            path.unlink()
 
 
 if __name__ == '__main__':
