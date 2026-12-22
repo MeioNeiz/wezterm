@@ -1474,11 +1474,14 @@ group_clash() {
 	local start=$1 end=$2 a b ka kb ha hb
 	CLASH=0
 	for ((a = start; a < end; a++)); do
+		# bash 5 stops the script on ${!k} with a k no variable could have, here "swn_-"
+		[[ ${E_PANE[${IDX[a]}]} == [0-9]* ]] || continue
 		ka="swn_${E_PANE[${IDX[a]}]}"
 		ha=${!ka:-}
 		[[ -n $ha ]] || continue
 		for ((b = start; b < end; b++)); do
 			((b == a)) && continue
+			[[ ${E_PANE[${IDX[b]}]} == [0-9]* ]] || continue
 			kb="swn_${E_PANE[${IDX[b]}]}"
 			hb=${!kb:-}
 			[[ $ha == "$hb" ]] && {
@@ -1865,7 +1868,7 @@ emit_expansion() {
 		seg=" · done ${DONE}"
 		((${#meta} + ${#seg} <= w)) && meta="${meta}${seg}"
 	fi
-	huekey="swn_${E_PANE[i]}"
+	huekey="swn_${E_PANE[i]//[^0-9]/}"
 	if [[ -n ${!huekey:-} ]]; then
 		seg=" · ${!huekey}"
 		((${#meta} + ${#seg} <= w)) && meta="${meta}${seg}"

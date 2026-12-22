@@ -460,7 +460,7 @@ echo 77
         for path, why in ((fleet/'transfers'/sid(1), 'already transferred'),
                           (fleet/'records'/f'{sid(1)}.json', 'ambiguous provider')):
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('{"cwd": "/"}')
+            path.write_text('{"cwd": "/", "status": "ended"}')
             self.assertIn(why, native('claude', sid(1), 'resume', flag).stderr)
             path.unlink()
 

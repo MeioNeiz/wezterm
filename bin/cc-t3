@@ -4,7 +4,7 @@
 
 set -u
 # The GUI runs these with PATH=/usr/bin:/bin:/usr/sbin:/sbin
-PATH="$HOME/.claude/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+PATH="$HOME/.claude/bin:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 # shellcheck source=/dev/null
 source "$HOME/.claude/bin/cc-account" --lib
 
