@@ -26,3 +26,6 @@ Cost model per call, relative to 250k, at the median real growth of 3190 tokens 
 Handover note written by the source session, same 9 sessions, from memory: own note 8.61, brief of last replies 5.00, compacted 8.11
 after lookup: own note 9.89, brief 9.94; context after lookup: own note 54564, brief 72427
 Live settings, interactive sessions: autoCompactEnabled false to true took effect in the running session; a changed autoCompactWindow did not, it is read at start
+
+Idle over an hour at 100k or more, 21 days, handed-over sessions left out: 209 cases, 39 returned to (19%)
+Price-weighted tokens, estimated: idle compaction 30k each plus 111k on return, 51k a case; cold handover on demand 148k on return, 28k a case

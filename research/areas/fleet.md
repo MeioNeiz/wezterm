@@ -11,7 +11,7 @@ Continuity and shared ownership across Claude Code and Codex
 | open | soon | [How can Claude and Codex continue shared work with one coordinator?](../questions/fleet-continuation.md): How can Claude and Codex continue shared work with one coordinator? | 5 strong, 3 moderate | 5 | 3 (growing) |  |
 | answered | soon | [Who should coordinate a mixed Claude and Codex team overnight?](../questions/fleet-coordinator-choice.md): Who should coordinate a mixed Claude and Codex team overnight? | 2 moderate, 5 weak | 7 | 5 (growing) |  |
 | answered | soon | [How can Codex follow the same project conventions as Claude Code?](../questions/fleet-instructions.md): How can Codex follow the same project conventions as Claude Code? | 4 strong, 1 moderate | 5 | 3 (growing) |  |
-| decided | now | [When should a long-running Claude session compact, hand over or carry on?](../questions/handover-or-compact.md): When should a long-running Claude session compact, hand over or carry on? | 4 strong, 7 moderate, 1 contested | 8 | 4 (growing) |  |
+| decided | now | [When should a long-running Claude session compact, hand over or carry on?](../questions/handover-or-compact.md): When should a long-running Claude session compact, hand over or carry on? | 4 strong, 8 moderate, 1 contested | 8 | 4 (growing) |  |
 
 ## Sources
 
@@ -31,7 +31,7 @@ Continuity and shared ownership across Claude Code and Codex
 | [Context Rot Quantified](../sources/boolean-context-rot.md) | Agentic coding with 0k, 250k and 500k of prefilled context | article | context | docs | high | B/fair | 2/2 | 2026-12-22 |
 | [Custom instructions with AGENTS.md](../sources/codex-guidance.md) | Which files reach Codex at launch? | docs | guidance | docs | high | A/fair | 2/2 | 2026-12-19 |
 | [Extend Claude with skills](../sources/claude-skill-discovery.md) | Which skill directories does Claude Code use? | docs | guidance | docs | high | A/fair | 2/2 | 2026-12-19 |
-| [Handover against compaction, local runs](../sources/compact-experiments.md) | Replays of nine real handovers, a long audit under repeated compaction, and an output cap test | dataset | context | ran | high | B/fair | 10/11 | 2026-12-22 |
+| [Handover against compaction, local runs](../sources/compact-experiments.md) | Replays of nine real handovers, a long audit under repeated compaction, and an output cap test | dataset | context | ran | high | B/fair | 11/12 | 2026-12-22 |
 | [Harness design for long-running apps](../sources/anthropic-harness-design.md) | Anthropic drops context resets once Opus 4.5 no longer needed them | article | context | docs | high | B/strong | 3/3 | 2026-12-22 |
 | [How Claude remembers your project](../sources/claude-guidance.md) | What happens when the two project guides coexist? | docs | guidance | docs | high | A/fair | 2/2 | 2026-12-19 |
 | [Matt Shumer on delegating to Astra](../sources/fleet-shumer.md) | How an Opus lead checked the work of Astra agents. | article | ownership | skimmed | high | C/fair | 1/1 | 2026-12-19 |

@@ -29,6 +29,7 @@ on quality (C7) and favoured 250k on modelled cost only (C8).
 - C9: 400k is a sound window: about 10% dearer than 320k, half the compactions. for: [[newstack-400k#^f1]], [[claude-code-model-config#^f1]]
 - C10: Finished related work left in context hurts, so split at task boundaries. for: [[boolean-context-rot#^f1]]
 - C11: When a session hands itself over, it should write the note. for: [[compact-experiments#^f10]]
+- C12: Idle compaction is not worth it here: off, hand a cold session over only when its work resumes. for: [[compact-experiments#^f12]]
 
 ## Disagreements
 
@@ -40,5 +41,4 @@ test a mid-design change of direction. A natural case from our own sessions woul
 ## Open
 
 - Real use: compactions per session, redone work, Jacob correcting a forgotten ruling. Recheck early January.
-- Whether idle compaction at 100k pays for itself.
 - 250k against 400k: tied on an audit (C7); not tested on work where early detail matters late.

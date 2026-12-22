@@ -43,3 +43,5 @@ Replays on unsaved forks, plus 21 days of transcripts.
   > "from memory: own note 8.61, brief of last replies 5.00, compacted 8.11"
 - [context] The window size is read at session start, the on switch is live. ^f11
   > "a changed autoCompactWindow did not, it is read at start"
+- [context] Idle sessions are rarely returned to, so a cold handover on demand beats idle compaction. ^f12
+  > "209 cases, 39 returned to (19%)"

@@ -21,7 +21,7 @@ GPT-6.3 Astra in WSL Codex
 | [Codex configuration reference](../sources/astra-cli.md) | Automatic compaction in Codex. | docs | context | docs | high | A/fair | 1/1 | 2026-12-19 |
 | [Codex subagents](../sources/astra-workers.md) | Which work can proceed independently? | docs | evaluation prompts | docs | high | A/fair | 2/2 | 2026-12-19 |
 | [Context Rot Quantified](../sources/boolean-context-rot.md) | Agentic coding with 0k, 250k and 500k of prefilled context | article | context | docs | high | B/fair | 2/2 | 2026-12-22 |
-| [Handover against compaction, local runs](../sources/compact-experiments.md) | Replays of nine real handovers, a long audit under repeated compaction, and an output cap test | dataset | context | ran | high | B/fair | 10/11 | 2026-12-22 |
+| [Handover against compaction, local runs](../sources/compact-experiments.md) | Replays of nine real handovers, a long audit under repeated compaction, and an output cap test | dataset | context | ran | high | B/fair | 11/12 | 2026-12-22 |
 | [Harness design for long-running apps](../sources/anthropic-harness-design.md) | Anthropic drops context resets once Opus 4.5 no longer needed them | article | context | docs | high | B/strong | 3/3 | 2026-12-22 |
 | [LOCA-bench](../sources/astra-loca.md) | How to test long sessions without changing the task. | paper | evaluation | skimmed | high | B/strong | 2/2 | 2026-12-19 |
 | [Prompt engineering](../sources/astra-prompt.md) | What belongs in a coding brief? | docs | prompts | docs | high | A/fair | 1/1 | 2026-12-19 |
@@ -35,7 +35,7 @@ GPT-6.3 Astra in WSL Codex
 
 ## Findings by tag
 
-### context: Effective window, compaction and handovers (43)
+### context: Effective window, compaction and handovers (44)
 
 - [[amp-rebuilt#^f1]] [context] (claim) Frontier models now handle compaction well. (B/fair, verified)
 - [[amp-rebuilt#^f2]] [context] Handoff was removed, compaction made it obsolete. (B/fair, verified)
@@ -67,6 +67,7 @@ GPT-6.3 Astra in WSL Codex
 - [[compact-experiments#^f9]] [context] (inferred) Modelled on our sessions' growth, 400k costs more per call than 250k. (B/fair, unquoted)
 - [[compact-experiments#^f10]] [context] A note by the outgoing session beats a brief of its last replies. (B/fair, verified)
 - [[compact-experiments#^f11]] [context] The window size is read at session start, the on switch is live. (B/fair, verified)
+- [[compact-experiments#^f12]] [context] Idle sessions are rarely returned to, so a cold handover on demand beats idle compaction. (B/fair, verified)
 - [[compaction-continuity#^f1]] [context] Summaries lost the settled direction in most runs, no compaction kept all 15. (B/strong, verified)
 - [[compaction-continuity#^f2]] [context] The gap may shrink on frontier models. (B/strong, verified)
 - [[compaction-continuity#^f3]] [context] A resolved doubt gets reopened; say it was settled and where. (B/strong, verified)
