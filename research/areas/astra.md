@@ -14,27 +14,62 @@ GPT-6.3 Astra in WSL Codex
 
 | Source | What | Kind | Tags | Depth | Rel. | Grade | Quotes | Looked |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Amp, Rebuilt](../sources/amp-rebuilt.md) | Amp drops handoff and returns to automatic compaction | article | context | docs | high | B/fair | 3/3 | 2026-12-22 |
 | [Astra model card](../sources/astra-model.md) | Which limits belong to the API? | docs | context effort | docs | high | A/fair | 2/2 | 2026-12-19 |
+| [Claude Code model configuration](../sources/claude-code-model-config.md) | Auto-compact window defaults and overrides | docs | context | docs (auto-compaction) | high | A/fair | 2/2 | 2026-12-22 |
+| [Claude Code will now summarize your session at 400K tokens](../sources/newstack-400k.md) | Report on the 400K default, with Fin A/B figures | article | context | docs | high | B/fair | 2/2 | 2026-12-22 |
 | [Codex configuration reference](../sources/astra-cli.md) | Automatic compaction in Codex. | docs | context | docs | high | A/fair | 1/1 | 2026-12-19 |
 | [Codex subagents](../sources/astra-workers.md) | Which work can proceed independently? | docs | evaluation prompts | docs | high | A/fair | 2/2 | 2026-12-19 |
+| [Context Rot Quantified](../sources/boolean-context-rot.md) | Agentic coding with 0k, 250k and 500k of prefilled context | article | context | docs | high | B/fair | 2/2 | 2026-12-22 |
+| [Handover against compaction, local runs](../sources/compact-experiments.md) | Replays of nine real handovers, a long audit under repeated compaction, and an output cap test | dataset | context | ran | high | B/fair | 10/11 | 2026-12-22 |
+| [Harness design for long-running apps](../sources/anthropic-harness-design.md) | Anthropic drops context resets once Opus 4.5 no longer needed them | article | context | docs | high | B/strong | 3/3 | 2026-12-22 |
 | [LOCA-bench](../sources/astra-loca.md) | How to test long sessions without changing the task. | paper | evaluation | skimmed | high | B/strong | 2/2 | 2026-12-19 |
 | [Prompt engineering](../sources/astra-prompt.md) | What belongs in a coding brief? | docs | prompts | docs | high | A/fair | 1/1 | 2026-12-19 |
 | [Reasoning models](../sources/astra-reason.md) | Effort selection for a mixed fleet. | docs | effort | docs | high | A/fair | 3/3 | 2026-12-19 |
 | [Responses API compaction](../sources/astra-compact.md) | What compaction is meant to retain. | docs | context | docs | high | A/fair | 1/1 | 2026-12-19 |
+| [Using Claude Code: session management and 1M context](../sources/claude-session-management.md) | Anthropic guidance on compact, clear, rewind and subagents | article | context | docs | high | B/fair | 3/3 | 2026-12-22 |
 | [Using GPT-6.3 Astra](../sources/astra-astra.md) | How to tune an existing brief. | docs | evaluation prompts | docs | high | A/fair | 2/2 | 2026-12-19 |
+| [Wait... what was I doing? How compaction shapes task continuity](../sources/compaction-continuity.md) | One real coding session forked 35 times per compactor | paper | context | docs (abstract, 4.2, 5, 6) | high | B/strong | 3/3 | 2026-12-22 |
 | [WSL fleet thresholds](../sources/astra-policy.md) | How policy converts percentages into tokens. | project | context | code | high | B/fair | 3/3 | 2026-12-19 `working-tree-bd83941fc563736c1ed4deb3e95813f70e5be24e` |
 | [WSL session observations](../sources/local-astra.md) | Which window do local threads report? | dataset | context | ran | high | B/fair | 8/8 | 2026-12-19 |
 
 ## Findings by tag
 
-### context: Effective window, compaction and handovers (14)
+### context: Effective window, compaction and handovers (43)
 
+- [[amp-rebuilt#^f1]] [context] (claim) Frontier models now handle compaction well. (B/fair, verified)
+- [[amp-rebuilt#^f2]] [context] Handoff was removed, compaction made it obsolete. (B/fair, verified)
+- [[amp-rebuilt#^f3]] [context] It still grants some uses for handoff. (B/fair, verified)
+- [[anthropic-harness-design#^f1]] [context] Resets fixed early wrap-up on Sonnet 4.5. (B/strong, verified)
+- [[anthropic-harness-design#^f2]] [context] Opus 4.5 let them drop resets for one compacted session. (B/strong, verified)
+- [[anthropic-harness-design#^f3]] [context] Resets cost overhead. (B/strong, verified)
 - [[astra-cli#^f1]] [context] Codex can use a model-specific compaction trigger. (A/fair, verified)
 - [[astra-compact#^f1]] [context] Compaction aims to preserve useful working state. (A/fair, verified)
 - [[astra-model#^f1]] [context] The API lists a window of 1.05 million tokens. (A/fair, verified)
 - [[astra-policy#^f1]] [context] Astra leads have earlier thresholds. (B/fair, verified)
 - [[astra-policy#^f2]] [context] A token cap can lower a threshold. (B/fair, verified)
 - [[astra-policy#^f3]] [context] These are policy choices. (B/fair, verified)
+- [[boolean-context-rot#^f1]] [context] Related context cut Opus 5 pass rate. (B/fair, verified)
+- [[boolean-context-rot#^f2]] [context] Unrelated context did not. (B/fair, verified)
+- [[claude-code-model-config#^f1]] [context] Default window on 1M models is 400K. (A/fair, verified)
+- [[claude-code-model-config#^f2]] [context] Vendor tunes auto for cost and performance. (A/fair, verified)
+- [[claude-session-management#^f1]] [context] Mid-task and bloated: compact with a hint. (B/fair, verified)
+- [[claude-session-management#^f2]] [context] New task: start fresh. (B/fair, verified)
+- [[claude-session-management#^f3]] [context] Bad compacts come from unpredictable direction. (B/fair, verified)
+- [[compact-experiments#^f1]] [context] Half of handed-over sessions were back at 150k in 15 minutes. (B/fair, verified)
+- [[compact-experiments#^f2]] [context] A compacted session remembers more than one started from a brief. (B/fair, verified)
+- [[compact-experiments#^f3]] [context] Both recover nearly everything by looking it up. (B/fair, verified)
+- [[compact-experiments#^f4]] [context] Three compactions did not hurt a long audit or its standing rules. (B/fair, verified)
+- [[compact-experiments#^f5]] [context] Compacting very often costs money and time. (B/fair, verified)
+- [[compact-experiments#^f6]] [context] Guided summaries helped slightly. (B/fair, verified)
+- [[compact-experiments#^f7]] [context] Capping Bash output at 10k made no useful difference. (B/fair, verified)
+- [[compact-experiments#^f8]] [context] 250k and 400k windows tied on quality, every run at the ceiling. (B/fair, verified)
+- [[compact-experiments#^f9]] [context] (inferred) Modelled on our sessions' growth, 400k costs more per call than 250k. (B/fair, unquoted)
+- [[compact-experiments#^f10]] [context] A note by the outgoing session beats a brief of its last replies. (B/fair, verified)
+- [[compact-experiments#^f11]] [context] The window size is read at session start, the on switch is live. (B/fair, verified)
+- [[compaction-continuity#^f1]] [context] Summaries lost the settled direction in most runs, no compaction kept all 15. (B/strong, verified)
+- [[compaction-continuity#^f2]] [context] The gap may shrink on frontier models. (B/strong, verified)
+- [[compaction-continuity#^f3]] [context] A resolved doubt gets reopened; say it was settled and where. (B/strong, verified)
 - [[local-astra#^f1]] [context] The catalogue specifies a 95% effective fraction. (B/fair, verified)
 - [[local-astra#^f2]] [context] The coordinator reached 156,520 tokens. (B/fair, verified)
 - [[local-astra#^f3]] [context] The status worker reported the same window. (B/fair, verified)
@@ -43,6 +78,8 @@ GPT-6.3 Astra in WSL Codex
 - [[local-astra#^f6]] [context] Local lead thresholds in tokens. (B/fair, verified)
 - [[local-astra#^f7]] [context] Local worker thresholds in tokens. (B/fair, verified)
 - [[local-astra#^f8]] [context] Later read-only replay in the same coordinator recorded two native compactions at a constant effective window. (B/fair, verified)
+- [[newstack-400k#^f1]] [context] 320K to 500K cost about 10% more and halved compactions. (B/fair, verified)
+- [[newstack-400k#^f2]] [context] No quality loss seen from compacting in transcripts reviewed. (B/fair, verified)
 
 ### effort: Reasoning settings, quality and cost (4)
 

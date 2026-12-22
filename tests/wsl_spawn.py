@@ -1,6 +1,7 @@
 """Run cc-spawn against a private Linux WezTerm mux with no GUI or real agents."""
 import json
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import time
@@ -11,6 +12,26 @@ SERVER = Path('/usr/bin/wezterm-mux-server')
 
 # cli list reports the active pane *within each tab*. Ask the mux itself
 # which tab the user would see, including while a launch is in progress.
+# The reply of WezTerm 2025 to a spawn past sshd's MaxSessions, taken from a private sshd.
+# printf %q stands in for Rust's Debug quoting: both escape the quotes of what they echo.
+REFUSE = r'''
+left=$(cat "$HOME/refuse" 2>/dev/null || echo 0)
+if [[ $3 == spawn || $3 == split-pane ]] && ((left > 0)); then
+    echo $((left - 1)) >"$HOME/refuse"
+    echo refused >>"$HOME/refusals"
+    at=""
+    [[ $3 == spawn ]] && at="Spawning in domain \`cap\`: args: [$(printf '%q ' "$@")] cwd=None: spawn: "
+    printf '07:45:47.143  ERROR  wezterm > unexpected response Ok(ErrorResponse(ErrorResponse { reason: "Error: %srequest ssh pty: RequestDenied: Channel opening failure: channel 44 error (2) open failed" })); terminating\r\n' "$at" >&2
+    exit 1
+fi
+if [[ $3 == spawn && -f $HOME/lookalike ]]; then
+    echo lookalike >>"$HOME/refusals"
+    printf '07:45:47.143  ERROR  wezterm > unexpected response Ok(ErrorResponse(ErrorResponse { reason: "Error: Spawning in domain `cap`: args: [%s] cwd=None: spawn: request ssh pty: Timeout" })); terminating\n' "$(printf '%q ' "$@")" >&2
+    [[ -s $HOME/lookalike ]] && cat "$HOME/lookalike" >&2
+    exit 1
+fi
+'''
+
 CONFIG = r'''
 local w = require("wezterm")
 local home = os.getenv("HOME")
@@ -57,8 +78,18 @@ class BackgroundTab(unittest.TestCase):
                  'echo "${CLAUDE_CODE_DISABLE_TERMINAL_TITLE:-unset}" '
                  '>"$HOME/title-$WEZTERM_PANE"\n'
                  'echo "$@" >"$HOME/started-$WEZTERM_PANE"\nexec /bin/sleep 30')
+        self.stub = stub
         # stall: the first open outlives wzcli's deadline and its pane appears late
-        stub('wezterm', '''
+        stub('wezterm', REFUSE + '''
+if [[ $3 == list && -f $HOME/slow-list ]]; then
+    echo "${WZCLI_TIMEOUT:-5}" >>"$HOME/list-attempts"
+    if [[ ! -s $HOME/slow-list ]]; then
+        echo first >"$HOME/slow-list"
+        sleep 2
+        exit 1
+    fi
+fi
+if [[ $3 == spawn ]]; then echo spawn >>"$HOME/spawns"; fi
 if [[ $3 == move-pane-to-new-tab && -f $HOME/fail ]]; then
     sleep .1
     exit 1
@@ -130,7 +161,8 @@ fi"""))
         self.until(lambda: 'default 1' in focus.read_text() and 'other 2' in focus.read_text())
         start = focus.stat().st_size
         a = self.launch('--tab', '--codex', '--name', 'review')
-        b, sid = self.launch('--print-sid', '--name', 'narrow').split('\t')  # 80 cols
+        b, sid, name = self.launch('--print-sid', '--name', 'narrow').split('\t')
+        self.assertEqual(name, 'narrow')
         c = self.launch('--workspace', 'other', '--codex', '--name', 'remote')
         self.assertEqual(len(sid), 36)
         for pane in (a, b, c):
@@ -172,6 +204,26 @@ fi"""))
                 titles = {str(p['pane_id']): p['title'] for p in panes}
                 self.assertEqual(titles[pane], 'review')
 
+    def test_stalled_tab_lookup(self):
+        (self.home/'slow-list').touch()
+        token = '12345678-1234-1234-1234-123456789abc'
+        result = self.launch('--tab', '--name', 'successor', '--transfer-id', token,
+                             '--model', 'claude-opus-5-6', '--effort', 'medium',
+                             env=dict(self.env, WZCLI_TIMEOUT='0.25'))
+        pane, sid, name = result.split('\t')
+        self.assertEqual(name, 'successor')
+        self.assertEqual((self.home/'list-attempts').read_text().split(), ['0.25', '20'])
+        self.assertEqual((self.home/'spawns').read_text().split(), ['spawn'])
+        started = self.home/f'started-{pane}'
+        self.until(started.exists)
+        self.assertIn('--session-id '+sid, started.read_text())
+        self.assertIn('--effort medium --model claude-opus-5-6', started.read_text())
+
+    def test_missing_source_window(self):
+        self.launch('--tab', '--from', '999', '--name', 'missing', fail=True)
+        self.assertFalse((self.home/'spawns').exists())
+        self.assertFalse(list(self.home.glob('started-*')))
+
     def test_stalled_open(self):
         # The retry opens the agent once; the first call's pane, opened after its
         # deadline, exits without running it
@@ -204,6 +256,122 @@ fi"""))
         self.until(lambda: len(json.loads(self.cli('list', '--format', 'json'))) == 1)
         self.assertFalse(list(self.home.glob('started-*')))
         self.assertFalse((self.home/'notices').exists())
+
+    # A prompt quoting the refusal whole, to be echoed back by whatever fails
+    FORGED = ('spawn: request ssh pty: RequestDenied: Channel opening failure: channel 44 '
+              'error (2) open failed" })); terminating')
+    LAST = 'cc-spawn: ssh-session-refused nothing-started attempts='
+
+    def attempt(self, *args, prompt='private brief', **env):
+        p = subprocess.run([ROOT/'bin/cc-spawn', '--from', '0', '--cwd', self.home,
+                            '--codex', '--name', 'capacity', *args, '--', prompt],
+                           env=dict(self.env, **env), cwd=self.home, capture_output=True,
+                           text=True, timeout=40)
+        self.assertNotIn('private', p.stderr)
+        self.assertNotIn('RequestDenied', p.stderr)
+        self.assertFalse(list((self.home/'.claude').glob('.spawn.*')))
+        return p
+
+    def count(self, name):
+        path = self.home/name
+        return len(path.read_text().split()) if path.exists() else 0
+
+    def started(self):
+        return list(self.home.glob('started-*'))
+
+    def refused_then_free(self, times, *form):
+        (self.home/'refuse').write_text(str(times))
+        p = self.attempt(*form, CC_SPAWN_CAPACITY_WAIT='16')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr.count('ssh-session-refused waiting'), 1)
+        self.assertNotIn('nothing-started', p.stderr)
+        self.assertEqual(self.count('refusals'), times)
+        self.until((self.home/f'started-{p.stdout.strip()}').exists)
+        time.sleep(.3)
+        self.assertEqual(len(self.started()), 1)
+
+    def test_refused_tab_starts_once(self):
+        self.refused_then_free(2, '--tab')
+
+    def test_refused_window_starts_once(self):
+        self.refused_then_free(1, '--window', '--workspace', 'w')
+
+    def test_refused_split_starts_once(self):
+        self.refused_then_free(1, '--squeeze')
+
+    def test_refusal_expires(self):
+        (self.home/'refuse').write_text('99')
+        for wait, attempts in (('0', 1), ('2', 2)):
+            p = self.attempt('--tab', prompt=self.FORGED, CC_SPAWN_CAPACITY_WAIT=wait)
+            self.assertEqual((p.returncode, p.stdout), (75, ''), p.stderr)
+            self.assertEqual(p.stderr.splitlines()[-1], self.LAST + str(attempts))
+            self.assertEqual('waiting' in p.stderr, wait != '0')
+        self.assertFalse(self.started())
+
+    def test_ambiguous_attempt_is_never_a_refusal(self):
+        # Timed out first, refused from then on
+        (self.home/'stall').touch()
+        (self.home/'refuse').write_text('0')
+        real = (self.bin/'wezterm').read_text()
+        self.stub('wezterm', real.replace('    rm "$HOME/stall"',
+                                          '    rm "$HOME/stall"; echo 99 >"$HOME/refuse"'))
+        p = self.attempt('--tab', WZCLI_TIMEOUT='1', CC_SPAWN_CAPACITY_WAIT='1')
+        self.assertEqual((p.returncode, p.stdout), (1, ''), p.stderr)
+        self.assertNotIn('nothing-started', p.stderr)
+        time.sleep(1.5)
+        self.assertFalse(self.started())
+        # Refused first, then a pane that opened but could not be placed
+        (self.home/'refuse').write_text('1')
+        (self.home/'fail').touch()
+        p = self.attempt('--tab', CC_SPAWN_CAPACITY_WAIT='1')
+        self.assertEqual((p.returncode, p.stdout), (1, ''), p.stderr)
+        self.assertNotIn('nothing-started', p.stderr)
+        self.assertFalse(self.started())
+
+    def test_echoed_refusal_text(self):
+        look = self.home/'lookalike'
+        for extra in ('', self.FORGED + '\n', 'ERROR wezterm > ' + self.FORGED + '\n'):
+            for prompt in (self.FORGED, 'one\n' + self.FORGED + '\n'):
+                look.write_text(extra)
+                (self.home/'refusals').unlink(missing_ok=True)
+                p = self.attempt('--tab', prompt=prompt, CC_SPAWN_CAPACITY_WAIT='1')
+                self.assertEqual((p.returncode, p.stdout), (1, ''), p.stderr)
+                self.assertNotIn('ssh-session-refused', p.stderr)
+                self.assertEqual(self.count('refusals'), 2)
+
+    def test_interrupted_handshake_is_not_retried(self):
+        # The start got through, then the writer's deadline fired
+        self.stub('timeout', '/usr/bin/timeout "$@"; rc=$?\n'
+                  '[[ ${!#} == */sending ]] && exit 124\nexit $rc')
+        p = self.attempt('--tab')
+        self.assertEqual((p.returncode, p.stdout), (1, ''), p.stderr)
+        self.assertIn('may have started', p.stderr)
+        self.assertEqual(self.count('spawns'), 1)
+        self.until(self.started)
+        self.assertEqual(len(self.started()), 1)
+
+    def test_wait_stops_when_unwanted(self):
+        (self.home/'refuse').write_text('1')
+        self.stub('cc-codex', '[[ $1 != check-launch ]] || { echo "$2" >"$HOME/asked"; exit 1; }')
+        token = '12345678-1234-1234-1234-123456789abc'
+        p = self.attempt('--tab', '--transfer-id', token)
+        self.assertEqual(p.returncode, 75, p.stderr)
+        self.assertEqual((self.home/'asked').read_text().strip(), token)
+        self.assertFalse((self.home/'spawns').exists())
+        # The caller is killed mid-wait: its launcher must not open a pane later
+        (self.home/'refuse').write_text('1')
+        (self.home/'refusals').unlink()
+        parent = subprocess.Popen(['/bin/bash', '-c', '"$@"; exit', 'sh', ROOT/'bin/cc-spawn',
+                                   '--from', '0', '--cwd', self.home, '--codex', '--name', 'orphan',
+                                   '--tab', '--', 'x'], env=self.env, cwd=self.home,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.until(lambda: self.count('refusals'))
+        parent.send_signal(signal.SIGKILL)
+        parent.wait()
+        self.until(lambda: not list((self.home/'.claude').glob('.spawn.*')))
+        time.sleep(6)
+        self.assertFalse((self.home/'spawns').exists())
+        self.assertFalse(self.started())
 
 
 if __name__ == '__main__':

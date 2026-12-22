@@ -11,27 +11,36 @@ Continuity and shared ownership across Claude Code and Codex
 | open | soon | [How can Claude and Codex continue shared work with one coordinator?](../questions/fleet-continuation.md): How can Claude and Codex continue shared work with one coordinator? | 5 strong, 3 moderate | 5 | 3 (growing) |  |
 | answered | soon | [Who should coordinate a mixed Claude and Codex team overnight?](../questions/fleet-coordinator-choice.md): Who should coordinate a mixed Claude and Codex team overnight? | 2 moderate, 5 weak | 7 | 5 (growing) |  |
 | answered | soon | [How can Codex follow the same project conventions as Claude Code?](../questions/fleet-instructions.md): How can Codex follow the same project conventions as Claude Code? | 4 strong, 1 moderate | 5 | 3 (growing) |  |
+| decided | now | [When should a long-running Claude session compact, hand over or carry on?](../questions/handover-or-compact.md): When should a long-running Claude session compact, hand over or carry on? | 4 strong, 7 moderate, 1 contested | 8 | 4 (growing) |  |
 
 ## Sources
 
 | Source | What | Kind | Tags | Depth | Rel. | Grade | Quotes | Looked |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | [A Claude Code user prefers Astra as coordinator](../sources/fleet-counter.md) | A stated preference for Astra as lead. | thread | ownership | skimmed | high | C/fair | 1/1 | 2026-12-19 |
+| [Amp, Rebuilt](../sources/amp-rebuilt.md) | Amp drops handoff and returns to automatic compaction | article | context | docs | high | B/fair | 3/3 | 2026-12-22 |
 | [Build skills](../sources/codex-skill-discovery.md) | Where can Codex discover a shared workflow? | docs | guidance | docs | high | A/fair | 2/2 | 2026-12-19 |
 | [Claire Vo on overnight repository cleanup](../sources/fleet-vo.md) | What an overnight Astra cleanup demonstrated. | video | continuation ownership | skimmed | high | C/fair | 2/2 | 2026-12-19 |
+| [Claude Code model configuration](../sources/claude-code-model-config.md) | Auto-compact window defaults and overrides | docs | context | docs (auto-compaction) | high | A/fair | 2/2 | 2026-12-22 |
 | [Claude Code session scheduling](../sources/claude-scheduler.md) | Session scheduling tools and firing conditions | docs | continuation | docs | high | A/fair | 2/2 | 2026-12-19 |
 | [Claude Code users on working with Astra](../sources/fleet-mixed.md) | How mixed teams route code review. | thread | ownership | skimmed | high | C/fair | 1/1 | 2026-12-19 |
+| [Claude Code will now summarize your session at 400K tokens](../sources/newstack-400k.md) | Report on the 400K default, with Fin A/B figures | article | context | docs | high | B/fair | 2/2 | 2026-12-22 |
 | [Codex hook outputs](../sources/codex-stop.md) | Stop continuation and recursion guard | docs | continuation | docs | high | A/fair | 2/2 | 2026-12-19 |
 | [Codex instruction discovery in WSL](../sources/fleet-discovery.md) | What did Codex CLI 0.179.0 load in a clean home? | dataset | guidance | ran | high | B/fair | 2/2 | 2026-12-19 |
 | [Codex users on splitting planning and implementation](../sources/fleet-roles.md) | How Codex users divide the roles. | thread | ownership | skimmed | high | C/fair | 2/2 | 2026-12-19 |
+| [Context Rot Quantified](../sources/boolean-context-rot.md) | Agentic coding with 0k, 250k and 500k of prefilled context | article | context | docs | high | B/fair | 2/2 | 2026-12-22 |
 | [Custom instructions with AGENTS.md](../sources/codex-guidance.md) | Which files reach Codex at launch? | docs | guidance | docs | high | A/fair | 2/2 | 2026-12-19 |
 | [Extend Claude with skills](../sources/claude-skill-discovery.md) | Which skill directories does Claude Code use? | docs | guidance | docs | high | A/fair | 2/2 | 2026-12-19 |
+| [Handover against compaction, local runs](../sources/compact-experiments.md) | Replays of nine real handovers, a long audit under repeated compaction, and an output cap test | dataset | context | ran | high | B/fair | 10/11 | 2026-12-22 |
+| [Harness design for long-running apps](../sources/anthropic-harness-design.md) | Anthropic drops context resets once Opus 4.5 no longer needed them | article | context | docs | high | B/strong | 3/3 | 2026-12-22 |
 | [How Claude remembers your project](../sources/claude-guidance.md) | What happens when the two project guides coexist? | docs | guidance | docs | high | A/fair | 2/2 | 2026-12-19 |
 | [Matt Shumer on delegating to Astra](../sources/fleet-shumer.md) | How an Opus lead checked the work of Astra agents. | article | ownership | skimmed | high | C/fair | 1/1 | 2026-12-19 |
 | [MeioSim coordinator turn counts](../sources/fleet-turns.md) | How often did peers and timers start coordinator turns? | dataset | continuation ownership | ran | high | B/fair | 4/4 | 2026-12-19 |
 | [Scheduled tasks in a chat](../sources/codex-schedules.md) | In-chat recurrence and local project requirements | docs | continuation ownership | docs | high | A/fair | 2/2 | 2026-12-19 |
+| [Using Claude Code: session management and 1M context](../sources/claude-session-management.md) | Anthropic guidance on compact, clear, rewind and subagents | article | context | docs | high | B/fair | 3/3 | 2026-12-22 |
 | [Using Goals in Codex](../sources/codex-goals.md) | Goal lifecycle and evidence for completion | docs | continuation | docs | high | A/fair | 2/2 | 2026-12-19 |
 | [Vox compares three coordinators](../sources/fleet-vox.md) | How three lead models followed through on a product task. | thread | ownership | skimmed | high | C/fair | 2/2 | 2026-12-19 |
+| [Wait... what was I doing? How compaction shapes task continuity](../sources/compaction-continuity.md) | One real coding session forked 35 times per compactor | paper | context | docs (abstract, 4.2, 5, 6) | high | B/strong | 3/3 | 2026-12-22 |
 | [WSL coordinator observations](../sources/fleet-observations.md) | Redacted scheduler and CLI capability checks | dataset | continuation ownership | ran | high | B/fair | 4/4 | 2026-12-19 |
 
 ## Findings by tag

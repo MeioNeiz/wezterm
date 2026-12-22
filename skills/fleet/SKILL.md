@@ -57,8 +57,7 @@ only for a field it does not carry, and prefer `--tsv` to `--json` when you do.
 | what was open before a shutdown or restart; bring it back | `cc-restore`, then `cc-restore resume <names>\|--all` | ~60 a session |
 
 `cc-fleet --brief` also names any session past 200k tokens of context, fullest first
-(`cc-handover --new` is what to do about it; hooks/cc-context-nag.sh tells the session
-itself from 150k), the idle sessions whose prompt cache has gone
+(auto-compact deals with those near 367k; past 410k it did not run, so `cc-handover --new`), the idle sessions whose prompt cache has gone
 cold with what resuming them would re-read, and background jobs (`claude --bg`, no pane)
 that have finished unseen; `cc-fleet --job <id>` shows what one ended with. It lists
 servers no session, pane or launchd job owns, up over an hour and with no outside client
@@ -95,12 +94,17 @@ Three things about that data:
 
 ## Handing work over
 
+**Same task: never hand over for size.** With auto-compact on, the session summarises
+itself near 367k and carries on. Hand over when the work changes to a different task, the
+cache is already cold, the account or model must change, sessions merge, or Jacob asks. With
+auto-compact off, hooks/cc-context-nag.sh says when.
+
 What Jacob would otherwise do by hand, copying the last message into a fresh pane, losing
 what he asked, what he said mid-turn, the branch, the open files and the session's notes.
 
 ```bash
 cc-handover --new                  # fresh session in a pane to the right, seeded
-cc-handover --new --tab            # also --window, --down
+cc-handover --new --window         # also --down
 cc-handover --new --keep           # source stays open while Jacob types in it, closes 10 min after;
                                    # only when handing over unasked: when he asks, plain --new
                                    # its later --new is refused, naming the first successor:
@@ -152,16 +156,21 @@ prompt, `--dry-run` included. Flags first; `--name <repo>-<topic>` is required, 
 
 Nothing is lost: closing a pane keeps the transcript, which is all a successor reads, and
 a warm session can still be resumed. Ask before closing it.
-**A session can hand itself over** - if you are near full, run it and say where the work
-went.
+**Handing yourself over: write the note.** `cc-handover --new --note - <<'NOTE'`, for the
+next task only: rulings, what is settled and where the proof is, state, next action.
+Without it the command stops and prints what to cover. Handing over someone else's session
+needs none: the brief is built from its transcript.
+
+**A session can hand itself over**, for the reasons at the top of this section: run it and
+say where the work went.
 
 ## Starting work
 
 ```bash
 cc-spawn --name api-auth-guard 'read src/auth.ts and list every path that skips the guard'
-cc-spawn --name api-flaky-test --tab --cwd ~/work/api 'run the failing test and say why'
+cc-spawn --name api-flaky-test --cwd ~/work/api 'run the failing test and say why'
 cc-spawn --shell                   # a plain pane to watch something in
-cc-spawn --workspace api --cwd ~/work/api '...'   # a tab in that workspace's window
+cc-spawn --workspace api --cwd ~/work/api '...'   # in that workspace's window
 cc-spawn --workspace auto --cwd ~/work/api '...'  # the workspace that repo lives in
 cc-spawn --ask '...'               # leave permission prompts on
 cc-spawn --worktree=auth-guard '...'    # its own checkout, its own branch
@@ -203,9 +212,10 @@ Never add a cron or wakeup for it: one call in the existing check is enough.
 
 **Claude panes go side by side, not stacked.** A session reads down: its output, diffs
 and scrollback want height. So split `--right` (the default), never `--bottom`. cc-spawn
-decides the width itself: a split that would leave a pane under 90 columns opens a new tab
-instead and says so on stderr: four across on the big monitor, two on the laptop. Don't pick
-`--tab` or `--bottom` to second-guess it, and leave `--squeeze` (split anyway) to Jacob.
+picks the tab itself: yours if it has room, else the nearest tab of Claude panes that has,
+else a new one; three across on the big monitor, two on the laptop. Pass no placement flag
+to second-guess it, and leave `--new-tab` and `--squeeze` (split anyway) to Jacob.
+`wz reflow --fill` packs agents already scattered one to a tab.
 A `--shell` pane watching a log is the exception.
 
 **Choose `--effort` when you write the brief.** Effort is per session, so spawn time is

@@ -141,7 +141,7 @@ class Observation(unittest.TestCase):
             self.assertIn(marker,buf,buf[-500:])
 
         try:
-            until(b'Codex')
+            until(b'blue')
             with f.codex_session(13,'new-worker'):
                 f.hook('UserPromptSubmit',prompt='observe')
                 f.cmd('cc-roster','--digest')

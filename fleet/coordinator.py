@@ -13,6 +13,7 @@ import time
 import uuid
 
 from codex_fleet import (CC, ID, MAP, RECORDS, TRANSFERS, atomic, check, data,
+                         claude_registration, launch_note,
                          one, read, run, verify, registrations, sandbox, lock)
 
 NAME = re.compile('[a-z][a-z0-9_.-]{0,79}')
@@ -78,7 +79,8 @@ def peers(root, rows, ledger=None):
                 tags.append('ledger leader')
             entry = data(TRANSFERS/r[0])
             if entry:
-                tags.append(f"source frozen, transfer {entry['state']} to pane {entry.get('pane', '?')}")
+                tags.append(f"source frozen, transfer {entry['state']} to pane {entry.get('pane', '?')}"
+                            + launch_note(entry))
             if provider(r) == 'codex':
                 from diagnostics import describe, previous_settings
                 record = data(RECORDS/(r[0]+'.json'))
@@ -323,8 +325,7 @@ def dispatch(s, key, t, a, me, rows, save):
         t['pane'] = result[0]
         save()
         if dest == 'claude':
-            check(len(result) == 2 and ID.fullmatch(result[1]), 'check Claude registration')
-            t['sid'] = result[1]
+            t['sid'] = claude_registration(result, name)
         check(visible().get(result[0]) == s['workspace'], 'check spawned workspace')
     elif not a.adopt:
         run(*cmd)

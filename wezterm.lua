@@ -4455,7 +4455,7 @@ fleet_key({
 					if kind == "here" then
 						run_handover(win, here, "--new --right")
 					elseif kind == "tab" then
-						run_handover(win, here, "--new --tab")
+						run_handover(win, here, "--new --new-tab")
 					elseif kind == "in" then
 						run_handover(win, here, "--new --in " .. target)
 					elseif kind == "to" then

@@ -302,21 +302,34 @@ Two things that are not obvious and cost a while to find:
   build needs. The only thing added here is the repo check, which happens before the pane
   opens: claude refuses `--worktree` outside a repo and says so in a pane that has just
   scrolled and is not being read.
-- **a split never leaves a Claude pane under 90 columns** (`MIN_COLS`, wz's `REFLOW_MIN`).
-  Left to sessions, they kept splitting a half-width pane into quarters. A `--right`/
-  `--left` split whose halves would be narrower becomes a new tab, with a line on stderr:
-  four across on the 429-column monitor, two on the 211-column laptop. It was a third of
-  the tab until 2026-10-21, which held the big monitor to two. `--squeeze` overrides;
-  `--shell` and `--replace` (closed again at once) are exempt, and so is a cc-handover
-  `--new` beside its source, which closes and gives the width back: LEADER+H's "beside
-  this pane" kept landing on a new tab at the far end of the window.
+- **tabs fill before a new one opens**: three Claude panes across on the 429-column
+  monitor, two on the 211-column laptop (`MAX_ACROSS` 3, `MIN_COLS` 90; wz's `REFLOW_MAX`
+  and `REFLOW_MIN`). A floor alone cannot say that: four on the monitor are as wide as two
+  on the laptop. The rule used to look only at the pane being split, and sessions passed
+  `--tab` unasked, so six agents sat on five tabs of one window (2026-12-17). Now
+  `--right`, `--left`, `--tab` and `--workspace` all take this tab if it has room, else the
+  nearest tab of only Claude panes, else a new tab; a third pane evens the other two.
+  `--new-tab` (LEADER+H's "New tab") and `--squeeze` override; `--shell` and `--replace`
+  (closed again at once) are exempt, and so is a cc-handover `--new` beside its source,
+  which closes and gives the width back. Nothing repacks by itself when panes close or the
+  screen changes: `wz reflow --fill` does. Tests: `mux-mock/layout.sh`.
 - **WSL agent tabs open in the background** at the end of the destination window.
   This includes a narrow split that becomes a tab. A quiet Windows notification names
   the agent. LEADER+T goes to the latest notification. A direct spawn selects the tab,
   so cc-spawn creates a waiting shell in a temporary workspace and uses
   `move-pane-to-new-tab` to append it without taking focus. The agent only starts
   after a successful move. The picker and workspace saves ignore the temporary window.
-- **foreground tabs land right of the tab they came from**.
+- **No SSH session free (WSL).** Every pane is a session on one SSH connection, and sshd
+  at `MaxSessions` refuses the channel before any command is sent. Only that reply counts.
+  cc-spawn waits up to 60s (`CC_SPAWN_CAPACITY_WAIT=<seconds>`, 0 for none), one gated
+  attempt at a time, and stops early if its caller died or the transfer was cancelled or
+  held. stderr says `cc-spawn: ssh-session-refused waiting` once, then on expiry
+  `cc-spawn: ssh-session-refused nothing-started attempts=N` last, with exit 75 and empty
+  stdout. One attempt failing any other way makes the whole run exit 1. wezterm's own
+  error is never printed: it echoes the prompt and environment.
+- **a new tab lands right of the tab it came from**, not after the window's last, and
+  after any Claude-only tabs straight to its right: beside the spawner itself, a fourth
+  agent's tab sat in front of the full tab of the first three (2026-12-21).
   `wezterm cli` cannot move a tab, so cc-spawn queues `tabbeside` for the GUI's
   `MoveTab`. Only the workspace on screen has a GUI window: off screen, the move waits in
   `wezterm.GLOBAL.tab_beside` until that workspace is shown. `--workspace` is exempt.

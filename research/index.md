@@ -9,8 +9,8 @@ Each area page lists its questions, sources and every finding grouped by tag.
 
 | Area | Covers | Questions | Sources | Findings |
 | --- | --- | --- | --- | --- |
-| [astra](areas/astra.md) | GPT-6.3 Astra in WSL Codex | 1 | 10 | 25 |
-| [fleet](areas/fleet.md) | Continuity and shared ownership across Claude Code and Codex | 3 | 17 | 35 |
+| [astra](areas/astra.md) | GPT-6.3 Astra in WSL Codex | 1 | 18 | 54 |
+| [fleet](areas/fleet.md) | Continuity and shared ownership across Claude Code and Codex | 4 | 25 | 35 |
 
 ## Questions
 
@@ -27,9 +27,10 @@ Each area page lists its questions, sources and every finding grouped by tag.
 | open | soon | [How can Claude and Codex continue shared work with one coordinator?](questions/fleet-continuation.md): How can Claude and Codex continue shared work with one coordinator? | 5 strong, 3 moderate | 5 | 3 (growing) |  |
 | answered | soon | [Who should coordinate a mixed Claude and Codex team overnight?](questions/fleet-coordinator-choice.md): Who should coordinate a mixed Claude and Codex team overnight? | 2 moderate, 5 weak | 7 | 5 (growing) |  |
 | answered | soon | [How can Codex follow the same project conventions as Claude Code?](questions/fleet-instructions.md): How can Codex follow the same project conventions as Claude Code? | 4 strong, 1 moderate | 5 | 3 (growing) |  |
+| decided | now | [When should a long-running Claude session compact, hand over or carry on?](questions/handover-or-compact.md): When should a long-running Claude session compact, hand over or carry on? | 4 strong, 7 moderate, 1 contested | 8 | 4 (growing) |  |
 
 ## Health
 
-- 4 questions, 27 sources, 60 findings
+- 5 questions, 35 sources, 89 findings
 - Open leads: 5 (`josearch leads`)
 - Lint: 0 errors, 0 warnings (`josearch lint`)

@@ -87,18 +87,19 @@ pruned after 8 days.
   with no prompt_cache (a resume before its first call) keeps the last expires_at..hit_pct. Claude hands these to the
   statusLine and nowhere else: not the registry, and a transcript has tokens but not the
   window to divide by. Readers: cc-board, cc-fleet, cc-handover, wz, wezterm.lua, kev-mcp
-  stop-asks (field 1), cc-context-nag (fields 1-2: tokens = pct x window). Old files have
+  stop-asks (field 1), cc-context-nag (fields 1, 2, 12, 13 and 17). Old files have
   three fields. Fields 12 to 16, where present, are measured tokens, model ID,
   display deadline (0 for last idle or Claude), source, and Codex handover
   threshold in tokens. Field 17 is the measurement epoch, distinct
   from an update of Claude rate fields. Codex fields 18 and 19 are effort
   and reviewer. Unknown values are `-`. cc-board can also scrape the visible statusLine, which needs the pane on
   screen
-- **`cache/context-nag/<sid>`** one number, the last threshold (thousands of tokens) the
-  context nag told this session about, so each is said once. cc-context-nag only.
+- **`cache/context-nag/<sid>`** warning level and model/window/role/threshold
+  profile. cc-context-nag suppresses repeats within that profile.
   `<sid>.typed` epoch of Jacob's last prompt there (its `prompt` mode; 10 min = attended,
   hand over with `--keep`); 0 after a cc-spawn prompt (CC_SPAWN_PROMPT), which is not his.
-  Also read by cc-handover --keep, which closes the source 10 min after it
+  Also read by legacy cc-handover --keep, which closes the source 10 min after it.
+  Named coordinator transfers retain the source.
 - **`cache/rate-limits`** `epoch, 5h_pct, 5h_resets, 7d_pct, 7d_resets, spend`, for
   `~/.claude`'s login; **`rate-limits-<name>`** the same for each other account
   (cc-account), the statusLine picking by its `CLAUDE_CONFIG_DIR`. `rate-limits.<pid>` is a
@@ -276,9 +277,21 @@ Under the Codex fleet directory, `notes/<sid>` is the current note, `last/<sid>`
 the board line and `checkpoints/<sid>.md` the working checkpoint. A separate
 `.before.md` survives compaction. `briefs/<token>.md` and `transfers/<sid>`
 record a transfer and its receipt. The latter stores dispatch state, token,
-source identities and clocks, worktree and intended receiver. Writes use private
+source identities and clocks, worktree and intended receiver. `state` is
+`dispatching`, `pending`, `accepted`, `uncertain` or `refused` (nothing started).
+`launch` exists only for an SSH capacity refusal: `result` `ssh-session-refused`,
+`waiting`, and `started: false` once refused. Writes use private
 temporary files and replacement under a lock. These files can contain private
 project text and persist locally until removed. See docs/codex.md for recovery.
+
+`claude-stop/<sid>` holds a busy Claude leader's explicit request for one
+fresh successor, with the source roster row, launch options and creation
+time. The resident pane hook cancels it on other edges or consumes it by
+renaming to `<sid>.<hook-pid>` at clean Stop. The detached dispatcher removes
+that file, checks age and identity and uses the normal named reservation.
+The request grants no ownership. Coordinator reservations carry
+`coordinator: true` for receiver registration checks. See
+[self-handover](../../docs/notes/wezterm-self-handover.md).
 
 For a new Codex receiver, `inherited` holds the launch transfer token.
 The receiver's UUID record binds `claimPrompt` to a prompt timestamp until

@@ -145,7 +145,10 @@ while IFS=$'\x1f' read -r sid name status detail pane cwd pid seen started; do
 	if [[ -r $HOME/.codex/fleet/records/$sid.json ]]; then
 		key="topic_${sid//-/_}"
 		TITLE="Codex · ${!key:-$name}"
-		if ! $tsv && [[ -r $HOME/.claude/cache/context/$sid ]]; then
+		# spawned with --name: titled by it exactly, so TITLE matches as a Claude peer's does
+		if grep -qF '"named": true' "$HOME/.codex/fleet/records/$sid.json"; then
+			TITLE=$name
+		elif ! $tsv && [[ -r $HOME/.claude/cache/context/$sid ]]; then
 			IFS=$'\t' read -r pct _ _ _ _ _ _ _ _ _ _ _ _ until _ <"$HOME/.claude/cache/context/$sid"
 			if [[ $pct =~ ^[0-9]+$ ]] && { [[ ! $until =~ ^[1-9][0-9]*$ ]] || ((now <= until)); }; then
 				TITLE="$TITLE · $pct%"

@@ -4,8 +4,9 @@ import os
 import subprocess as sp
 import time
 
-from codex_fleet import (BIN, CACHE, CC, ID, LIVE, MAP, RECORDS, TRANSFERS, cold_at, data, read, owns_process,
-                         registrations, sandbox, valid, previous_settings, claim_pane)
+from codex_fleet import (BIN, CACHE, CC, ID, LIVE, MAP, RECORDS, TRANSFERS, cold_at, data,
+                         launch_note, read, owns_process, registrations, sandbox, valid,
+                         previous_settings, claim_pane)
 from context_budget import visible
 
 
@@ -50,7 +51,8 @@ def transfer_labels():
             entry = data(path)
             state = entry['state']
             pane = entry.get('pane','?')
-            labels[path.name] = f'source frozen, transfer {state} to pane {pane}'
+            labels[path.name] = (f'source frozen, transfer {state} to pane {pane}'
+                                 + launch_note(entry))
             receiver = entry.get('receiver') or ''
             if state in ('pending', 'uncertain') and ID.fullmatch(receiver):
                 label = ('awaiting handover acceptance' if state == 'pending'

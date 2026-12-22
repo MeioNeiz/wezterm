@@ -371,8 +371,12 @@ if [[ $ctx_used =~ ^[0-9]+$ ]]; then
 	# By tokens, at hooks/cc-context-nag.sh's thresholds: hand over soon, then now
 	ctx_k=0
 	[[ $ctx_tokens =~ ^[0-9]+$ ]] && ctx_k=$((ctx_tokens / 1000))
-	((ctx_k >= 200)) && context_colour=$RED
-	((ctx_k >= 80 && ctx_k < 200)) && context_colour=$YELLOW
+	ctx_warn=80 ctx_red=200
+	# Auto-compact on: yellow is compaction near, red is compaction that did not run
+	grep -Eq '"autoCompactEnabled": *true' "$HOME/.claude/settings.json" 2>/dev/null &&
+		ctx_warn=330 ctx_red=410
+	((ctx_k >= ctx_red)) && context_colour=$RED
+	((ctx_k >= ctx_warn && ctx_k < ctx_red)) && context_colour=$YELLOW
 fi
 
 # Catches a /model or /effort left behind in one pane. The parenthetical is the

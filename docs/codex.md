@@ -258,6 +258,14 @@ claim time. The saved pane number remains historical until acceptance.
 
 ### Reconciliation
 
+`refused` means sshd had no session free on every attempt, so no successor started.
+The source stays frozen. Close panes, run `cc-codex cancel TOKEN` from a normal shell
+and hand over again. A watchdog keys on `state` `refused` with `launch.started` false,
+never on the error text. While cc-spawn still waits the state is `dispatching` with
+`launch.waiting` true and the transfer lock is held: `coord dispatch`, `resolve`,
+`takeover`, `accept` and `cancel` block, `guard`, `status` and the roster do not.
+A waiting record nobody holds the lock for is a crash. Inspect it as below.
+
 A reservation precedes dispatch. `pending` awaits a claim. `dispatching` after a
 crash or `uncertain` after a delivery error requires inspection. Check the
 recorded pane, brief, roster and any changes. If no receiver took ownership,

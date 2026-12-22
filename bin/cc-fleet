@@ -30,7 +30,10 @@ readonly PANE_STATE="$HOME/.claude/wezterm-state"
 readonly PANE_READ="$HOME/.claude/cache/pane-read"
 # Thousands of tokens used, not %: past WARN handing a session over is overdue, past FULL
 # badly (hooks/cc-context-nag.sh FIRM and HARD; its SOFT 80k would flag nearly every row)
-readonly CTX_WARN=200
+CTX_WARN=200
+# Auto-compact on (400k window): near full is compaction close or overdue
+grep -Eq '"autoCompactEnabled": *true' "$HOME/.claude/settings.json" 2>/dev/null && CTX_WARN=330
+readonly CTX_WARN
 readonly CTX_FULL=250
 # The prompt cache's life, from statusUpdatedAt, when the statusLine has not recorded the
 # real expiry (it drops to 5m in overage). Must match cc-board and wezterm.lua.
@@ -875,7 +878,11 @@ if [[ $mode == brief ]]; then
 	orphans=$(ownerless_servers)
 	[[ -n $orphans ]] && printf 'servers no session or pane owns (kill <pid>):\n%s\n' "$orphans"
 	if [[ -n $full ]]; then
-		printf 'near full (cc-handover --new):\n'
+		if grep -Eq '"autoCompactEnabled": *true' "$HOME/.claude/settings.json" 2>/dev/null; then
+			printf 'near full (auto-compact is due; past 410k it did not run, cc-handover --new):\n'
+		else
+			printf 'near full (cc-handover --new):\n'
+		fi
 		# Two leading spaces make the name field 3 and the percentage field 4.
 		printf '%s' "$full" | sort -t' ' -k4,4nr
 	fi

@@ -17,8 +17,11 @@ readonly CLEAN_ENV=(env -u CODEX_THREAD_ID -u CC_CODEX_NAME -u CC_FLEET_TRANSFER
 	-u CLAUDE_CODE_MESSAGING_TOKEN -u CLAUDE_CODE_EXECPATH
 	-u CLAUDE_PID -u CLAUDE_EFFORT -u AI_AGENT -u CC_SPAWN_PROMPT
 	TERM_PROGRAM=kitty FORCE_HYPERLINK=1)
-# Narrowest a Claude pane split beside another may be; wz's REFLOW_MIN is the same number
-readonly MIN_COLS=90
+# A tab's Claude panes side by side: at most MAX_ACROSS, none under MIN_COLS. Both, since a
+# floor alone cannot say three on the big monitor (429: 106 each at four) and two on the
+# laptop (211: 105 each). wz's REFLOW_MAX and REFLOW_MIN are the same numbers
+readonly MIN_COLS=90 MAX_ACROSS=3
+readonly BOARD_TITLE="▤ board"
 
 usage() {
 	cat <<'USAGE'
@@ -29,16 +32,20 @@ cc-spawn - start a Claude session in a new pane, with a task
 
   --cwd <dir>        where it runs (default: this pane's directory)
   --from <target>    the pane to split from (default: this one)
-  --right | --left | --top | --bottom     split (default: right). A Claude split
-                     --right or --left that would leave a pane under 90 columns opens a
-                     new tab instead: four across on the big monitor, two on the laptop
-  --squeeze          split anyway
-  --tab | --window   a new tab right of this one, or a new window in this pane's
-                     workspace (outside wezterm: --workspace, never "default"). A
-                     workspace has one window: one it already has gets a tab instead
+  --right | --left | --top | --bottom     split (default: right). A Claude session
+                     --right or --left fills tabs before opening one: this tab if it has
+                     room, else the nearest tab of only Claude panes that has, else a new
+                     tab. Room is three across on the big monitor, two on the laptop
+  --squeeze          split that very pane, room or not
+  --tab              the same filling for a Claude session; a new tab for --shell.
                      WSL agent tabs open at the end without taking focus and notify you
-  --workspace <name> a new tab in that workspace's window; a new window only when the
-                     workspace has none, so it is made if it does not exist
+  --new-tab          always a new tab, right of this one
+  --window           a new window in this pane's workspace (outside wezterm:
+                     --workspace, never "default"). A workspace has one window: one it
+                     already has gets a tab instead
+  --workspace <name> in that workspace's window, filling its tabs the same way; a new
+                     window only when the workspace has none, so it is made if it does
+                     not exist
   --workspace auto   the workspace of --cwd's repo: one named after the folder, else the
                      one with most panes in it, else a new one named after the folder.
                      Resolving to this pane's own workspace splits beside it as usual
@@ -82,7 +89,7 @@ whole point: without it the new session inherits CLAUDE_CODE_CHILD_SESSION and s
 transcript.
 
   cc-spawn --cwd ~/work/api 'read src/auth.ts and list every path that skips the guard'
-  cc-spawn --tab --cwd ~/work/api 'run the failing test and tell me why it fails'
+  cc-spawn --cwd ~/work/api 'run the failing test and tell me why it fails'
   cc-spawn --worktree=auth-guard 'fix the guard in src/auth.ts'
 
 Worktrees are opt-in on purpose. Several sessions in one checkout is the normal way of
@@ -128,6 +135,58 @@ repo_workspace() {
 		| "\(.ws)\t\(.n)"' <<<"$listing" 2>/dev/null
 }
 
+# room_for <side> <pane> <window>: "split <pane to split> <nudge>", else "tab <anchor>".
+# <window> wins over <pane>'s. Other tabs count only when every pane runs a Claude, read
+# from the tty: cc-roster lists a session seconds after its spawn, and three spawned in one
+# command would each open a tab. <nudge> is how far left to move a pair's divider first, so
+# that halving the outer pane leaves three even ones. <anchor> is a pane of the last tab in
+# the run of Claude-only tabs right of this one: the new tab goes after it, else a fourth
+# agent lands between the spawner and the full tab of the first three
+room_for() {
+	local ttys
+	ttys=$(ps -axo tty=,comm= | awk '$2 ~ /(^|\/)(claude|codex)$/ { print $1 }' | tr '\n' ' ')
+	wzcli list --format json 2>/dev/null | jq -r --arg side "$1" --arg p "$2" --arg w "$3" \
+		--arg ttys "$ttys" --arg board "$BOARD_TITLE" --argjson min "$MIN_COLS" \
+		--argjson max "$MAX_ACROSS" '
+		. as $all
+		| ($ttys | split(" ")) as $claude
+		| (if $p == "" then null else map(select(.pane_id == ($p | tonumber)))[0] end) as $me
+		| (if $w == "" then $me.window_id else ($w | tonumber) end) as $win
+		| (if $me.window_id == $win then $me.tab_id else null end) as $own
+		| [map(select(.window_id == $win).tab_id) | reduce .[] as $t ([];
+			if any(.[]; . == $t) then . else . + [$t] end) | to_entries[]] as $tabs
+		| (first($tabs[] | select(.value == $own) | .key) // 0) as $at
+		| [$tabs[] | . as $tab
+			| [$all[] | select(.tab_id == $tab.value)] | sort_by(.left_col)
+			| {panes: ., own: ($tab.value == $own), far: ($tab.key - $at | fabs),
+				width: (map(.left_col + .size.cols) | max),
+				row: (all(.top_row == 0) and (any(.is_zoomed) | not)
+					and (any(.title == $board or .tab_title == $board) | not)),
+				claude: all((.tty_name // "" | ltrimstr("/dev/")) as $t
+					| any($claude[]; . == $t))}
+			| .fits = ([$max, ((.width + 1) / ($min + 1) | floor)] | min)] as $t
+		| [$t[] | select(.own)][0] as $mine
+		| if $mine and ($mine.row | not) then
+			# laid out by hand: only the pane itself, while its own row has room
+			([$mine.panes[] | select(.top_row == $me.top_row)] | length) as $n
+			| if $n < $mine.fits and ($me.size.cols - 1) / 2 >= $min
+				then "split \($me.pane_id) 0" else empty end
+		else empty end,
+		([$t[] | select(.row and (.panes | length) < .fits and (.own or .claude))]
+			| sort_by([(.own | not), .far]) | .[0] // empty
+			| .width as $width | .panes as $ps
+			| (if $side == "--left" then $ps[0] else $ps[-1] end) as $host
+			| ((($width - 2) / 3) | floor) as $third
+			| (if $ps | length != 2 then 0
+				elif $side == "--left" then $ps[0].size.cols - ($width - 1 - $third)
+				else $ps[0].size.cols - $third end) as $nudge
+			| "split \($host.pane_id) \($nudge)"),
+		(if $own == null then "tab \($p)" else
+			(first(range($at + 1; $t | length) | select($t[.].claude | not)) // ($t | length))
+			| if . - 1 > $at then "tab \($t[. - 1].panes[0].pane_id)" else "tab \($p)" end
+		end)' 2>/dev/null | head -1
+}
+
 cwd=""
 from=""
 where="--right"
@@ -151,6 +210,7 @@ print_sid=false
 name=""
 workspace=""
 squeeze=false
+new_tab=false
 while (($#)); do
 	case $1 in
 	--cwd) shift; cwd=${1:-}; [[ -n $cwd ]] || die "--cwd needs a directory" ;;
@@ -159,6 +219,7 @@ while (($#)); do
 	--down) where="--bottom" ;;
 	--up) where="--top" ;;
 	--tab) where="tab" ;;
+	--new-tab) where="tab"; new_tab=true ;;
 	--window) where="window" ;;
 	--workspace) shift; workspace=${1:-}; where="window"
 		[[ -n $workspace ]] || die "--workspace needs a name" ;;
@@ -257,17 +318,11 @@ fi
 if $codex && [[ -z $cwd && -n $resume$fork && -r $HOME/.codex/fleet/records/$resume$fork.json ]]; then
 	cwd=$(jq -er .cwd "$HOME/.codex/fleet/records/$resume$fork.json") || die "missing worktree"
 fi
-split_x=false
-case $where in
---right | --left) $shell || [[ -n $replace ]] || $squeeze || split_x=true ;;
-esac
 listing=""
-if [[ -n $pane ]] && { [[ -z $cwd ]] || $split_x; }; then
-	listing=$(wzcli list --format json 2>/dev/null)
-fi
 
 if [[ -z $cwd ]]; then
-	if [[ -n $listing ]]; then
+	if [[ -n $pane ]]; then
+		listing=$(wzcli list --format json 2>/dev/null)
 		cwd=$(jq -r --arg p "$pane" '.[] | select(.pane_id == ($p | tonumber))
 			| .cwd // "" | sub("^file://[^/]*"; "")' <<<"$listing" 2>/dev/null | head -1)
 		# a URL path: Program%20Files; every literal % arrives as %25
@@ -298,23 +353,7 @@ if [[ $workspace == auto ]]; then
 	fi
 	if [[ -n $own && $workspace == "$own" ]]; then
 		workspace=""
-		where="--right"
-		split_x=false
-		$shell || $squeeze || split_x=true
-		[[ -n $listing ]] || listing=$(wzcli list --format json 2>/dev/null)
-	fi
-fi
-
-# A split halves the pane, less a column for the divider. A floor in columns, not a share
-# of the tab: the big monitor (429) fits four across, the laptop (211) two.
-# Not for --replace: its split is closed again at once
-if $split_x && [[ -n $listing ]]; then
-	cols=$(jq -r --arg p "$pane" '.[] | select(.pane_id == ($p | tonumber)) | .size.cols' \
-		<<<"$listing" 2>/dev/null)
-	if [[ $cols =~ ^[0-9]+$ ]] && (((cols - 1) / 2 < MIN_COLS)); then
-		echo "cc-spawn: a split of pane $pane ($cols columns) would leave under $MIN_COLS" \
-			"each; a new tab instead (--squeeze splits anyway)" >&2
-		where="tab"
+		$new_tab && where="tab" || where="--right"
 	fi
 fi
 
@@ -395,6 +434,8 @@ fi
 if $codex; then
 	cmd=(env -u CLAUDE_CONFIG_DIR "${CLEAN_ENV[@]:1}")
 	cmd+=("CC_CODEX_NAME=$name" "CC_FLEET_TRANSFER=$transfer")
+	# the spawner hears when the task's turn ends, as notify_when_idle tells a Claude peer
+	cmd+=("CC_CODEX_PARENT=${CLAUDE_CODE_SESSION_ID:-${CODEX_THREAD_ID:-}}")
 	# the guidance arm of an A/B trial (docs/notes/ab/); the hook keeps it in the record
 	[[ -n ${CC_CODEX_GUIDANCE:-} ]] && cmd+=("CC_CODEX_GUIDANCE=$CC_CODEX_GUIDANCE")
 	if [[ -n $name ]]; then
@@ -501,6 +542,7 @@ fi
 # map) then sent the rest there. So it is asked again with longer, and never guessed.
 # Of two windows already there: the caller's, else the one with most panes
 tab_at=(--pane-id "$pane")
+ws_window=""
 if [[ -n $window_ws ]]; then
 	ws_list=$(wzcli list --format json 2>/dev/null)
 	[[ -n $ws_list ]] || ws_list=$(WZCLI_TIMEOUT=20 wzcli list --format json 2>/dev/null)
@@ -516,8 +558,40 @@ if [[ -n $window_ws ]]; then
 	fi
 fi
 
+# --replace is exempt: its split is closed again at once
+host=$pane
+nudge=0
+anchor=$pane
+fill=true
+$shell || $squeeze || $new_tab || [[ -n $replace ]] && fill=false
+case $where in
+--right | --left) ;;
+# WSL transfers count on --tab being a fresh background tab
+tab) $wsl_agent && fill=false ;;
+*) fill=false ;;
+esac
+if $fill; then
+	side=$where
+	[[ $side == tab ]] && side="--right"
+	kind=""
+	read -r kind host nudge < <(room_for "$side" "$pane" "${ws_window:-}")
+	if [[ $kind == split && -n $host ]]; then
+		where=$side
+	else
+		[[ $kind == tab && $host =~ ^[0-9]+$ ]] && anchor=$host
+		host=$pane
+		[[ $where == tab ]] || echo "cc-spawn: no tab here has room for another pane of" \
+			"$MIN_COLS columns, $MAX_ACROSS across at most; a new tab (--squeeze splits" \
+			"anyway)" >&2
+		where="tab"
+	fi
+fi
+
 if $dry; then
-	printf 'would spawn %s%s in %s%s\n' "$where" "${window_ws:+ in workspace $window_ws}" "$cwd" "${replace:+, closing pane $pane}"
+	at=""
+	case $where in --*) at=" of pane $host" ;; tab) at=" beside the tab of pane $anchor" ;; esac
+	printf 'would spawn %s%s%s in %s%s\n' "$where" "$at" \
+		"${window_ws:+ in workspace $window_ws}" "$cwd" "${replace:+, closing pane $pane}"
 	if $codex; then
 		mode=""
 		[[ -f $HOME/.config/wezterm/codex-full-access ]] && mode=" --yolo"
@@ -549,9 +623,20 @@ fi
 # into that window appends a tab without selecting it, even if the user changed
 # tabs during launch. Never activate a tab to reposition it afterwards.
 if $wsl_agent && [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
-	[[ -n $listing ]] || listing=$(wzcli list --format json) || die "cannot locate pane $pane"
+	# A slow GUI can miss the first five-second list deadline. Only repeat
+	# the read, before creating any gate or opening a pane. Discard partial
+	# output on failure and never guess a window for a missing source.
+	if [[ -z $listing ]]; then
+		listing=$(wzcli list --format json 2>/dev/null) || listing=""
+		if [[ -z $listing ]]; then
+			listing=$(WZCLI_TIMEOUT=20 wzcli list --format json 2>/dev/null) || {
+				(($? == 124)) && die "anchor window lookup timed out"
+				die "anchor window lookup failed"
+			}
+		fi
+	fi
 	ws_window=$(jq -er --arg p "$pane" '.[] | select((.pane_id | tostring) == $p)
-		| .window_id' <<<"$listing")
+		| .window_id' <<<"$listing" 2>/dev/null) || die "cannot locate the window for pane $pane"
 	[[ $ws_window =~ ^[0-9]+$ ]] || die "cannot locate the window for pane $pane"
 fi
 
@@ -565,24 +650,46 @@ gate_dir=""
 gate_drop() {
 	[[ -n $gate_dir ]] || return 0
 	timeout 1 /bin/sh -c ': >"$0"' "$gate_dir/start" 2>/dev/null
-	rm -f "$gate_dir/start"
+	rm -f "$gate_dir/start" "$gate_dir/err" "$gate_dir/sending"
 	rmdir "$gate_dir" 2>/dev/null
 	gate_dir=""
 }
-gated_open() { # $1: tab, window or split. Sets opened
+# sshd at MaxSessions refuses the channel before any command is sent, so nothing ran.
+# wezterm.exe's error is one line: the reply, quoted, ending in the cause. A failed spawn
+# puts our argv and environment, the prompt too, in front of that cause with its quotes
+# escaped, so the closing quote is what makes the text wezterm's own. Any line besides it
+# and the wrapper's warnings: not a refusal. The contents are never printed
+session_refused() { # $1: exit status, $2: stdout, $3: stderr file
+	[[ $1 == 1 && -z $2 ]] || return 1
+	LC_ALL=C awk '
+		{ sub(/\r$/, "") }
+		$0 == "" || /^wezterm: / { next }
+		/^([0-9:.]+ +)?ERROR +wezterm +> unexpected response Ok\(ErrorResponse\(ErrorResponse [{] reason: "Error: (Spawning in domain .*: spawn: )?request ssh pty: RequestDenied: Channel opening failure: channel [0-9]+ error \(2\) open failed" [}]\)\); terminating$/ { hit++; next }
+		{ other = 1 }
+		END { exit !(hit == 1 && !other) }' "$3" 2>/dev/null
+}
+# Sets opened, and on failure why: refused (nothing ran), failed (the gate holds whatever
+# opened, so a retry is safe), sent (the agent may have been let go: never retry)
+gated_open() { # $1: tab, window or split
 	opened=""
+	why=failed
 	gate_dir=$(mktemp -d "$HOME/.claude/.spawn.XXXXXXXXXX") || return 1
 	mkfifo "$gate_dir/start" || return 1
-	local id gated=(/bin/sh -c 'if [ "$(timeout 15 cat "$0")" = start ]; then exec "$@"; fi'
+	local id rc gated=(/bin/sh -c 'if [ "$(timeout 15 cat "$0")" = start ]; then exec "$@"; fi'
 		"$gate_dir/start" "${cmd[@]}")
 	case $1 in
 	tab) id=$(wzcli spawn --new-window --workspace "__cc_spawn_${gate_dir##*.}" \
-		--cwd "$cwd" -- "${gated[@]}") ;;
+		--cwd "$cwd" -- "${gated[@]}" 2>"$gate_dir/err") ;;
 	window) id=$(wzcli spawn --new-window --workspace "$window_ws" --cwd "$cwd" \
-		-- "${gated[@]}") ;;
-	*) id=$(wzcli split-pane --pane-id "$pane" "$where" --cwd "$cwd" -- "${gated[@]}") ;;
+		-- "${gated[@]}" 2>"$gate_dir/err") ;;
+	*) id=$(wzcli split-pane --pane-id "$host" "$where" --cwd "$cwd" -- "${gated[@]}" \
+		2>"$gate_dir/err") ;;
 	esac
-	[[ $id =~ ^[0-9]+$ ]] || return 1
+	rc=$?
+	if [[ ! $id =~ ^[0-9]+$ ]]; then
+		session_refused "$rc" "$id" "$gate_dir/err" && why=refused
+		return 1
+	fi
 	# A move that lands after its deadline and then again leaves the pane in the same window
 	if [[ $1 == tab ]] &&
 		! wzcli move-pane-to-new-tab --pane-id "$id" --window-id "$ws_window" >/dev/null &&
@@ -590,40 +697,97 @@ gated_open() { # $1: tab, window or split. Sets opened
 			--window-id "$ws_window" >/dev/null; then
 		return 1
 	fi
-	# The pane's sh may still be on its way up through the SSH domain
-	timeout 15 /bin/sh -c 'echo start >"$0"' "$gate_dir/start" || return 1
-	rm -f "$gate_dir/start"
+	# The pane's sh may still be on its way up through the SSH domain. "sending" exists
+	# from the moment it has the FIFO: a deadline after that says nothing about delivery
+	if ! timeout 15 /bin/sh -c 'exec 3>"$0" && : >"$1" && echo start >&3' \
+		"$gate_dir/start" "$gate_dir/sending"; then
+		[[ -e $gate_dir/sending ]] && why=sent
+		return 1
+	fi
+	rm -f "$gate_dir/start" "$gate_dir/err" "$gate_dir/sending"
 	rmdir "$gate_dir"
 	gate_dir=""
 	opened=$id
 }
 retry_deadline=${WZCLI_TIMEOUT:-5}
 [[ $retry_deadline =~ ^[0-9]+$ ]] && ((retry_deadline >= 20)) || retry_deadline=20
+capacity_wait=${CC_SPAWN_CAPACITY_WAIT:-60}
+[[ $capacity_wait =~ ^[0-9]{1,4}$ ]] || capacity_wait=60
+capacity_wait=$((10#$capacity_wait))
+# Still wanted after a wait? A caller that was killed may have been replaced by another,
+# and a reservation may have been cancelled or its source held
+still_wanted() {
+	[[ $(ps -o ppid= -p $$ | tr -d ' ') == "$PPID" ]] || return 1
+	[[ -z $transfer ]] || "$HOME/.claude/bin/cc-codex" check-launch "$transfer" >/dev/null 2>&1
+}
+# One attempt at a time, each behind a gate of its own, until one starts the agent. A
+# refusal is waited out; anything else gets one retry and is never reported as a refusal
 gated_launch() {
 	trap gate_drop EXIT
-	gated_open "$1" && printf '%s\n' "$opened" && return 0
-	gate_drop
-	echo "cc-spawn: wezterm did not open the pane in ${WZCLI_TIMEOUT:-5}s; trying once more" \
-		"with ${retry_deadline}s (a late first pane exits without starting)" >&2
-	sleep 1
-	export WZCLI_TIMEOUT=$retry_deadline
-	gated_open "$1" && printf '%s\n' "$opened"
+	local attempts=0 ambiguous=false waiting=false began=0 delay=5 left
+	while :; do
+		attempts=$((attempts + 1))
+		gated_open "$1" && printf '%s\n' "$opened" && return 0
+		gate_drop
+		case $why in
+		sent) return 3 ;;
+		refused)
+			$waiting || {
+				waiting=true
+				began=$SECONDS
+				((capacity_wait)) && echo "cc-spawn: ssh-session-refused waiting" >&2
+			}
+			left=$((capacity_wait - (SECONDS - began)))
+			((left > 0)) || break
+			((delay < left)) || delay=$left
+			sleep "$delay"
+			((delay >= 15)) || delay=$((delay + 5))
+			still_wanted || break
+			;;
+		*)
+			$ambiguous && return 1
+			ambiguous=true
+			echo "cc-spawn: wezterm did not open the pane in ${WZCLI_TIMEOUT:-5}s; trying" \
+				"once more with ${retry_deadline}s (a late first pane exits without" \
+				"starting)" >&2
+			sleep 1
+			export WZCLI_TIMEOUT=$retry_deadline
+			;;
+		esac
+	done
+	$ambiguous && return 1
+	echo "cc-spawn: ssh-session-refused nothing-started attempts=$attempts" >&2
+	return 75
 }
 
 if [[ -n $resume$fork ]]; then
 	"$HOME/.claude/bin/cc-codex" native "$provider" "$resume$fork" "$action" || exit 1
 fi
+case $where in
+tab | window) ;;
+*)
+	# two panes have one divider, so it moves whichever of them is active
+	if ((nudge > 1)); then
+		wzcli adjust-pane-size --pane-id "$host" --amount "$nudge" Left
+	elif ((nudge < -1)); then
+		wzcli adjust-pane-size --pane-id "$host" --amount "${nudge#-}" Right
+	fi
+	;;
+esac
 if $wsl_agent; then
 	form="split"
 	[[ $where == tab || $where == window ]] && form=$where
-	new=$(gated_launch "$form") ||
-		die "wezterm did not open a pane, twice; nothing started (retry when it answers)"
+	new=$(gated_launch "$form") || case $? in
+	75) exit 75 ;; # its own last line says so: format in docs/tools.md
+	3) die "launch handshake interrupted; the agent may have started, check before retrying" ;;
+	*) die "wezterm did not open a pane, twice; nothing started (retry when it answers)" ;;
+	esac
 else
 	case $where in
 	tab) new=$(wzcli spawn "${tab_at[@]}" --cwd "$cwd" -- "${cmd[@]}") ;;
 	window) new=$(wzcli spawn --new-window --workspace "$window_ws" --cwd "$cwd" \
 		-- "${cmd[@]}") ;;
-	*) new=$(wzcli split-pane --pane-id "$pane" "$where" --cwd "$cwd" -- "${cmd[@]}") ;;
+	*) new=$(wzcli split-pane --pane-id "$host" "$where" --cwd "$cwd" -- "${cmd[@]}") ;;
 	esac
 fi
 
@@ -638,7 +802,7 @@ elif [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
 	actions="$HOME/.claude/fleet/actions.d"
 	mkdir -p "$actions" 2>/dev/null
 	tmp="${actions%/*}/.action.$$.$RANDOM"
-	printf 'tabbeside\t%s\t%s\n' "$new" "$pane" >"$tmp" &&
+	printf 'tabbeside\t%s\t%s\n' "$new" "$anchor" >"$tmp" &&
 		mv -f "$tmp" "$actions/$(date +%s)-$$-$RANDOM" || rm -f "$tmp"
 fi
 if $print_sid && [[ -n $sid ]]; then

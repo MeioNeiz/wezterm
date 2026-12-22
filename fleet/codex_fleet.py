@@ -85,7 +85,17 @@ def same_directory(a, b):
 
 
 def run(*args):
-    return sp.check_output([BIN / args[0], *args[1:]], text=True, stdin=sp.DEVNULL).strip()
+    cmd = [BIN / args[0], *args[1:]]
+    try:
+        return sp.check_output(cmd, text=True, stdin=sp.DEVNULL).strip()
+    except sp.CalledProcessError:
+        # Pane discovery and the coordinator workspace check share this exact
+        # read. Only wzcli bounds its CLI process group, so extend its deadline
+        # for one fresh read. Never replay a send, spawn or other command.
+        if args != ('wzcli', 'list', '--format', 'json'):
+            raise
+        return sp.check_output(cmd, text=True, stdin=sp.DEVNULL,
+                               env={**os.environ, 'WZCLI_TIMEOUT': '20'}).strip()
 
 
 def notify(r, msg):
@@ -94,7 +104,39 @@ def notify(r, msg):
              stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True)
 
 
+DARWIN = sys.platform == 'darwin'
+if DARWIN:
+    import ctypes
+
+    class _BSDInfo(ctypes.Structure):  # struct proc_bsdinfo, sys/proc_info.h
+        _fields_ = [(n, ctypes.c_uint32) for n in (
+            'flags', 'status', 'xstatus', 'pid', 'ppid', 'uid', 'gid', 'ruid', 'rgid',
+            'svuid', 'svgid', 'rfu')] + [
+            ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32)] + [
+            (n, ctypes.c_uint32) for n in ('nfiles', 'pgid', 'pjobc', 'tdev', 'tpgid')] + [
+            ('nice', ctypes.c_int32), ('start_sec', ctypes.c_uint64), ('start_usec', ctypes.c_uint64)]
+
+    _LIBPROC = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+
+
 def process(pid):
+    """comm, parent, foreground and start, an opaque birth stamp for pid reuse.
+    Darwin adds exe and epoch. libproc, not ps: ps is setuid, and Codex's Seatbelt
+    sandbox refuses to exec one, which left every record unverifiable inside it"""
+    if DARWIN:
+        try:
+            pid = int(pid)
+        except ValueError:
+            return None
+        b = _BSDInfo()
+        if _LIBPROC.proc_pidinfo(pid, 3, ctypes.c_uint64(0), ctypes.byref(b),
+                                 ctypes.sizeof(b)) != ctypes.sizeof(b):  # PROC_PIDTBSDINFO
+            return None
+        path = ctypes.create_string_buffer(4096)
+        _LIBPROC.proc_pidpath(pid, path, 4096)
+        return dict(comm=b.comm.decode(errors='replace'), exe=os.fsdecode(path.value),
+                    parent=b.ppid, foreground=b.tdev != 0xffffffff and b.pgid == b.tpgid,
+                    start=f'{b.start_sec}.{b.start_usec:06d}', epoch=b.start_sec)
     # Fields 3 onwards. Compare pgrp with tpgid. A detached nested CLI has no tty.
     raw = read(Path('/proc') / str(pid) / 'stat')
     if not raw:
@@ -102,6 +144,24 @@ def process(pid):
     a = raw.rsplit(')', 1)[1].split()
     return dict(comm=raw.split('(', 1)[1].rsplit(')', 1)[0], parent=int(a[1]),
                 foreground=a[4] != '0' and a[2] == a[5], start=a[19])
+
+
+def all_pids():
+    """cc-roster's live pids where ps is refused: Seatbelt will not exec a setuid binary"""
+    if not DARWIN:
+        return [int(d.name) for d in Path('/proc').iterdir() if d.name.isdigit()]
+    n = _LIBPROC.proc_listallpids(None, 0) + 64
+    buf = (ctypes.c_int * n)()
+    got = _LIBPROC.proc_listallpids(buf, ctypes.sizeof(buf))
+    return [pid for pid in buf[:max(got, 0)] if pid > 0]
+
+
+def runs_claude(pid, p):
+    """Claude's native build runs as its version number under versions/."""
+    if p['comm'].startswith('claude'):
+        return True
+    exe = Path(p['exe']) if DARWIN else Path(f'/proc/{pid}/exe').resolve()
+    return exe.parent == HOME/'.local/share/claude/versions'
 
 
 def owner():
@@ -119,6 +179,7 @@ def owner():
 
 
 def sandbox():
+    # A pid namespace whose init is codex. Seatbelt on macOS hides no processes from libproc
     return bool(os.getenv('CODEX_THREAD_ID') and read(Path('/proc/1/comm')) == 'codex')
 
 
@@ -138,13 +199,16 @@ def claude_process(r):
     p = process(pid)
     if not p:
         return False
-    if not (p['comm'].startswith('claude') or
-            Path(f'/proc/{pid}/exe').resolve().parent == HOME/'.local/share/claude/versions'):
+    if not runs_claude(pid, p):
         return False
     started = (r.get('startedAt') or 0)/1000
     if started > 1000000000:
-        age = float(read(Path('/proc/uptime')).split()[0]) - int(p['start'])/os.sysconf('SC_CLK_TCK')
-        if time.time() - age > started + 5:
+        if DARWIN:
+            born = p['epoch']
+        else:
+            age = float(read(Path('/proc/uptime')).split()[0]) - int(p['start'])/os.sysconf('SC_CLK_TCK')
+            born = time.time() - age
+        if born > started + 5:
             return False
     return True
 
@@ -475,7 +539,8 @@ def checkpoint(r, reason):
 
 def can_transfer(r):
     owner = budget_policy.role(r['cwd'], r['sessionId'])
-    if owner == 'unknown' or owner != r.get('role'):
+    if (owner == 'unknown' or owner != r.get('role')
+            or (CC/'fleet/hold'/r['sessionId']).exists()):
         return False
     # A successor must accept, start low and do substantial new work first.
     if not r.get('inherited'):
@@ -520,12 +585,21 @@ def budget(r, event):
         r['armed'] = False
     if r.get('warningProfile') != [model, window, soft, firm, hard]:
         r.update(warned=0, armed=False, warningProfile=[model, window, soft, firm, hard])
-    if not level or level <= r.get('warned', 0) or event != 'PostToolUse':
+    if not level or event != 'PostToolUse':
         return ''
+    # A warning during the inherited cooldown could not offer a transfer.
+    # Offer once on eligibility, without rearming on every subsequent prompt.
+    repeat = level <= r.get('warned', 0)
+    if repeat and not r.get('offerDeferred'):
+        return ''
+    eligible = level >= 2 and not (TRANSFERS/sid).exists() and can_transfer(r)
+    if repeat and not eligible:
+        return ''
+    r['offerDeferred'] = bool(level >= 2 and r.get('inherited') and not eligible)
     r['warned'] = level
     prefix = 'Urgent checkpoint. ' if level == 3 else ''
     msg = prefix + f'Context {pct}% ({used}/{window}). Save decisions, changes, tests and next steps with cc-codex note.'
-    if level >= 2 and can_transfer(r) and not (TRANSFERS / sid).exists():
+    if eligible:
         r['armed'] = True
         msg += (' For routine context pressure, checkpoint and use native compaction here. '
                 'Only for an explicitly authorised transfer to a receiver able to accept, '
@@ -560,6 +634,18 @@ def publish(r, event):
     atomic(STATE / pane, f"{state}\t{int(time.time())}\t{detail}\t{sid}\n")
     if event == 'SessionEnd':
         (MAP / pane).unlink(missing_ok=True)
+
+
+def tell_asker(r):
+    """Once per asked turn, detached: wz send checks the receiver (hold, cold, identity)"""
+    from topics import label
+    reply = label(r.get('last', ''), 400)
+    kind = 'finished with a question' if r.get('last', '').rstrip().endswith('?') else 'finished'
+    text = f"{kind}: {reply}" if reply else kind
+    sp.Popen([BIN / 'wz', 'send', r['askedBy'], text], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+             stderr=sp.DEVNULL, start_new_session=True,
+             env={**os.environ, 'WEZTERM_PANE': r['pane'], 'CODEX_THREAD_ID': r['sessionId']})
+    r['askedBy'] = ''
 
 
 def hook(payload):
@@ -610,6 +696,14 @@ def hook(payload):
             arm = os.getenv('CC_CODEX_GUIDANCE', '')
             if arm in GUIDANCE_ARMS and not r.get('guidance'):
                 r['guidance'] = arm
+            # Named like a Claude peer: the --name is the title everywhere, not luna's
+            if os.getenv('CC_CODEX_NAME'):
+                r['named'] = True
+                if not (ROOT/'titles'/sid).exists():
+                    atomic(ROOT/'titles'/sid, name + '\n')
+            parent = os.getenv('CC_CODEX_PARENT', '')
+            if ID.fullmatch(parent) and parent != sid and not r.get('parent'):
+                r['parent'] = parent
         elif not r or (pid, birth, pane) != (r['pid'], r['birth'], r['pane']) or not valid(r):
             return
         if event != 'SessionEnd':
@@ -622,6 +716,11 @@ def hook(payload):
             r['claimPrompt'] = now
             # promptAt must never identify text retained from an earlier turn.
             r['request'] = (payload.get('prompt') or '')[:8000]
+            # notify_when_idle for Codex: whoever asked this turn hears when it ends. A peer's
+            # prompt arrives as wz send's "[from NAME] ..."; the spawn task is the spawner's
+            asker = re.match(r'\[from ([^\]\s]+)\] ', r['request'])
+            r['askedBy'] = (asker.group(1) if asker
+                            else r.get('parent', '') if 'task' not in r else '')
             r.setdefault('task', r['request'])
         elif event == 'PermissionRequest':
             r.update(status='waiting', waitingFor=one(payload.get('tool_name','approval')))
@@ -694,6 +793,8 @@ def hook(payload):
                 if r.get('work', {}).get('state') == 'open':
                     message = ('Question' if question else 'Turn ended') + ' · work open'
             notify(r, message)
+            if event == 'Stop' and r.get('askedBy') and not payload.get('background_tasks'):
+                tell_asker(r)
         if event in ('SessionStart','PostCompact','UserPromptSubmit'):
             msg = guidance(r, event)
         if (event == 'Stop' and not payload.get('background_tasks') and r.get('armed') and can_transfer(r) and r.get('usage')
@@ -819,17 +920,17 @@ def verify(pane, sid, mode):
             empty_composer(pane, sid)
         return row
     check(pane.isdigit() and ID.fullmatch(sid), 'invalid address')
+    # Read identity and activity after a potentially slow mux lookup.
+    check(pane in panes(), 'pane unavailable')
     row = row_for(pane)
     check(row[0] == sid and row[4] == pane and read(MAP / pane) == sid, 'pane reused')
-    check(pane in panes(), 'pane unavailable')
     if (RECORDS / (sid + '.json')).exists():
         record = data(RECORDS / (sid + '.json'))
         check(record['pane'] == pane and record['sessionId'] == sid and str(record['pid']) == row[6]
               and valid(record), 'Codex no longer owns the terminal')
-    elif sys.platform.startswith('linux'):
+    elif sys.platform.startswith('linux') or DARWIN:
         p = process(row[6])
-        check(p and p['foreground'] and (p['comm'].startswith('claude') or
-              Path(f'/proc/{row[6]}/exe').resolve().parent == HOME/'.local/share/claude/versions'), 'unverified Claude process')
+        check(p and p['foreground'] and runs_claude(row[6], p), 'unverified Claude process')
     if mode == 'successor':
         check(row[2] in ('busy','idle','shell'), 'successor needs attention')
     if mode == 'actor':
@@ -914,7 +1015,85 @@ def brief(row, why):
     return f'## {name} in {cwd}\n{body}\n'
 
 
-def transfer(rows, action, dest, to, where, anchor, ws, name, why, dry, account):
+def claude_registration(result, name):
+    """cc-spawn --print-sid returns pane, UUID and optionally the launch name."""
+    check(len(result) in (2, 3) and ID.fullmatch(result[1])
+          and (len(result) == 2 or name == 'auto' or result[2] == name),
+          'check Claude registration')
+    return result[1]
+
+
+class SessionRefused(ValueError):
+    """sshd refused the pane's channel on every attempt, so no successor started."""
+
+
+def spawn_successor(cmd, token, prompt, waiting):
+    """Keep argv, the brief and arbitrary CLI diagnostics out of fleet status."""
+    last = ''
+    try:
+        child = sp.Popen([BIN/cmd[0], *cmd[1:], '--transfer-id', token, '--', prompt],
+                         stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, text=True,
+                         errors='replace')
+    except OSError as exc:
+        raise ValueError(f'cc-spawn could not start (errno {exc.errno})') from None
+    with child:
+        # stdout is one short line at the end, so it cannot fill while this reads
+        for line in child.stderr:
+            last = line.rstrip()
+            if last == 'cc-spawn: ssh-session-refused waiting':
+                waiting()
+        out = child.stdout.read()
+    if child.returncode:
+        if (child.returncode == 75 and not out and
+                re.fullmatch('cc-spawn: ssh-session-refused nothing-started attempts=[0-9]+', last)):
+            raise SessionRefused('cc-spawn exit 75, ssh-session-refused, nothing started')
+        # Only return fixed labels. Even the launcher's own diagnostics can
+        # contain private paths, account names or a caller-supplied value.
+        reasons = {
+            'anchor window lookup timed out': 'anchor window lookup timed out',
+            'anchor window lookup failed': 'anchor window lookup failed',
+            'cannot locate the window for pane ': 'source window unavailable',
+            'wezterm did not answer': 'workspace lookup failed',
+            'wezterm did not open a pane, twice': 'gated pane launch failed',
+            'launch handshake interrupted': 'gated launch may have started',
+            'wezterm would not open a pane': 'pane launch failed',
+            '--name ': 'successor name unavailable',
+            'no account ': 'account unavailable',
+            '--account:': 'account unavailable',
+            'no such directory:': 'worktree unavailable',
+        }
+        reason = next((label for prefix, label in reasons.items()
+                       if last.startswith('cc-spawn: ' + prefix)), 'launch failed')
+        raise ValueError(f'cc-spawn exit {child.returncode}, {reason}')
+    return out.strip().split('\t')
+
+
+def launch_note(e):
+    """For people. Code switches on state, and on launch for a refusal."""
+    if e['state'] == 'refused':
+        return ', no SSH session free, nothing started'
+    if e['state'] == 'dispatching' and e.get('launch', {}).get('waiting'):
+        return ', waiting for an SSH session'
+    return ''
+
+
+def check_launch(token):
+    """cc-spawn asks before each attempt after a wait. The parent holds the transfer lock."""
+    entries = [data(p) for p in TRANSFERS.glob('*') if ID.fullmatch(p.name)]
+    e = next((x for x in entries if x.get('token') == token), None)
+    check(e and e['state'] == 'dispatching' and e['sources']
+          and all(data(TRANSFERS/sid) == e for sid in e['sources']), 'no reserved launch')
+    for sid in e['sources']:
+        pane, stamp = e['origins'][sid]
+        check(not (CC/'fleet/hold'/sid).exists(), 'source held')
+        if pane == '-':
+            offline(sid)
+        else:
+            check(verify(pane, sid, 'source')[7] == stamp, 'source changed')
+
+
+def transfer(rows, action, dest, to, where, anchor, ws, name, why, dry, account,
+             stopped=None):
     """Reserve before dispatch. Ambiguous failure requires reconciliation, never retry on a timer."""
     check(all(ID.fullmatch(x[0]) for x in rows) and len({x[0] for x in rows})==len(rows),
           'duplicate or malformed source')
@@ -935,13 +1114,26 @@ def transfer(rows, action, dest, to, where, anchor, ws, name, why, dry, account)
         (RECORDS/(row[0]+'.json')).exists() != (dest == 'codex') for row in rows)
     check(dest in ('codex','claude'), 'unknown provider')
     check(not account or dest == 'claude', 'Claude account on Codex transfer')
+    leader = budget_policy.role(cwd, sid) == 'coordinator'
+    flags = []
+    claude_leader = (leader and action == 'new' and src == dest == 'claude'
+                     and pane != '-' and len(rows) == 1)
+    if claude_leader:
+        from self_handover import launch_flags, queue
+        if not stopped and lead[2] in ('busy', 'waiting'):
+            options = dict(where=where, anchor=anchor, ws=ws, name=name,
+                           why=why, account=account)
+            return queue(lead, options, dry)
     if action == 'fork':
         check(len(rows)==1 and src == dest, 'fork needs one source and the same provider')
     if action in ('new','to'):
         for row in rows:
             check(not (TRANSFERS/row[0]).exists(), 'already transferred or pending. See cc-codex status')
             if row[4] != '-':
-                verify(row[4], row[0], 'source')
+                current = verify(row[4], row[0], 'source')
+                if claude_leader:
+                    check(current == lead, 'Claude leader changed')
+                    flags = launch_flags(current)
             else:
                 offline(row[0])
             check(not (CC/'fleet'/'hold'/row[0]).exists(), 'source held')
@@ -955,12 +1147,14 @@ def transfer(rows, action, dest, to, where, anchor, ws, name, why, dry, account)
         cmd.append('--codex')
     elif account and account != 'claude':
         cmd += ['--account', account]
+    cmd += flags
     if action == 'fork':
         cmd += ['--fork', sid]
         if name:
             cmd += ['--name', name]
     else:
-        cmd += ['--name', name or (original+'-next' if pane != '-' else original)]
+        launch_name = name or (original+'-next' if pane != '-' else original)
+        cmd += ['--name', launch_name]
     if dry or action == 'fork':
         if dry:
             cmd.append('--dry-run')
@@ -989,19 +1183,42 @@ def transfer(rows, action, dest, to, where, anchor, ws, name, why, dry, account)
               'Check the worktree, decisions, task and outstanding steps. Before doing any work '
               f'{instructions} If acceptance fails, stop and report. Continue only after acceptance. '
               'Keep the source open. Do not delegate internally.')
+    if leader:
+        prompt += (' Do not message the source, even while acceptance is pending. '
+                   'After acceptance run cc-codex coord review and cc-codex coord '
+                   'status, then cc-codex coord takeover without --vacant. Verify '
+                   'your leader UUID before work. Stop on failure. Follow the project '
+                   'lead.md if present. If authorised, rebind the project checker '
+                   'to your UUID, PID and pane only after the old checker retires. '
+                   'Verify one checker and respect holds. Never repeat assignments.')
     entry = dict(token=token, source=sid, sources=[x[0] for x in rows], provider=dest,
                  path=str(path), cwd=cwd, created=int(time.time()), state='dispatching',
                  names={x[0]:x[1] for x in rows},
                  origins={x[0]:[x[4], x[7] if len(x)>7 else ''] for x in rows})
+    if leader:
+        entry['coordinator'] = True
     def save():
         for key in entry['sources']:
             atomic(TRANSFERS/key, entry)
-    with lock('transfer'):
+    def waiting():
+        entry['launch'] = dict(result='ssh-session-refused', waiting=True)
+        save()
+    with lock('transfer'), contextlib.ExitStack() as guards:
+        if action == 'new' and leader:
+            from self_handover import boundary
+            guards.enter_context(boundary(lead))
         for row in rows:
             check(not (TRANSFERS/row[0]).exists(), 'transfer already pending')
             if row[4] != '-':
                 current = verify(row[4], row[0], 'source')
                 check(current[7] == row[7], 'source changed')
+                if claude_leader:
+                    check(current == lead and launch_flags(current) == flags,
+                          'Claude launch changed before transfer')
+                if stopped:
+                    check(leader and current == lead and current[2] == 'idle'
+                          and read(STATE/pane) == f'done\t{stopped}\t\t{sid}',
+                          'source changed after Stop')
             else:
                 offline(row[0])
                 entry['origins'][row[0]][1] = str(data(RECORDS/(row[0]+'.json')).get('statusUpdatedAt',''))
@@ -1023,11 +1240,19 @@ def transfer(rows, action, dest, to, where, anchor, ws, name, why, dry, account)
                 run('wzcli', 'send-text', '--pane-id', receiver[4], '--', prompt)
                 entry['delivery'] = 'paste'
             else:
-                out = run(*cmd, '--transfer-id', token, '--', prompt).split('\t')
+                out = spawn_successor(cmd, token, prompt, waiting)
                 check(out[0].isdigit(), 'unknown successor pane')
-                entry.update(pane=out[0], receiver=out[1] if len(out)>1 else '')
+                receiver_id = (claude_registration(out, launch_name)
+                               if dest == 'claude' else '')
+                entry.update(pane=out[0], receiver=receiver_id)
+            entry.pop('launch', None)
             entry.update(state='pending')
+        except SessionRefused:
+            entry.update(state='refused', launch=dict(result='ssh-session-refused',
+                                                      waiting=False, started=False))
+            raise
         except Exception:
+            entry.pop('launch', None)
             entry.update(state='uncertain')
             raise
         finally:
@@ -1228,6 +1453,12 @@ def verify_transfer(e, token, receiver):
     check(ID.fullmatch(sid) and sid not in e['sources'] and read(MAP/pane)==sid,
           'wrong successor')
     check(not e['receiver'] or e['receiver']==sid, 'different receiver')
+    check(not (CC/'fleet/hold'/sid).exists() and not (TRANSFERS/sid).exists(),
+          'receiver held or transferred')
+    if e.get('coordinator') and e['provider'] == 'claude':
+        row = verify(pane, sid, 'actor')
+        check(e['receiver'] == sid and same_directory(row[5], e['cwd'])
+              and not (RECORDS/(sid+'.json')).exists(), 'wrong Claude leader receiver')
     if e['provider']=='codex':
         r = data(RECORDS / (sid+'.json'))
         check(r and r['pane']==pane and (e['receiver'] or r['inherited']==token),
@@ -1425,6 +1656,8 @@ def main(args):
     try:
         if op == 'run':
             os.execvp('codex', [*codex_argv(), *launch_options(a)])
+        elif op == 'pids':
+            print(*all_pids(), sep='\n')
         elif op == 'ui':
             from statusline import launch
             launch(a)
@@ -1455,11 +1688,15 @@ def main(args):
                     values = [r.get(k) or '-' for k in ('model','effort','reviewer')]
                     if all(isinstance(v, str) and re.fullmatch(r'[a-zA-Z0-9._:/-]+',v) for v in values):
                         print(sid, *values)
+        elif op == 'role':
+            sid, cwd = a
+            print(budget_policy.role(cwd, sid))
         elif op == 'levels':
-            sid, model, window = a
-            owner = budget_policy.role(Path.cwd(), sid)
+            sid, model, window = a[:3]
+            owner = budget_policy.role(a[3] if len(a) > 3 else Path.cwd(), sid)
             print(*budget_policy.levels('claude', model, owner, int(window)),
-                  *budget_policy.thresholds('claude', model, owner))
+                  *budget_policy.thresholds('claude', model, owner),
+                  *([owner] if len(a) > 3 else []))
         elif op == 'observe':
             from observation import main as observe
             observe(a)
@@ -1485,6 +1722,8 @@ def main(args):
             native(*a)
         elif op == 'transfer':
             transfer([line.rstrip('\n').split('\t') for line in sys.stdin], *a[:8], a[8]=='true', a[9])
+        elif op == 'check-launch':
+            check_launch(*a)
         elif op == 'check-claim':
             check(len(a) == 1, 'usage: cc-codex check-claim RECEIVER_UUID')
             check_claim(a[0])
@@ -1495,6 +1734,9 @@ def main(args):
             receiver_report(a[0], op=='receipt')
         elif op == 'auto':
             automatic(*a)
+        elif op == 'claude-stop':
+            from self_handover import dispatch
+            dispatch(*a)
         elif op == 'work':
             record_work(a)
         elif op == 'note':
@@ -1506,10 +1748,14 @@ def main(args):
         elif op == 'status':
             from diagnostics import report
             report()
+            for p in sorted((ROOT/'claude-stop').glob('*')):
+                if ID.fullmatch(p.name):
+                    print(p.name, 'Claude handover requested, awaiting clean Stop')
             for p in sorted(TRANSFERS.glob('*')):
                 if ID.fullmatch(p.name):
                     e = data(p)
-                    print(p.name, e['state'], e['token'], 'pane', e.get('pane','?'), e['path'])
+                    print(p.name, e['state'], e['token'], 'pane', e.get('pane','?'),
+                          e['path'] + launch_note(e))
             for p in (ROOT/'errors').glob('*'):
                 print(p.name, read(p))
         else:

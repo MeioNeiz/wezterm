@@ -36,9 +36,9 @@ readonly NOTIFY_KEEP=200
 # cc-handover's `epoch, src_sid, src_pane, dst_sid, dst_pane, src_seen`: a source's toasts
 # follow it to the session that took over once its pane closes
 readonly SUCCESSION="$HOME/.claude/fleet/succession"
-# Narrowest a pane across a tab should be: two on the laptop, four on the big monitor.
-# cc-spawn's MIN_COLS is the same number
-readonly REFLOW_MIN=90
+# Panes across a tab: at most REFLOW_MAX, none under REFLOW_MIN columns. Two on the laptop,
+# three on the big monitor. cc-spawn's MAX_ACROSS and MIN_COLS are the same numbers
+readonly REFLOW_MIN=90 REFLOW_MAX=3
 readonly REFLOW_LOG="$CACHE/wz-reflow.log"
 readonly BOARD_TITLE="▤ board"
 
@@ -84,10 +84,12 @@ driving
                                       refuses working, asking and unknown panes
   wz join <src> <target> [--right|--left|--top|--bottom]
   wz break <target>                   move a pane out to its own tab
-  wz reflow [--window <id>]... [--min <cols>] [--dry-run]
-                                      a tab whose side-by-side panes are under <cols>
-                                      (90) is split into tabs of as many as fit, evenly;
-                                      wezterm.lua runs it when a screen comes or goes
+  wz reflow [--window <id>]... [--min <cols>] [--fill] [--dry-run]
+                                      a tab with more than three panes across, or any
+                                      under <cols> (90), is split into tabs of as many
+                                      as fit, evenly. --fill also packs tabs of nothing
+                                      but Claude panes together, as many as fit a tab;
+                                      a tab with a typed title is left alone
   wz notify [--say] [--quiet] [--for S | --sticky] [--compact] [--pane N] [--rank R]
             <title> [body]            a sound and a toast for S seconds (20), or until
                                       you are on pane N with --sticky; a click goes to
@@ -700,19 +702,59 @@ cmd_break() {
 	echo "$1 is on its own tab"
 }
 
+# reflow_plan <narrow|fill> <windows> <workspace> <min>: a line per set of panes to lay out
+# afresh: label, width, panes a tab, every pane in order, those to move out first.
 # Only tabs that are one row of panes, none zoomed, no board: anything stacked or zoomed was
-# laid out by hand. Panes keep their left-to-right order, across the new tabs too, which
-# wezterm appends after the window's last. Rebuilt rather than resized: adjust-pane-size
-# moves the tab's active pane whatever --pane-id says. Every pane but the first goes to a
-# tab of its own, then each group joins its first pane at the percent that makes it even
+# laid out by hand. A full tab is never touched by fill. Claude is read from the tty, as in
+# cc-spawn: cc-roster lists a session seconds after its spawn
+reflow_plan() {
+	local ttys
+	ttys=$(ps -axo tty=,comm= | awk '$2 ~ /(^|\/)claude$/ { print $1 }' | tr '\n' ' ')
+	wzcli list --format json 2>/dev/null | jq -r --arg mode "$1" --arg wins "$2" \
+		--arg ws "$3" --argjson min "$4" --argjson max "$REFLOW_MAX" --arg ttys "$ttys" \
+		--arg board "$BOARD_TITLE" '
+		($wins | split(",") | map(tonumber)) as $w
+		| ($ttys | split(" ")) as $claude
+		| map(select(if ($w | length) > 0 then (.window_id as $i | $w | index($i))
+			else .workspace == $ws end))
+		| to_entries | map(.value + {at: .key})
+		| group_by(.tab_id) | sort_by(.[0].at)
+		| map(select(all(.top_row == 0) and (any(.is_zoomed) | not)
+				and (any(.title == $board or .tab_title == $board) | not))
+			| sort_by(.left_col)
+			| {panes: ., ids: map(.pane_id), win: .[0].window_id,
+				width: (map(.left_col + .size.cols) | max)}
+			| .k = ([1, ([$max, ((.width + 1) / ($min + 1) | floor)] | min)] | max))
+		| if $mode == "narrow" then
+			.[] | select((.ids | length) > 1
+				and ((.ids | length) > .k or any(.panes[]; .size.cols < $min)))
+			| ["tab \(.panes[0].tab_id)", .width, .k, .ids, .ids[1:]]
+		else
+			map(select((.ids | length) < .k and all(.panes[]; (.tab_title // "") == ""
+				and ((.tty_name // "" | ltrimstr("/dev/")) as $t
+					| any($claude[]; . == $t)))))
+			| group_by(.win)[]
+			| .[0].k as $k | (map(.ids) | add) as $ids
+			| select(length > ($ids | length / $k | ceil))
+			| ["window \(.[0].win)", .[0].width, $k, $ids, (map(.ids[1:]) | add)]
+		end
+		| map(if type == "array" then map(tostring) | join(" ") else tostring end)
+		| join("\u001f")' 2>/dev/null
+}
+
+# Panes keep their left-to-right order, across the new tabs too, which wezterm appends after
+# the window's last. Rebuilt rather than resized: adjust-pane-size moves the tab's active
+# pane whatever --pane-id says. Every pane but a tab's first goes to a tab of its own, then
+# each group joins its first pane at the percent that makes it even
 cmd_reflow() {
-	local min=$REFLOW_MIN dry=false wins="" ws focused plan
+	local min=$REFLOW_MIN dry=false fill=false wins="" ws focused
 	while (($#)); do
 		case $1 in
 		--window) shift; [[ ${1:-} =~ ^[0-9]+$ ]] || die "reflow: --window needs an id"
 			wins+="${wins:+,}$1" ;;
 		--min) shift; [[ ${1:-} =~ ^[0-9]+$ ]] || die "reflow: --min needs columns"
 			min=$1 ;;
+		--fill) fill=true ;;
 		--dry-run) dry=true ;;
 		-h | --help) usage; return ;;
 		*) die "reflow: unknown argument $1" ;;
@@ -725,47 +767,37 @@ cmd_reflow() {
 			2>/dev/null)
 	[[ -n $wins || (-n $ws && $ws != -) ]] ||
 		die "reflow: no GUI client, so no screen to fit; name one with --window"
-	plan=$(wzcli list --format json 2>/dev/null | jq -r --arg wins "$wins" \
-		--arg ws "${ws:--}" --argjson min "$min" --arg board "$BOARD_TITLE" '
-		($wins | split(",") | map(tonumber)) as $w
-		| map(select(if ($w | length) > 0 then (.window_id as $i | $w | index($i))
-			else .workspace == $ws end))
-		| group_by(.tab_id)[]
-		| select(length > 1 and all(.top_row == 0) and (any(.is_zoomed) | not)
-			and (any(.title == $board or .tab_title == $board) | not)
-			and any(.size.cols < $min))
-		| sort_by(.left_col)
-		| (map(.left_col + .size.cols) | max) as $width
-		| [.[0].tab_id, $width, ([1, (($width + 1) / ($min + 1) | floor)] | max),
-			(map(.pane_id | tostring) | join(" "))]
-		| map(tostring) | @tsv' 2>/dev/null)
-	[[ -n $plan ]] || { echo "nothing narrower than $min columns"; return 0; }
-
-	local tab width k ids panes n i g m j prev moved=""
-	while IFS=$'\t' read -r tab width k ids; do
-		# shellcheck disable=SC2206
-		panes=($ids)
-		n=${#panes[@]}
-		echo "tab $tab, $width columns: $n panes, $k a tab (${ids// /, })"
-		$dry && continue
-		printf '%s\ttab %s\t%s cols\t%s a tab\t%s\n' "$(date '+%F %T')" "$tab" "$width" \
-			"$k" "$ids" >>"$REFLOW_LOG" 2>/dev/null
-		for ((i = 1; i < n; i++)); do
-			wzcli move-pane-to-new-tab --pane-id "${panes[i]}" >/dev/null ||
-				echo "wz: reflow: could not move pane ${panes[i]} out" >&2
-		done
-		for ((g = 0; g < n; g += k)); do
-			m=$((n - g < k ? n - g : k))
-			prev=${panes[g]}
-			for ((j = 1; j < m; j++)); do
-				wzcli split-pane --pane-id "$prev" --move-pane-id "${panes[g + j]}" --right \
-					--percent $((100 * (m - j) / (m - j + 1))) >/dev/null ||
-					echo "wz: reflow: pane ${panes[g + j]} stays on a tab of its own" >&2
-				prev=${panes[g + j]}
+	local mode modes=narrow label width k ids out panes p n g m j prev moved=""
+	$fill && modes="narrow fill"
+	for mode in $modes; do
+		while IFS=$'\x1f' read -r label width k ids out; do
+			[[ -n $ids ]] || continue
+			# shellcheck disable=SC2206
+			panes=($ids)
+			n=${#panes[@]}
+			moved+=" $ids "
+			echo "$label, $width columns: $n panes, $k a tab (${ids// /, })"
+			$dry && continue
+			printf '%s\t%s\t%s cols\t%s a tab\t%s\n' "$(date '+%F %T')" "$label" \
+				"$width" "$k" "$ids" >>"$REFLOW_LOG" 2>/dev/null
+			for p in $out; do
+				wzcli move-pane-to-new-tab --pane-id "$p" >/dev/null ||
+					echo "wz: reflow: could not move pane $p out" >&2
 			done
-		done
-		moved+=" $ids "
-	done <<<"$plan"
+			for ((g = 0; g < n; g += k)); do
+				m=$((n - g < k ? n - g : k))
+				prev=${panes[g]}
+				for ((j = 1; j < m; j++)); do
+					wzcli split-pane --pane-id "$prev" --move-pane-id "${panes[g + j]}" \
+						--right --percent $((100 * (m - j) / (m - j + 1))) >/dev/null ||
+						echo "wz: reflow: pane ${panes[g + j]} stays on a tab of its own" >&2
+					prev=${panes[g + j]}
+				done
+			done
+		done < <(reflow_plan "$mode" "$wins" "${ws:--}" "$min")
+	done
+	[[ -n $moved ]] || { echo "nothing to reflow"; return 0; }
+	$dry && return 0
 	# a join leaves the joined pane active; put Jacob back on the one he was on
 	[[ -n $focused && $moved == *" $focused "* ]] &&
 		wzcli activate-pane --pane-id "$focused" >/dev/null 2>&1

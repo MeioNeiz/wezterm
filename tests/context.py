@@ -98,7 +98,7 @@ class Context(unittest.TestCase):
         f.hook('Stop',last_assistant_message='done')
         self.assertEqual(blue()['context_tokens'],45678)
         self.assertIn('last 45%',f.cmd('cc-codex','status'))
-        self.assertIn('45%',f.cmd('cc-peers'))
+        self.assertNotIn('Codex ·',f.cmd('cc-peers'))
         f.hook('SessionEnd')
         self.assertFalse(self.ctx.exists())
 

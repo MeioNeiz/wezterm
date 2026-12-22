@@ -2,7 +2,12 @@
 # PostToolUse. Provisional budgets use measured input and Claude's own percentage.
 # A percentage can refer to the auto-compact window, so never infer exact tokens.
 # Attended (Jacob typed into it within ATTENDED s; arg `prompt`, UserPromptSubmit, records
-# when): same levels, but hand over with --keep so the source stays open while he uses it.
+# when): workers use --keep. A named transfer always retains the leader.
+# Jacob has authorised these handovers. Softer wording ("consider", "if authorised") was
+# tried on 21 Dec 2026: sessions got every warning and ran on past 300k.
+# With auto-compact on (settings.json) the same task carries on through compaction, leaders
+# included: one message at the first level, and the hand-over-now one only past
+# COMPACT_LATE, where compaction should have run. Why: research/questions/handover-or-compact.md
 # Test: hooks/cc-context-nag.sh --test
 if [[ ${1:-} == --test ]]; then
 	self=$0 fails=0
@@ -28,10 +33,10 @@ if [[ ${1:-} == --test ]]; then
 	check "Context at 150k (15%)." 15 1000000
 	check "" 19 1000000
 	check "" 21 1000000 ',"agent_id":"a1"'
-	check "Context at 210k (21%):" 21 1000000
+	check "Context at 210k (21%): hand over now" 21 1000000
 	check "" 22 1000000
 	check "Context at 230k (23%):" 23 1000000
-	check "Context at 250k (25%)," 25 1000000
+	check "Context at 250k (25%), past where recall measurably degrades: stop work" 25 1000000
 	check "" 25 1000000
 	check "Context at 260k (26%)," 26 1000000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
@@ -42,7 +47,7 @@ if [[ ${1:-} == --test ]]; then
 	check "Context at 150k (15%)." 15 1000000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
 	CC_SPAWN_PROMPT=1 typed '# Handover'
-	check "Context at 150k (15%). Save" 15 1000000
+	check "Context at 150k (15%). Answers get worse" 15 1000000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
 	mkdir -p "$HOME/.claude/fleet/gathered"
 	printf '9\ts1\tn\t1\n' >"$HOME/.claude/fleet/gathered/10"
@@ -53,12 +58,23 @@ if [[ ${1:-} == --test ]]; then
 	echo 1 >"$HOME/.claude/cache/context-nag/s1.typed"
 	got=$(at 21 1000000)
 	[[ $got == "Context at 210k"* && $got != *"--keep"* ]] || { echo "unattended: '$got'"; fails=1; }
+	echo '{"autoCompactEnabled": true}' >"$HOME/.claude/settings.json"
+	rm -f "$HOME/.claude/cache/context-nag/s1"
+	check "" 14 1000000
+	check "Context at 150k (15%). Same task: carry on" 15 1000000
+	check "" 21 1000000
+	check "" 36 1000000
+	check "Context at 420k (42%), and auto-compact" 42 1000000
+	check "" 42 1000000
+	check "" 5 1000000
+	check "Context at 160k (16%). Same task: carry on" 16 1000000
 	rm -rf "$HOME"
 	((fails)) || echo "all pass"
 	exit $fails
 fi
 
 ATTENDED=600
+COMPACT_LATE=410000
 state=$HOME/.claude/cache/context-nag
 read -r -d '' in
 
@@ -83,29 +99,39 @@ if [[ ${1:-} == prompt ]]; then
 	exit 0
 fi
 
-[[ $in =~ \"session_id\":\ ?\"([^\"]+)\" ]] || exit 0
-sid=${BASH_REMATCH[1]}
+sid=$(jq -er 'select(.agent_id == null or .agent_id == "") | .session_id' \
+	<<<"$in" 2>/dev/null) || exit 0
+[[ $sid =~ ^[a-zA-Z0-9-]+$ ]] || exit 0
 [[ ! -f $HOME/.codex/fleet/transfers/$sid ]] || exit 0
+[[ ! -e $HOME/.claude/fleet/hold/$sid && ! -e $HOME/.codex/fleet/claude-stop/$sid ]] || exit 0
 ctx=$HOME/.claude/cache/context/$sid
 [[ -r $ctx ]] || exit 0
 IFS=$'\t' read -r pct win _ _ _ _ _ _ _ _ _ used model _ _ _ stamp _ <"$ctx"
 [[ $pct =~ ^[0-9]+$ && $win =~ ^[1-9][0-9]*$ && $used =~ ^[1-9][0-9]*$ && $stamp =~ ^[0-9]+$ ]] || exit 0
 now=$(date +%s)
 ((now - stamp >= -5 && now - stamp <= 300)) || exit 0
-read -r soft firm hard ps pf ph < <("$HOME/.claude/bin/cc-codex" levels "$sid" "$model" "$win" 2>/dev/null) || exit 0
+cwd=$(jq -r '.cwd // empty' <<<"$in" 2>/dev/null)
+read -r soft firm hard ps pf ph role < <(
+	"$HOME/.claude/bin/cc-codex" levels "$sid" "$model" "$win" "${cwd:-$PWD}" 2>/dev/null
+) || exit 0
 k=$((used / 1000))
-if ((used >= hard || pct >= ph)); then level=$((3000000 + k / 10))
-elif ((used >= firm || pct >= pf)); then level=$((2000000 + (used > firm ? (used - firm) / 25000 : 0)))
-elif ((used >= soft || pct >= ps)); then level=1000000
+auto=false
+[[ -z ${DISABLE_AUTO_COMPACT:-} ]] &&
+	grep -Eq '"autoCompactEnabled": *true' "$HOME/.claude/settings.json" 2>/dev/null && auto=true
+if $auto && ((used >= COMPACT_LATE)); then level=$((3000000 + k / 10))
+elif $auto && ((used >= soft || pct >= ps)); then level=1000000
+elif ! $auto && ((used >= hard || pct >= ph)); then level=$((3000000 + k / 10))
+elif ! $auto && ((used >= firm || pct >= pf)); then level=$((2000000 + (used > firm ? (used - firm) / 25000 : 0)))
+elif ! $auto && ((used >= soft || pct >= ps)); then level=1000000
 else
 	[[ ! -f $state/$sid ]] || rm -f "$state/$sid"
 	exit 0
 fi
 last=0
 [[ -r $state/$sid ]] && read -r last previous <"$state/$sid"
-[[ $last =~ ^[0-9]+$ && $previous == "$model/$win" ]] || last=0
+profile="$model/$win/$role/$soft/$firm/$hard/$ps/$pf/$ph"
+[[ $last =~ ^[0-9]+$ && $previous == "$profile" ]] || last=0
 ((last < level)) || exit 0
-[[ -z $(jq -r '.agent_id // empty' <<<"$in" 2>/dev/null) ]] || exit 0
 # Handed over already (a source cc-handover listed, kept open for Jacob): nagged, it hands
 # over again and again
 for g in "$HOME"/.claude/fleet/gathered/*; do
@@ -123,14 +149,42 @@ at="Context at ${k}k ($pct%)"
 how="cc-handover --new"
 $attended && how="cc-handover --new --keep (Jacob is using this session, so it stays open \
 while he uses it; if he asks for the handover himself, plain --new)"
-echo "$level $model/$win" >"$state/$sid"
+echo "$level $profile" >"$state/$sid"
 
-if ((level == 1000000)); then
-	msg="$at. Save decisions and outstanding checks. At a safe boundary consider $how."
+if $auto && ((level == 1000000)); then
+	msg="$at. Same task: carry on, do not hand over for size. Auto-compact will summarise this session \
+and you continue in it. Before then keep your notes current: decisions as settled with where the proof is, \
+what Jacob ruled out or has not yet approved, the next step. Send bulk reading to a subagent."
+	if [[ $role == coordinator ]]; then
+		msg="$msg You keep the lead through compaction: run cc-codex coord review after it."
+	else
+		msg="$msg A genuinely different task goes to a fresh session: $how."
+	fi
+elif $auto && [[ $role != unknown && $role != coordinator ]]; then
+	msg="$at, and auto-compact should have run by now. Write the state to your notes, then $how \
+(fleet skill), and tell Jacob compaction did not run."
+elif [[ $role == unknown ]]; then
+	msg="$at. Checkpoint now. Check the coordinator ledger before any handover."
+elif [[ $role == coordinator ]]; then
+	msg="$at. Save decisions, outstanding checks and next steps in project notes."
+	if ((level >= 2000000)); then
+		msg="$msg Hand over now: finish active checks, start no others, run \
+cc-handover --new --tab --claude and end the turn. \
+A clean Stop dispatches once. Stay inactive. Only the named receiver may accept, \
+review and take over."
+	fi
+elif ((level == 1000000)); then
+	msg="$at. Answers get worse as context grows. Finish the task in hand but start no other \
+in this session: at the next natural break (step committed, state in notes) hand over with the fleet skill, \
+$how (the successor keeps your name). Carry on past it only when a restart \
+costs more than it saves, such as mid-debug with what you know not yet written down."
 elif ((level < 3000000)); then
-	msg="$at: plan a handover. Save the worktree state and next action, then use $how if authorised."
+	msg="$at: hand over now. Write the state to your notes, then $how \
+(fleet skill). Carry on only for a concrete reason, and say it in your next reply."
 else
-	msg="$at, near the provisional limit. Checkpoint now and use $how at an authorised safe boundary."
+	msg="$at, past where recall measurably degrades: stop work and hand over now. Write the \
+state to your notes, then $how \
+(fleet skill). Tell Jacob why if you cannot."
 fi
 jq -n --arg m "$msg" '{hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: $m}}'
 exit 0

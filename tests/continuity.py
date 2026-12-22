@@ -179,7 +179,7 @@ class Continuity(unittest.TestCase):
         panes[-1].update(workspace='tools',window_id=4,cwd=target.as_uri())
         put(f.home/'panes',panes)
         args = ('cc-spawn','--codex','--managed','--name','tools-topic','--cwd',str(target))
-        self.assertIn('tab in workspace tools', f.cmd(*args,'--workspace','auto','--dry-run'))
+        self.assertIn('tab beside the tab of pane 11 in workspace tools', f.cmd(*args,'--workspace','auto','--dry-run'))
         self.assertFalse(f.log())
         f.cmd(*args,'--workspace','auto')
         self.assertIn('spawn --window-id 4',f.log())

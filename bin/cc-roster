@@ -144,6 +144,9 @@ resolve() {
 # A Codex tool sandbox cannot see host pids. A recent host digest supplies
 # read-only discovery there. Never publish a sandbox scan over the host's.
 snapshot="$HOME/.claude/cache/fleet-live"
+# A process can be checked here: /proc on Linux, libproc on macOS (cc-codex's process())
+host_procs=false
+[[ -d /proc/self || $OSTYPE == darwin* ]] && host_procs=true
 if [[ -n ${CODEX_THREAD_ID:-} && -r /proc/1/comm && $(</proc/1/comm) == codex ]]; then
 	[[ $mode != digest && -r $snapshot ]] || exit 1
 	at=$(stat -c %Y "$snapshot") || exit 1
@@ -163,7 +166,7 @@ fi
 # nothing downstream shows an address with a space in it.
 codex_rows=""
 files=("$REGISTRY"/*.json)
-if [[ -d /proc/self && -d $HOME/.codex/fleet/live ]]; then
+if $host_procs && [[ -d $HOME/.codex/fleet/live ]]; then
 	# Isolate malformed records and keep the validated pane with its native UUID.
 	codex_rows=$("$HOME/.claude/bin/cc-codex" registry --all) || exit 1
 	files=()
@@ -179,7 +182,7 @@ registry=$(jq -r '
 	    ((.startedAt // 0) | tostring),
 	    ([ (.formerNames // [])[]
 	       | select(.sessionId == $r.sessionId) | .name | key ] | join("\u001f")), (.fleetPane // "") ]
-	| @tsv' "${files[@]}" <(printf '%s\n' "$codex_rows") 2>/dev/null)
+	| @tsv' ${files[@]+"${files[@]}"} <(printf '%s\n' "$codex_rows") 2>/dev/null)
 
 if [[ -z $registry && $mode != digest ]]; then
 	[[ $mode == all ]] && exit 0
@@ -191,7 +194,8 @@ fi
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
 
-ps -axo pid= | tr -d ' ' >"$work/pids"
+# ps is setuid, which a Codex sandbox on macOS refuses to run
+{ ps -axo pid= 2>/dev/null || "$HOME/.claude/bin/cc-codex" pids; } | tr -d ' ' >"$work/pids"
 printf '%s\n' "$registry" >"$work/registry"
 
 # sid -> pane. A stale pane can still name a session that has moved, so newest file wins.
@@ -311,7 +315,7 @@ BEGIN {
 					else print $5,$1,$11,$12,$8 }' \
 				<(printf '%s\n' "$codex_rows" | jq -r 'select(.fleetPane) | .sessionId') "$work/live"
 			# Display hints only. Never enter the roster, session map or restore list.
-			if [[ -d /proc/self && -x $HOME/.claude/bin/cc-codex ]]; then
+			if $host_procs && [[ -x $HOME/.claude/bin/cc-codex ]]; then
 				"$HOME/.claude/bin/cc-codex" picker --registered < <(awk -F'\t' '{print $5 "\t" $1}' "$work/live") || :
 			fi
 		} >"$DIGEST.$$" && mv -f "$DIGEST.$$" "$DIGEST" || rm -f "$DIGEST.$$"

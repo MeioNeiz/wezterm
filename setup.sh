@@ -59,7 +59,8 @@ if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
 	link "$repo/wsl/wezterm" "$HOME/.claude/bin/wezterm"
 	link "$HOME/.claude/bin/wezterm" "$HOME/.local/bin/wezterm"
 fi
-if command -v codex >/dev/null && grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+if command -v codex >/dev/null &&
+	{ [ "$(uname)" = Darwin ] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; }; then
 	"$repo/bin/cc-codex" install
 fi
 if $sync; then
@@ -149,6 +150,7 @@ def norm: gsub("\""; "") | sub("^~"; "$HOME") | split($home) | join("$HOME");
 	{ key: "PreToolUse", value: { hooks: [limits("tool")] } },
 	{ key: "PreToolUse", value: { matcher: "SendMessage|Bash", hooks: [hold("tool")] } },
 	{ key: "PostToolUse", value: { hooks: [{ type: "command", command: "\"$HOME/.claude/hooks/cc-context-nag.sh\"", timeout: 5 }] } },
+	{ key: "PreCompact", value: { hooks: [{ type: "command", command: "\"$HOME/.claude/hooks/cc-compact-guide.sh\"", timeout: 5 }] } },
 	{ key: "Notification", value: { matcher: "permission_prompt|push_notification|worker_permission_prompt|model_refusal_fallback|quota_auto_resume_stale|quota_auto_resume_disabled|auth_storage_failure", hooks: [hook("notify")] } },
 	{ key: "Stop", value: { hooks: [hook("done")] } },
 	{ key: "SessionEnd", value: { hooks: [hook("ended")] } },

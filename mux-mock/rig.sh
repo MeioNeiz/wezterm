@@ -6,7 +6,7 @@
 #   rig.sh run <cmd...>       as a process outside any pane
 #   rig.sh at <pane> <cmd...> as if run inside that pane (WEZTERM_PANE)
 #   rig.sh where              prints the rig dir
-# MUX_MOCK moves the rig dir. The pid file is under HOME, so this runs beside a live server
+# MUX_MOCK moves the rig dir, MUX_COLS the width of its windows (80). The pid file is under HOME, so this runs beside a live server
 set -u
 CODE=$(cd "$(dirname "$0")" && pwd)
 REPO=${CODE%/*}
@@ -50,6 +50,7 @@ up)
 			unix_domains = { { name = 'mock', socket_path = '$SOCK' } },
 			default_prog = { '/bin/bash', '--noprofile', '--norc' },
 			automatically_reload_config = false,
+			initial_cols = ${MUX_COLS:-80},
 		}
 	EOF
 	(cd "$H" && "${ENV[@]}" wezterm-mux-server --daemonize)

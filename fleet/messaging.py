@@ -146,18 +146,31 @@ def deliver(mode, action, row, text, timeout, reader, *, handover=False):
                      'may still be sitting in its prompt')
 
 
+def state_watch():
+    """A fd readable after a rename into STATE, and a drain for it: inotify, else kqueue.
+    The directory is watched before the first read, so a Stop between them still wakes"""
+    if sys.platform == 'darwin':
+        kq = select.kqueue()
+        dfd = os.open(STATE, os.O_RDONLY)
+        kq.control([select.kevent(dfd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                  select.KQ_NOTE_WRITE)], 0)
+        return kq.fileno(), lambda: kq.control(None, 16, 0), lambda: (kq.close(), os.close(dfd))
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.inotify_init1(os.O_CLOEXEC)
+    check(fd >= 0, 'cannot initialise inotify')
+    moved_to = 0x80
+    if libc.inotify_add_watch(fd, os.fsencode(STATE), moved_to) < 0:
+        os.close(fd)
+        check(False, 'cannot watch Codex state')
+    return fd, lambda: os.read(fd, 65536), lambda: os.close(fd)
+
+
 def wait_codex(pane, sid, state, timeout):
     """The hook atomically replaces the pane state after publishing the registry."""
     check(pane.isdigit() and ID.fullmatch(sid), 'invalid wait target')
     deadline = time.monotonic() + int(timeout)
-    libc = ctypes.CDLL(None, use_errno=True)
-    fd = libc.inotify_init1(os.O_CLOEXEC)
-    check(fd >= 0, 'cannot initialise inotify')
+    fd, drain, close = state_watch()
     try:
-        # Watch the directory before the first read to cover concurrent Stop.
-        moved_to = 0x80
-        check(libc.inotify_add_watch(fd, os.fsencode(STATE), moved_to) >= 0,
-              'cannot watch Codex state')
         while True:
             row = row_for(sid)
             check(row[0] == sid and row[4] == pane, 'wait target changed')
@@ -172,6 +185,6 @@ def wait_codex(pane, sid, state, timeout):
             remaining = deadline - time.monotonic()
             check(remaining > 0 and select.select([fd], [], [], remaining)[0],
                   f'wait timed out after {timeout}s, {row[1]} is {row[2]}')
-            os.read(fd, 65536)
+            drain()
     finally:
-        os.close(fd)
+        close()

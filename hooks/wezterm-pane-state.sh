@@ -171,6 +171,25 @@ fi
 
 dir="$HOME/.claude/wezterm-state"
 [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || exit 0
-printf '%s\t%s\t%s\t%s\n' "$state" "$(date +%s)" "$detail" "$sid" \
-	>"$dir/$WEZTERM_PANE" 2>/dev/null
+stamp=$(date +%s)
+printf '%s\t%s\t%s\t%s\n' "$state" "$stamp" "$detail" "$sid" \
+	>"$dir/$WEZTERM_PANE" 2>/dev/null || exit 0
+
+# Only an explicit, verified leader --new creates this one-turn request.
+# Any other edge cancels it, including a parked Stop or a new prompt.
+request="$HOME/.codex/fleet/claude-stop/$sid"
+if [ -n "$sid" ] && [ -f "$request" ]; then
+	if [ "$state" = "done" ] && printf '%s' "$payload" |
+		jq -e --arg sid "$sid" '.session_id == $sid and
+			(.agent_id | not) and (.stop_hook_active | not)' >/dev/null 2>&1
+	then
+		mv "$request" "$request.$$" 2>/dev/null || exit 0
+		(
+			trap '' HUP
+			exec "$HOME/.claude/bin/cc-codex" claude-stop "$sid" "$$" "$stamp"
+		) </dev/null >/dev/null 2>&1 &
+	else
+		rm -f "$request" 2>/dev/null
+	fi
+fi
 exit 0

@@ -184,7 +184,7 @@ with unittest.mock.patch.object(codex_fleet, 'sandbox', return_value=False):
     def test_mixed(self):
         self.assertEqual(self.cmd('cc-roster','--provider','blue').strip(),'codex')
         self.assertEqual(self.cmd('cc-roster','--provider','green').strip(),'claude')
-        self.assertIn('Codex',self.cmd('cc-peers','--tsv'))
+        self.assertIn('\tblue\n',self.cmd('cc-peers','--tsv'))
         self.hook('UserPromptSubmit',prompt='review')
         self.tokens(56000)
         self.assertIn('56%',self.hook('PostToolUse'))

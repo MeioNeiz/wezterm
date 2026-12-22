@@ -57,13 +57,16 @@ usage() {
 	cat <<'USAGE'
 cc-handover - hand a session's work to a fresh one
   --codex or --claude selects a fresh provider. Mixed transfers keep the sources.
+  Ledger leaders use named transfers even with --keep. Their source stays open
+  and frozen. A busy Claude leader's own --new waits for a clean Stop.
   cc-codex status lists reservations and acknowledgements.
 
   cc-handover [T]                    print the brief for a session (default: this one)
-  cc-handover [T] --new [--right|--down|--tab|--window]
+  cc-handover [T] --new [--right|--down|--tab|--new-tab|--window]
                                      open a fresh session, seeded with it; the source
                                      closes once the new one is on the brief and it
-                                     has stopped
+                                     has stopped. It lands beside the source, which
+                                     it replaces (--tab too); --new-tab: a new tab
   cc-handover [T] --new --keep       the source stays open while Jacob types in it, and
                                      closes 10 min after he last did (!ccx in the new
                                      one closes it sooner)
@@ -76,11 +79,14 @@ cc-handover - hand a session's work to a fresh one
                                      close the sources once you are satisfied; refused
                                      when that one is idle and cold, since pasting wakes it
   cc-handover [T] --save             just write the file and print its path
-  cc-handover [T] --fork [--right|--down|--tab|--window]
+  cc-handover [T] --fork [--right|--down|--tab|--new-tab|--window]
                                      a copy of the session, whole conversation, in a
                                      new pane; the source carries on. No brief: the copy
                                      knows everything. Refused when cold, where a fork
                                      re-reads the whole context and a brief is cheaper
+  cc-handover --new --note FILE|-    the note the successor starts from, written by the
+                                     session itself (- reads stdin). Asked for when a
+                                     session hands itself over; --no-note goes without
   cc-handover [T] --new --dry-run    print the command it would run, and stop
 
   --turns N     how many substantive replies to carry (default 3)
@@ -134,6 +140,8 @@ why=""
 dry=false
 keep=false
 again=false
+hand_note=""
+ask_note=true
 account=""
 workspace=""
 new_name=""
@@ -146,6 +154,11 @@ while (($#)); do
 	--dry-run) dry=true ;;
 	--keep) keep=true ;;
 	--again) again=true ;;
+	--no-note) ask_note=false ;;
+	--note) shift
+		[[ -n ${1:-} ]] || die "--note needs a file, or - for stdin"
+		if [[ $1 == - ]]; then hand_note=$(cat); else hand_note=$(cat -- "$1") || exit 1; fi
+		[[ -n $hand_note ]] || die "--note: empty" ;;
 	--save) action=save ;;
 	--to) shift; to=${1:-}; action=to; [[ -n $to ]] || die "--to needs a pane" ;;
 	--in) shift; in_pane=${1:-}
@@ -155,6 +168,7 @@ while (($#)); do
 	--down) split="--bottom" ;;
 	--up) split="--top" ;;
 	--tab) split="tab" ;;
+	--new-tab) split="new-tab" ;;
 	--window) split="window" ;;
 	--turns) shift; turns=${1:-3} ;;
 	--why) shift; why=${1:-} ;;
@@ -339,18 +353,20 @@ render_session() {
 		[[ -n $branch ]] && printf '  ·  branch `%s`' "$branch"
 		[[ -n $dirty && $dirty != 0 ]] && printf ' (%s uncommitted)' "$dirty"
 		printf '\n\n'
+		[[ -n $hand_note ]] && printf '**Its own note**\n\n%s\n\n' "$hand_note"
 		[[ -n $note ]] && printf '**Tracking**\n\n```\n%s\n```\n\n' "$note"
 		[[ -n $last_prompt ]] && printf '**Last asked**\n\n%s\n\n' "$(clip "$last_prompt")"
 		if [[ -n $queued ]]; then
 			printf '**Then, mid-turn**\n\n%s\n\n' "$queued"
 		fi
-		[[ -n $replies ]] && printf '**Where it got to**\n\n%s\n\n' "$replies"
+		[[ -n $replies && -z $hand_note ]] && printf '**Where it got to**\n\n%s\n\n' "$replies"
 		if [[ -n $files ]]; then
 			printf '**Files it edited**\n\n'
 			printf '%s\n' "$files" | sed 's/^/- `/; s/$/`/'
 			printf '\n'
 		fi
-		printf '**Its transcript** (read this rather than guessing)\n\n    %s\n\n' "$transcript"
+		printf '**Its transcript** (grep it for what is missing here, do not read it whole)'
+		printf '\n\n    %s\n\n' "$transcript"
 		if [[ -n $outputs ]]; then
 			printf '**What its background tasks wrote** '
 			printf '(a subagent'"'"'s is its JSONL transcript: tail it)\n\n'
@@ -514,6 +530,23 @@ for t in "${targets[@]}"; do
 done
 ((${#rows[@]} > 1)) && gather=true
 
+# A fresh launch by folder can fall back to a different login at a warning.
+# Pin a live Claude leader to its registered account, including at Stop.
+leader_account() {
+	local pid=$1 dir="" item
+	[[ $pid =~ ^[0-9]+$ && -r /proc/$pid/environ ]] ||
+		die "cannot confirm source account"
+	while IFS= read -r -d '' item; do
+		case $item in CLAUDE_CONFIG_DIR=*) dir=${item#*=} ;; esac
+	done <"/proc/$pid/environ" || die "cannot read source account"
+	# shellcheck source=bin/cc-account
+	source "$HOME/.claude/bin/cc-account" --lib
+	acct_load
+	CLAUDE_CONFIG_DIR=$dir acct_current
+	acct_env "$ACCT" || die "unregistered source account"
+	printf '%s\n' "$ACCT"
+}
+
 bridge=false
 [[ $account != codex || $provider != claude ]] || die "select one provider"
 [[ $account != codex ]] || { account=""; provider=codex; }
@@ -525,6 +558,27 @@ for row in "${rows[@]}"; do
 	[[ ! -e $HOME/.codex/fleet/records/$source_id.json ]] || bridge=true
 	if [[ $action == new || $action == to ]]; then
 		[[ ! -e $HOME/.codex/fleet/transfers/$source_id ]] || die "transfer recorded, check cc-codex status"
+		# Renaming a Claude leader and closing it bypasses named acceptance.
+		# Use the source checkout even when called from a different project.
+		source_dir=$(printf '%s\n' "$row" | cut -f6)
+		role=$("$HOME/.claude/bin/cc-codex" role "$source_id" "$source_dir") ||
+			die "cannot check coordinator ledger"
+		case $role in
+		coordinator)
+			bridge=true
+			$gather && die "hand over the coordinator separately"
+			if [[ $action == new && $provider != codex && -z $account &&
+				! -e $HOME/.codex/fleet/records/$source_id.json &&
+				-s $HOME/.claude/accounts ]]; then
+				pid=$(printf '%s\n' "$row" | cut -f7)
+				if [[ -n $pid ]]; then
+					account=$(leader_account "$pid") || exit 1
+				fi
+			fi
+			;;
+		worker) ;;
+		*) die "check coordinator ledger before handing over" ;;
+		esac
 	fi
 done
 if [[ $action == to ]]; then
@@ -545,6 +599,20 @@ if $bridge; then
 	exit $?
 fi
 
+[[ -z $hand_note ]] || ! $gather || die "--note goes with one session, not a gather"
+# The session itself is the one thing that knows what is settled: from memory its note
+# scored 8.6 of 10 against 5.0 for a brief of its last replies
+# (research/questions/handover-or-compact.md)
+if [[ $action == new && -z $hand_note ]] && $ask_note && ! $gather && ! $dry &&
+	[[ ${rows[0]%%$'\t'*} == "${CLAUDE_CODE_SESSION_ID:-}" ]]; then
+	{
+		echo "cc-handover: write the note your successor starts from, under 900 words, for the"
+		echo "next task only, then run the same command with --note - <<'NOTE' (or --note FILE)."
+		"$HOME/.claude/hooks/cc-compact-guide.sh" | tail -n +2
+	} >&2
+	exit 1
+fi
+
 # --fork: no brief, nothing closes; the warm check is the whole decision
 if [[ $action == fork ]]; then
 	$gather && die "--fork takes one session, not a gather"
@@ -560,7 +628,7 @@ if [[ $action == fork ]]; then
 	[[ $fpane != "-" || -n $in_pane || -n ${WEZTERM_PANE:-} || $split == window ]] ||
 		die "$fname has no pane to split from; use --in <pane> or --window"
 	spawn_where=$split
-	case $split in tab | window) spawn_where="--$split" ;; esac
+	case $split in tab | new-tab | window) spawn_where="--$split" ;; esac
 	spawn=(cc-spawn --cwd "${fcwd:-$PWD}" --fork "$fsid" --print-sid "$spawn_where")
 	[[ $fpane != "-" ]] && spawn+=(--from "$fpane")
 	[[ -n $in_pane ]] && spawn+=(--from "$in_pane")
@@ -742,6 +810,8 @@ file="$OUT/$first_name-$stamp.md"
 	else
 		printf 'It was handed over.\n\n'
 	fi
+	[[ -n $hand_note ]] && printf 'The note is by the session that did the work. '
+	printf 'Take what is marked settled as settled. Read only what the next action needs.\n\n'
 	if ((${#targets[@]} > 1)); then
 		printf 'Two or more sessions were working on this and their work continues here as '
 		printf 'one. Each section below is one of them.\n\n'
@@ -804,8 +874,11 @@ new)
 		die "$name has no pane to split from; use --in <pane> or --window"
 	# cc-spawn clears the inherited Claude environment. It must get --tab, not tab: its
 	# parser takes the first bare word as the start of the prompt.
+	# A successor replaces its source, so it goes beside it: cc-spawn's --tab fills any tab
+	# with room, and one session's work would move tabs at each handover
+	[[ $split == tab && -z $in_pane && $pane != "-" ]] && ! $gather && split="--right"
 	spawn_where=$split
-	case $split in tab | window) spawn_where="--$split" ;; esac
+	case $split in tab | new-tab | window) spawn_where="--$split" ;; esac
 	spawn=(cc-spawn --cwd "$cwd" --print-sid "$spawn_where")
 	[[ $pane != "-" ]] &&
 		spawn=(cc-spawn --cwd "$cwd" --print-sid --from "$pane" "$spawn_where")
