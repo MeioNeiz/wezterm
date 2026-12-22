@@ -117,6 +117,22 @@ class Guard(Scratch):
         put(self.cc/f'sessions/{pid}.json', '{"sessionId":"' + self.sid)
         self.passes()
 
+    def test_ends_t3s_own_process_once_idle(self):
+        self.session(term := self.live(), procStart=lstart(term))
+        t3 = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(t3.wait)
+        self.addCleanup(t3.kill)
+        own = dict(procStart=lstart(t3.pid))
+        put(self.cc/f'sessions/{t3.pid}.json', dict(
+            own, pid=t3.pid, sessionId=self.sid, entrypoint='t3-code', status='busy'))
+        self.assertEqual(self.ask()[0], 2)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            t3.wait(2)
+        put(self.cc/f'sessions/{t3.pid}.json', dict(
+            own, pid=t3.pid, sessionId=self.sid, entrypoint='t3-code', status='idle'))
+        self.assertEqual(t3.wait(5), -15)
+        os.kill(term, 0)
+
     def test_a_torn_file_hides_no_other(self):
         pid = self.live()
         put(self.cc/'sessions/1.json', '{"sessionId":"' + self.sid)

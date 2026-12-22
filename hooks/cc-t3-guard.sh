@@ -55,11 +55,31 @@ where_open() {
 	[[ -n $found ]] && WHERE=$found
 }
 
+# Left running, T3's process later puts the chat back on the refused message, and what the
+# terminal says next is lost to T3. Ended now, T3 starts one afresh from the file. Never
+# mid-work: with a job in the background it does not go idle, and is left alone
+end_t3_process() {
+	local f pid start end=$((SECONDS + 10))
+	for f in "${files[@]}"; do
+		IFS=$'\x1f' read -r pid start < <(jq -r --arg sid "$sid" '
+			select(.sessionId == $sid and .entrypoint == "t3-code" and .pid)
+			| "\(.pid)\u001f\(.procStart // "")"' "$f" 2>/dev/null)
+		[[ $pid =~ ^[0-9]+$ ]] && same_process "$pid" "$start" || continue
+		while ((SECONDS < end)); do
+			sleep 0.5
+			[[ $(jq -r .status "$f" 2>/dev/null) == idle ]] || continue
+			same_process "$pid" "$start" && kill "$pid"
+			break
+		done
+	done
+}
+
 while IFS=$'\x1f' read -r pid start name; do
 	[[ $pid =~ ^[0-9]+$ ]] && same_process "$pid" "$start" || continue
 	where_open "$(ps -o tty= -p "$pid" 2>/dev/null | tr -d ' ')"
 	echo "Not sent: this chat is open in $WHERE${name:+, as \"$name\"}. Carry on there," \
 		"or close it there and send this again." >&2
+	end_t3_process </dev/null >/dev/null 2>&1 &
 	exit 2
 done < <(
 	# one jq a file: a half-written one stops jq before it reaches the rest
