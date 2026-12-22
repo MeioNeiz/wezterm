@@ -600,6 +600,22 @@ folder's own (`personal, not work`, or `work till 18:00` under an override, with
 folder's nearest cap `week 19/23%`), red with `STOPPED` at a cap. Rate limits are per account: `cache/rate-limits` for `~/.claude`'s,
 `rate-limits-<name>` for the others; the right status shows each, prefixed by name.
 
+## cc-t3: T3 Code threads
+
+A T3 thread is a normal Claude session that T3 drives: `cc-t3 open` resumes it in a pane,
+and T3 carries on once that pane closes. `cc-t3 --help` has the commands and exit codes,
+`docs/notes/t3.md` what was measured.
+
+- **One side at a time.** Both open and both talking splits the transcript for good.
+  `cc-t3 send` and `hooks/cc-t3-guard.sh` refuse while a terminal holds the session,
+  `cc-t3 open` while T3 is mid-turn
+- T3's history never shows turns made in a pane, though its Claude knows them
+- The work login needs that provider's homePath empty, any other its own config folder
+- `t3_db` in cc-t3 is the only reader of T3's private database: the place to look when a
+  T3 update breaks something
+- `cc-pace` takes T3's figures ("by T3") when an account's own are over 10 min old
+- Linux/WSL, by reading only: `open` should fail until T3 releases the session, 2 min
+
 ## cc-privacy: the privacy dot, without the noise
 
 macOS cannot be told to skip an app for the dot by Control Centre, and AltTab and DockDoor

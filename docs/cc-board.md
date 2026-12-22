@@ -71,6 +71,14 @@ too, dropping the notes before the keys. Check both axes after touching a layout
                 assert len(lines) <= h and max(map(len, lines)) <= w, (h, w, view)
     EOF
 
+## T3 threads
+
+Threads no pane holds, from `cc-t3 list` in the background: a slow or broken T3 costs the
+board nothing. They sit last, under T3. Enter opens one in a new tab, or shows why not. A
+workspace's board shows only threads in, above or below its panes' folders. After 3 days
+untouched one shows only while busy or asking. `--tsv` leaves them out: its pickers jump
+to panes.
+
 ## the tab bar
 
 Label width comes from **whichever ceiling the live tab bar actually imposes**, and the two
