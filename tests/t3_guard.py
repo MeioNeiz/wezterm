@@ -271,5 +271,69 @@ esac
         self.assertEqual((self.home/'actions').read_text(), 'activate-pane --pane-id 9\n')
 
 
+class Pace(Scratch):
+    """The default account is work; its statusLine figures are 20 min old, at 10%."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = int(time.time())
+        self.week = self.now + 3*86400
+        (self.bin/'cc-account').symlink_to(REPO/'bin/cc-account')
+        put(self.cc/'accounts', 'work ~/.claude me@work.example *\n')
+        put(self.cc/'account-limits', '')
+        put(self.home/'.t3/userdata/server-runtime.json', dict(pid=self.live()))
+        self.cache(1200)
+
+    def cache(self, age):
+        put(self.cc/'cache/rate-limits',
+            f'{self.now - age}\t10\t{self.now + 7200}\t20\t{self.week}\t-\n')
+
+    def account(self, email='Me@work.example', used=40.6, age=60, week=None, driver='claudeAgent'):
+        def iso(t):
+            return time.strftime('%Y-%m-%dT%H:%M:%S.123Z', time.gmtime(t))
+        return dict(driver=driver, email=email, limits=dict(checkedAt=iso(self.now - age), windows=[
+            dict(id='five_hour', usedPercent=used, resetsAt=iso(self.now + 7200)),
+            dict(id='seven_day', usedPercent=50, resetsAt=iso(week or self.week))]))
+
+    def pace(self, *accounts):
+        put(self.home/'.local/bin/t3', "#!/bin/bash\necho \"$@\" >>\"$HOME/calls\"\ncat <<'X'\n"
+            + json.dumps(dict(accounts=accounts)) + '\nX\n', 0o755)
+        r = subprocess.run([REPO/'bin/cc-pace', self.home, '-v'], env=self.env,
+                           capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.stderr, '')
+        return r.stdout
+
+    def test_newer_t3_figures(self):
+        out = self.pace(self.account())
+        self.assertIn('work 40/100%', out)
+        self.assertIn('by T3', out)
+        self.assertEqual((self.home/'calls').read_text(), 'usage limits\n')
+
+    def test_left_as_it_is(self):
+        other = self.week + 86400
+        for why, accounts in dict(
+            unknown=[self.account('someone@else.example')], codex=[self.account(driver='codex')],
+            older=[self.account(age=1800)], another_plan=[self.account(week=other)],
+            two_plans=[self.account(), self.account(week=other)], none=[],
+            no_email=[self.account(None)], no_window=[dict(self.account(), limits=dict(
+                checkedAt=None, windows=[]))]).items():
+            with self.subTest(why):
+                out = self.pace(*accounts)
+                self.assertIn('work 10/100%', out)
+                self.assertNotIn('T3', out)
+
+    def test_t3_not_asked(self):
+        self.cache(60)
+        self.assertIn('work 10/100%', self.pace(self.account()))
+        self.cache(1200)
+        dead = subprocess.Popen(['true'])
+        dead.wait()
+        put(self.home/'.t3/userdata/server-runtime.json', dict(pid=dead.pid))
+        self.assertIn('work 10/100%', self.pace(self.account()))
+        (self.home/'.t3/userdata/server-runtime.json').unlink()
+        self.assertIn('work 10/100%', self.pace(self.account()))
+        self.assertFalse((self.home/'calls').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

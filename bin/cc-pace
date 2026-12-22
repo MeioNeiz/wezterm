@@ -12,10 +12,12 @@
 # the window's average so far. Made for a coordinator's periodic check: silent when on
 # pace, so it costs nothing then. An account stopped on a weekly cap has no room: give one
 # that must last the week a per-day 7d stop in account-limits (see ~/personal/meiolol's).
+# Figures are the statusLine's; once those are STALE, a running T3 Code's if newer.
 
 source "$HOME/.claude/bin/cc-account" --lib
 set -u
 PACE_EARLY=${PACE_EARLY:-900}
+STALE=600 # as old as wezterm.lua's right status still shows
 SAMPLES="$ACCT_HOME/cache/pace"
 dir=$PWD verbose=false
 for a; do
@@ -48,13 +50,54 @@ stop5() {
 	echo "$s"
 }
 
+T3_LIMITS=""
+T3_ASKED=false
+# T3's cached Claude limits, asked for once and only while its server lives
+t3_limits() {
+	local f="${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json" line="" t3
+	$T3_ASKED && return
+	T3_ASKED=true
+	[[ -r $f ]] && read -r -d '' line <"$f"
+	[[ $line =~ \"pid\":\ *([0-9]+) ]] && kill -0 "${BASH_REMATCH[1]}" 2>/dev/null || return
+	t3=$(PATH="$PATH:$HOME/.local/bin" command -v t3) || return
+	T3_LIMITS=$(perl -e 'alarm 5; exec @ARGV' "$t3" usage limits 2>/dev/null)
+}
+
+# T3's reading for account $1 into r5, r5_at, if newer than $2. Matched by login email, and
+# one email can hold two plans: a weekly reset other than the $3 on file is another login's,
+# and so are two T3 logins that disagree. Either way the account stays as it is
+from_t3() {
+	local k="acct_email_$1" at=$2 week=$3 got
+	[[ ${!k:-} == *@* ]] || return 1
+	t3_limits
+	[[ -n $T3_LIMITS ]] || return 1
+	got=$(jq -r --arg email "${!k}" --argjson at "$at" --argjson week "$week" --argjson now "$now" '
+		def ep: if . == null then 0 else sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 end;
+		def near($a; $b): ($a - $b) | . < 3600 and . > -3600;
+		[.accounts[] | select(.driver == "claudeAgent"
+				and ((.email // "") | ascii_downcase) == ($email | ascii_downcase))
+			| .limits | (.windows | map({key: .id, value: .}) | from_entries) as $w
+			| select($w.five_hour.usedPercent != null)
+			| {at: (.checkedAt | ep), p: ($w.five_hour.usedPercent | floor),
+				r: ($w.five_hour.resetsAt | ep), week: ($w.seven_day.resetsAt | ep)}]
+		| select(length > 0) | .[0].week as $first | select(all(.[]; near(.week; $first)))
+		| max_by(.at) | select(.at > $at and .at <= $now + 60)
+		| select($week <= $now or near(.week; $week))
+		| "\(.p) \(.r)"' <<<"$T3_LIMITS" 2>/dev/null)
+	[[ $got =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+	r5=${got% *} r5_at=${got#* }
+}
+
 room=0 rate=0 end=0 parts="" known=true
 for acct in $pool; do
 	acct_suffix "$acct"
-	r5=0 r5_at=0
+	r5=0 r5_at=0 at=0 r7_at=0 via=""
 	f="$ACCT_HOME/cache/rate-limits$ACCT_SUFFIX"
-	[[ -r $f ]] && IFS=$'\t' read -r _ r5 r5_at _ <"$f"
+	[[ -r $f ]] && IFS=$'\t' read -r at r5 r5_at _ r7_at _ <"$f"
 	[[ $r5 =~ ^[0-9]+$ && $r5_at =~ ^[0-9]+$ ]] || r5=0 r5_at=0
+	[[ $at =~ ^[0-9]+$ ]] || at=0
+	[[ $r7_at =~ ^[0-9]+$ ]] || r7_at=0
+	((now - at > STALE)) && from_t3 "$acct" "$at" "$r7_at" && via=" by T3"
 	stop=$(stop5 "$acct")
 	acct_limits "$acct" "$dir"
 	if [[ $LIM_STOP == *" week "* ]]; then
@@ -65,13 +108,13 @@ for acct in $pool; do
 	if ((r5_at <= now)); then
 		room=$((room + stop))
 		((end == 0 || now + 18000 < end)) && end=$((now + 18000))
-		parts+="${parts:+, }$acct 0/$stop% not started"
+		parts+="${parts:+, }$acct 0/$stop% not started$via"
 		continue
 	fi
 	printf '%s\t%s\t%s\t%s\n' "$now" "$acct" "$r5" "$r5_at" >>"$SAMPLES"
 	((stop > r5)) && room=$((room + stop - r5))
 	((end == 0 || r5_at < end)) && end=$r5_at
-	parts+="${parts:+, }$acct $r5/$stop% to $(hhmm "$r5_at")"
+	parts+="${parts:+, }$acct $r5/$stop% to $(hhmm "$r5_at")$via"
 	# points per hour x100: the oldest sample 20-90 min back in this window, else the
 	# window's average since it began
 	r=$(awk -F'\t' -v a="$acct" -v at="$r5_at" -v now="$now" -v p="$r5" '
