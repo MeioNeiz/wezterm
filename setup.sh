@@ -139,6 +139,7 @@ def hook($arg): { type: "command", command: ("\"$HOME/.claude/hooks/wezterm-pane
 def limits($arg): { type: "command", command: ("\"$HOME/.claude/hooks/cc-limits.sh\" " + $arg), timeout: 5 };
 def hold($arg): { type: "command", command: ("\"$HOME/.claude/hooks/cc-hold.sh\" " + $arg), timeout: 5 };
 def nag($arg): { type: "command", command: ("\"$HOME/.claude/hooks/cc-context-nag.sh\" " + $arg), timeout: 5 };
+def t3guard: { type: "command", command: "\"$HOME/.claude/hooks/cc-t3-guard.sh\"", timeout: 5 };
 def norm: gsub("\""; "") | sub("^~"; "$HOME") | split($home) | join("$HOME");
 # A list, not an object: one event can want two groups with different matchers
 [
@@ -146,7 +147,7 @@ def norm: gsub("\""; "") | sub("^~"; "$HOME") | split($home) | join("$HOME");
 		{ type: "command", command: "\"$HOME/.claude/hooks/wezterm-session-map.sh\"" },
 		{ type: "command", command: "\"$HOME/.claude/bin/cc-tint\"", timeout: 5 }
 	] } },
-	{ key: "UserPromptSubmit", value: { hooks: [hook("working"), limits("prompt"), hold("prompt"), nag("prompt")] } },
+	{ key: "UserPromptSubmit", value: { hooks: [hook("working"), limits("prompt"), hold("prompt"), nag("prompt"), t3guard] } },
 	{ key: "PreToolUse", value: { hooks: [limits("tool")] } },
 	{ key: "PreToolUse", value: { matcher: "SendMessage|Bash", hooks: [hold("tool")] } },
 	{ key: "PostToolUse", value: { hooks: [{ type: "command", command: "\"$HOME/.claude/hooks/cc-context-nag.sh\"", timeout: 5 }] } },
