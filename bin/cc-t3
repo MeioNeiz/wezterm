@@ -1,0 +1,451 @@
+#!/bin/bash
+# T3 Code threads as fleet sessions: list, start, message, open in a pane. T3's own CLI does
+# every write; only t3_db reads its private database, for what the CLI never prints
+
+set -u
+# The GUI runs these with PATH=/usr/bin:/bin:/usr/sbin:/sbin
+PATH="$HOME/.claude/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+# shellcheck source=/dev/null
+source "$HOME/.claude/bin/cc-account" --lib
+
+readonly T3_DATA="${T3CODE_HOME:-$HOME/.t3}/userdata"
+readonly REGISTRY="$HOME/.claude/sessions"
+readonly PROMPT_CACHE_TTL=3600
+readonly US=$'\x1f'
+readonly E_OPEN=3 E_BUSY=4 E_COLD=5 E_DOWN=6
+
+usage() {
+	cat <<'USAGE'
+cc-t3 - T3 Code threads in the fleet
+
+  cc-t3 list [--json]   every project's threads, newest first. TSV, absent is `-`:
+                        thread, sid, name, state, account, cwd, updated_epoch
+                        state: busy idle asking errored, as T3 knows it (turns made in a
+                        terminal show in cc-roster only)
+  cc-t3 start [--account A] [--name N] [--model M] [--cwd D] [--worktree REF] <prompt|->
+                        prints thread<TAB>sid. --cwd is inside a T3 project
+  cc-t3 send <T> <text|-> [--wait] [--force]
+                        busy: its next turn. asking: the answer. --wait prints the reply
+  cc-t3 open <T> [--force] [cc-spawn placement flags]
+                        the thread in a pane, on its own account; prints the pane
+  cc-t3 of <T>          thread<TAB>sid
+
+<T>: a thread id, a session id, or a name as cc-roster folds it.
+Exit: 0 done, 1 failed, 3 open in a pane, 4 T3 is mid-turn (open), 5 cold without
+--force, 6 no T3 server running.
+USAGE
+}
+
+die() {
+	echo "cc-t3: $*" >&2
+	exit 1
+}
+quit() {
+	local rc=$1
+	shift
+	echo "cc-t3: $*" >&2
+	exit "$rc"
+}
+
+# The runtime file outlives a crash, so the port has to answer too
+need_server() {
+	local line="" host port
+	if ! command -v t3 >/dev/null; then quit $E_DOWN "T3 Code is not installed (no t3 command)"; fi
+	[[ -r $T3_DATA/server-runtime.json ]] && read -r -d '' line <"$T3_DATA/server-runtime.json"
+	if [[ $line =~ \"origin\":\ *\"http://([^\"/]+):([0-9]+) ]]; then
+		host=${BASH_REMATCH[1]}
+		port=${BASH_REMATCH[2]}
+		(exec 3<>"/dev/tcp/$host/$port") 2>/dev/null && return 0
+	fi
+	quit $E_DOWN "T3 Code is not running"
+}
+
+# The one place that knows T3's private schema (0.1.18). JSON on stdout.
+#   rows         every thread, with the state T3's own CLI would derive
+#   notice <run> what T3 noted on a run: a hook's refusal lands here, not in the reply
+#   asks <thread> its open questions
+t3_db() {
+	local db="$T3_DATA/statev2.sqlite" p=orchestration_v2_projection sql out arg=${2:-}
+	arg=${arg//\'/\'\'}
+	case $1 in
+	rows) sql="
+		SELECT json_object('thread', t.thread_id, 'title', t.title, 'driver', pt.driver,
+			'instance', t.provider_instance_id,
+			'sid', json_extract(pt.payload_json, '\$.nativeThreadRef.nativeId'),
+			'cwd', coalesce(json_extract(t.payload_json, '\$.worktreePath'), p.workspace_root),
+			'updated', CAST(strftime('%s', t.updated_at) AS INTEGER),
+			'ran', (SELECT CAST(strftime('%s', max(r.completed_at)) AS INTEGER)
+				FROM ${p}_runs r WHERE r.thread_id = t.thread_id),
+			'finished', EXISTS (SELECT 1 FROM ${p}_runs r
+				WHERE r.thread_id = t.thread_id AND r.status = 'completed'),
+			'state', CASE
+				WHEN EXISTS (SELECT 1 FROM ${p}_runtime_requests q
+					WHERE q.thread_id = t.thread_id AND q.status = 'pending') THEN 'asking'
+				WHEN EXISTS (SELECT 1 FROM ${p}_runs r WHERE r.thread_id = t.thread_id
+					AND r.status NOT IN ('completed', 'failed', 'interrupted', 'cancelled',
+						'rolled_back'))
+					OR json_array_length(pt.payload_json, '\$.pendingBackgroundTasks') > 0
+					THEN 'busy'
+				WHEN (SELECT r.status FROM ${p}_runs r WHERE r.thread_id = t.thread_id
+					ORDER BY r.ordinal DESC LIMIT 1) = 'failed' THEN 'errored'
+				ELSE 'idle' END)
+		FROM ${p}_threads t
+		JOIN projection_projects p ON p.project_id = t.project_id
+		LEFT JOIN ${p}_provider_threads pt ON pt.provider_thread_id = t.active_provider_thread_id
+		WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL
+			AND coalesce(json_extract(t.payload_json, '\$.lineage.relationshipToParent'), '')
+				<> 'subagent'
+		ORDER BY t.updated_at DESC;" ;;
+	notice) sql="SELECT json_extract(payload_json, '\$.message') FROM ${p}_turn_items
+		WHERE run_id = '$arg' AND type = 'system_notice' ORDER BY ordinal;" ;;
+	asks) sql="SELECT json_extract(j.value, '\$.question') || coalesce(' (' ||
+			(SELECT group_concat(json_extract(o.value, '\$.label'), ' | ')
+				FROM json_each(j.value, '\$.options') o) || ')', '')
+		FROM ${p}_turn_items i, json_each(i.payload_json, '\$.questions') j
+		WHERE i.thread_id = '$arg' AND i.type = 'user_input_request' AND i.status = 'waiting';" ;;
+	esac
+	command -v sqlite3 >/dev/null || die "needs sqlite3 to read T3's threads"
+	if ! out=$(sqlite3 -readonly -cmd '.timeout 2000' "$db" "$sql" 2>&1); then
+		die "T3's database does not read as in 0.1.18, so t3_db in cc-t3 needs updating:" \
+			"${out%%$'\n'*}"
+	fi
+	printf '%s\n' "$out"
+}
+
+# "<account><US><folder>" a line, for jq
+accounts() {
+	local name k
+	acct_load
+	for name in $ACCT_NAMES; do
+		k="acct_dir_$name"
+		printf '%s%s%s\n' "$name" "$US" "${!k}"
+	done
+}
+
+# cc-roster's fold
+readonly JQ_KEY='def key: ascii_downcase | sub("^\\s+"; "") | sub("\\s+$"; "") | gsub("\\s+"; "-");'
+
+# Claude providers and the folder each logs in from. An empty homePath is ~/.claude; one
+# set to it is another keychain entry, so it is no account at all
+readonly JQ_PROVIDERS="$JQ_KEY"'
+	def tidy: sub("^~(?=/|$)"; $home) | sub("(?<=.)/+$"; "");
+	($accounts | split("\n") | map(split("\u001f") | select(length == 2)
+		| {key: .[1], value: .[0]}) | from_entries) as $by_dir
+	| (($settings[0].providerInstances // {}) | {claudeAgent: {driver: "claudeAgent"}} + .
+		| to_entries | map(select(.value.driver == "claudeAgent")
+			| ((.value.config.homePath // "") | tidy) as $h
+			| {id: .key, on: (.value.enabled != false), home: $h, label: .value.displayName,
+				account: (if $h == "" then ($by_dir[$home + "/.claude"] // null)
+					elif $h == $home + "/.claude" then null else $by_dir[$h] end)})) as $providers |'
+
+with_providers() { # [jq options] <filter>
+	local settings="$T3_DATA/settings.json"
+	[[ -r $settings ]] || settings=/dev/null
+	jq --arg home "$HOME" --arg accounts "$(accounts)" --slurpfile settings "$settings" \
+		"${@:1:$#-1}" "$JQ_PROVIDERS ${!#}"
+}
+
+# Threads as JSON lines: thread, sid, name, state, account, cwd, updated_epoch, driver, ran
+threads() {
+	local raw
+	raw=$(t3_db rows) || exit 1
+	with_providers -cn --arg rows "$raw" '
+		($rows | split("\n") | map(select(. != "") | fromjson)) as $all
+		| ($all | map(select(.driver == "claudeAgent" and .finished == 1))) as $ran
+		| if ($ran | length) > 0 and all($ran[]; .sid == null) then error("no session ids") else . end
+		| $all[] | .instance as $i
+		| {thread, sid, name: ((.title // "") | key | if . == "" then null else . end), state,
+			account: (if (.driver // "claudeAgent") == "claudeAgent"
+				then first($providers[] | select(.id == $i) | .account) // null
+				else .driver end),
+			cwd, updated_epoch: .updated, driver, ran}' 2>/dev/null ||
+		die "T3's database or settings no longer read as in 0.1.18: t3_db in cc-t3 needs updating"
+}
+
+# Sets T_THREAD T_SID T_NAME T_STATE T_ACCOUNT T_CWD T_DRIVER T_RAN; the rest is empty if absent
+find_thread() {
+	local rows found n
+	rows=$(threads) || exit $?
+	found=$(jq -rs --arg want "$1" "$JQ_KEY"'
+		(map(select(.thread == $want or .sid == $want))
+			| if length > 0 then . else null end)
+			// map(select(.name != null and .name == ($want | key)))
+		| .[] | [.thread, .sid, .name, .state, .account, .cwd, .driver, .ran]
+		| map(. // "" | tostring) | join("\u001f")' <<<"$rows")
+	[[ -n $found ]] || die "no T3 thread \"$1\""
+	n=$(grep -c '' <<<"$found")
+	((n == 1)) || die "\"$1\" names $n threads, use an id:" \
+		"$(cut -d "$US" -f1 <<<"$found" | tr '\n' ' ')"
+	IFS=$US read -r T_THREAD T_SID T_NAME T_STATE T_ACCOUNT T_CWD T_DRIVER T_RAN <<<"$found"
+}
+
+# The pid of a claude other than T3's own that has the session open. One still at its trust
+# prompt or loading has no readable registry file yet, only its command line; once it has
+# one, that line may be stale (/clear, /resume)
+holder() {
+	local pid other
+	# One line a file. jq over the files would stop at one caught half written
+	for pid in $(awk 1 "$REGISTRY"/*.json 2>/dev/null | jq -rR --arg s "$1" 'fromjson?
+		| select(.sessionId == $s and .entrypoint != "t3-code") | .pid'); do
+		kill -0 "$pid" 2>/dev/null && { printf '%s' "$pid"; return 0; }
+	done
+	for pid in $(ps -axo pid=,tty=,command= | awk -v s="$1" '
+		$2 !~ /^[?]+$/ && $3 ~ /(^|\/)claude$/ && $0 ~ ("--resume[ =]" s) { print $1 }'); do
+		other=$(jq -r '.sessionId // empty' "$REGISTRY/$pid.json" 2>/dev/null)
+		[[ -z $other || $other == "$1" ]] && { printf '%s' "$pid"; return 0; }
+	done
+	return 1
+}
+
+# Two writers split the transcript for good. The pane is read off the tty: cc-roster --pane
+# answers nothing while T3's idle process is registered under the same session id
+refuse_held() {
+	local pid pane
+	[[ -n $T_SID ]] && pid=$(holder "$T_SID") || return 0
+	pane=$("$HOME/.claude/bin/wzcli" list --format json 2>/dev/null |
+		jq -r --arg t "/dev/$(ps -o tty= -p "$pid" | tr -d ' ')" \
+			'first(.[] | select(.tty_name == $t) | .pane_id) // empty')
+	if [[ $pane =~ ^[0-9]+$ ]]; then pane="pane $pane"; else pane="a terminal (pid $pid)"; fi
+	quit $E_OPEN "${T_NAME:-$T_THREAD} is open in $pane: talk to it there, or close it first"
+}
+
+# Warm till the later of what a terminal's statusLine recorded and T3's last turn plus the
+# TTL: T3's turns have no statusLine, a terminal's never reach T3
+refuse_cold() {
+	local now exp="" until=0
+	case $T_STATE in busy | asking) return 0 ;; esac
+	[[ $T_RAN =~ ^[0-9]+$ ]] && until=$((T_RAN + PROMPT_CACHE_TTL))
+	# No field is ever empty in that file
+	[[ -n $T_SID && -r $HOME/.claude/cache/context/$T_SID ]] &&
+		IFS=$'\t' read -r _ _ _ exp _ <"$HOME/.claude/cache/context/$T_SID"
+	[[ $exp =~ ^[0-9]+$ ]] && ((exp > until)) && until=$exp
+	now=$(date +%s)
+	((until == 0 || now < until)) && return 0
+	quit $E_COLD "${T_NAME:-$T_THREAD} is cold: waking it pays for its whole context again." \
+		"Start a fresh one from its transcript (--force does it anyway)"
+}
+
+cmd_list() {
+	local json=false rows
+	case ${1:-} in --json) json=true; shift ;; esac
+	(($# == 0)) || die "list takes only --json"
+	need_server
+	rows=$(threads) || exit $?
+	if $json; then
+		jq -s 'map(del(.driver, .ran))' <<<"$rows"
+	else
+		jq -r '[.thread, .sid, .name, .state, .account, .cwd, .updated_epoch]
+			| map(. // "-") | @tsv' <<<"$rows"
+	fi
+}
+
+cmd_of() {
+	(($# == 1)) || die "of needs one thread, session id or name"
+	need_server
+	find_thread "$1"
+	printf '%s\t%s\n' "$T_THREAD" "${T_SID:--}"
+}
+
+cmd_start() {
+	local account="" name="" model="" cwd=$PWD ref="" out err rc instance rows sid state
+	while (($#)); do
+		case $1 in
+		--account | --name | --model | --cwd | --worktree) [[ -n ${2:-} ]] || die "$1 needs a value" ;;
+		esac
+		case $1 in
+		--account) account=$2; shift 2 ;;
+		--name) name=$2; shift 2 ;;
+		--model) model=$2; shift 2 ;;
+		--cwd) cwd=$2; shift 2 ;;
+		--worktree) ref=$2; shift 2 ;;
+		--) shift; break ;;
+		-) break ;;
+		-*) die "unknown option $1" ;;
+		*) break ;;
+		esac
+	done
+	(($# == 1)) && [[ -n $1 ]] || die "start needs one prompt, or - to read it"
+	[[ -d $cwd ]] || die "no such directory: $cwd"
+	cwd=$(cd "$cwd" && pwd -P)
+	need_server
+
+	acct_load
+	if [[ -n $ACCT_NAMES ]]; then
+		[[ -n $account ]] || { acct_start "$cwd" new; account=$ACCT; }
+		acct_env "$account" || die "no account \"$account\" in $ACCT_FILE"
+	elif [[ -n $account ]]; then
+		die "--account: no accounts set up ($ACCT_FILE)"
+	fi
+	# Without a map there is one login, the default folder's
+	instance=$(with_providers -rn --arg a "$account" '
+		[$providers[] | select(.on) | select(if $a == "" then .home == "" else .account == $a end)]
+		| (map(select(.id == "claudeAgent")) + .)[0].id // empty') ||
+		die "T3's settings.json does not read"
+	if [[ -z $instance ]]; then
+		local k="acct_dir_$account" want
+		want="set to ${!k:-}"
+		[[ ${!k:-} == "$ACCT_HOME" || -z $account ]] && want="left empty"
+		die "no enabled T3 Claude provider logs in as ${account:-the default account}: one needs" \
+			"its homePath $want (T3 Settings, Providers). Now: $(with_providers -rn '
+				$providers | map("\(.label // .id) \(if .home == "" then "empty" else .home end)"
+					+ (if .on then "" else " (off)" end)) | join(", ")')"
+	fi
+	# T3 wants a model with its provider: the one a terminal session would get
+	if [[ -z $model ]]; then
+		model=$(jq -r '.model // empty' "$HOME/.claude/settings.json" 2>/dev/null)
+		[[ -n $model && $model != default ]] || model=opus
+	fi
+
+	local args=(thread start "$cwd" - --provider "$instance" --model "$model" --json)
+	[[ -n $name ]] && args+=(--title "$name")
+	[[ -n $ref ]] && args+=(--worktree "$ref")
+	err=$(mktemp) || exit 1
+	# shellcheck disable=SC2064
+	trap "rm -f '$err'" EXIT
+	if [[ $1 == - ]]; then out=$(t3 "${args[@]}" 2>"$err"); else
+		out=$(printf '%s' "$1" | t3 "${args[@]}" 2>"$err")
+	fi
+	rc=$?
+	T_THREAD=$(jq -r '.threadId // empty' <<<"$out" 2>/dev/null)
+	if ((rc != 0)) || [[ -z $T_THREAD ]]; then
+		out=$(tail -1 "$err")
+		[[ $out == "No T3 Code project"* ]] && out="$cwd is in no T3 project: t3 project add <repo>"
+		die "${out:-T3 started nothing}"
+	fi
+	# The session id appears once T3 has made the worktree and launched Claude
+	SECONDS=0
+	while ((SECONDS < 60)); do
+		rows=$(threads) || { printf '%s\t-\n' "$T_THREAD"; exit 1; }
+		IFS=$US read -r sid state < <(jq -r --arg t "$T_THREAD" 'select(.thread == $t)
+			| "\(.sid // "")\u001f\(.state)"' <<<"$rows")
+		[[ -n ${sid:-} ]] && { printf '%s\t%s\n' "$T_THREAD" "$sid"; return 0; }
+		[[ ${state:-} == errored ]] && break
+		sleep 0.1
+	done
+	printf '%s\t-\n' "$T_THREAD"
+	die "the thread is there but T3 has not started Claude on it: t3 thread show $T_THREAD"
+}
+
+# What a finished `t3 thread send --wait --json` means. T3 exits 0 on a hook's refusal
+explain() {
+	local out=$1 status reply error run why
+	status=$(jq -r '.status // empty' <<<"$out" 2>/dev/null)
+	run=$(jq -r '.runId // empty' <<<"$out" 2>/dev/null)
+	case $status in
+	completed)
+		reply=$(jq -r '.reply // empty' <<<"$out")
+		[[ -n $reply ]] && { printf '%s\n' "$reply"; return 0; }
+		why=$(t3_db notice "$run") || exit 1
+		# T3 repeats the whole prompt after the reason
+		why=${why%%$'\n\n'"Original prompt:"*}
+		why=$(printf '%s' "$why" | tr -s '\n' ' ')
+		why=${why% }
+		[[ -n $why ]] && die "no reply: $why"
+		die "no reply: the turn finished without a word (t3 thread show $T_THREAD)" ;;
+	waiting)
+		why=$(t3_db asks "$T_THREAD") || exit 1
+		die "no reply yet, it is asking: ${why:-something only T3 shows}." \
+			"Answer with cc-t3 send" ;;
+	"") return 1 ;;
+	*)
+		error=$(jq -r '.error // empty' <<<"$out")
+		die "no reply: the turn ended $status${error:+: $error}" ;;
+	esac
+}
+
+cmd_send() {
+	local wait=false force=false words=() out err rc
+	while (($#)); do
+		case $1 in
+		--wait) wait=true ;;
+		--force) force=true ;;
+		--) shift; while (($#)); do words+=("$1"); shift; done; break ;;
+		*) words+=("$1") ;;
+		esac
+		shift
+	done
+	((${#words[@]} == 2)) && [[ -n ${words[1]} ]] || die "send needs a thread and one text, or - to read it"
+	need_server
+	find_thread "${words[0]}"
+	refuse_held
+	$force || refuse_cold
+
+	local args=(thread send "$T_THREAD" -)
+	$wait && args+=(--wait --json)
+	err=$(mktemp) || exit 1
+	# shellcheck disable=SC2064
+	trap "rm -f '$err'" EXIT
+	if [[ ${words[1]} == - ]]; then out=$(t3 "${args[@]}" 2>"$err"); else
+		out=$(printf '%s' "${words[1]}" | t3 "${args[@]}" 2>"$err")
+	fi
+	rc=$?
+	if $wait; then
+		explain "$out" && return 0
+	elif ((rc == 0)); then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	need_server
+	out=$(tail -1 "$err")
+	die "${out:-t3 thread send failed ($rc)}"
+}
+
+cmd_open() {
+	local target=${1:-} force=false dry=false flags=() pane
+	[[ -n $target && $target != -* ]] || die "open needs a thread, session id or name"
+	shift
+	while (($#)); do
+		case $1 in
+		--force) force=true ;;
+		--dry-run) dry=true; flags+=("$1") ;;
+		--right | --left | --top | --bottom | --up | --down | --tab | --new-tab | --window | --squeeze)
+			flags+=("$1") ;;
+		--from | --workspace)
+			[[ -n ${2:-} ]] || die "$1 needs a value"
+			flags+=("$1" "$2")
+			shift ;;
+		*) die "open takes --force and cc-spawn's placement flags, not \"$1\"" ;;
+		esac
+		shift
+	done
+	need_server
+	find_thread "$target"
+	[[ ${T_DRIVER:-claudeAgent} == claudeAgent ]] || die "${T_NAME:-$T_THREAD} is a $T_DRIVER thread, not Claude"
+	refuse_held
+	case $T_STATE in
+	busy) quit $E_BUSY "T3 is mid-turn on ${T_NAME:-$T_THREAD}: open it when the turn ends" ;;
+	asking) quit $E_BUSY "T3 is mid-turn on ${T_NAME:-$T_THREAD}, asking: answer with cc-t3 send" ;;
+	esac
+	[[ -n $T_SID ]] || die "${T_NAME:-$T_THREAD} has no Claude session yet"
+	$force || refuse_cold
+	acct_load
+	if [[ -n $ACCT_NAMES ]]; then
+		[[ -n $T_ACCOUNT ]] ||
+			die "T3's provider for ${T_NAME:-$T_THREAD} matches no account in $ACCT_FILE"
+		flags+=(--account "$T_ACCOUNT")
+	fi
+	# Else the pane goes by a name Claude derives from the folder
+	[[ -n $T_NAME ]] && flags+=(--name "$T_NAME")
+	pane=$("$HOME/.claude/bin/cc-spawn" --resume "$T_SID" --cwd "$T_CWD" ${flags[@]+"${flags[@]}"}) ||
+		exit 1
+	printf '%s\n' "$pane"
+	$dry && return 0
+	# So that a send right after this one sees the terminal
+	SECONDS=0
+	until holder "$T_SID" >/dev/null; do
+		((SECONDS < 10)) || die "pane $pane opened but no Claude is running in it"
+		sleep 0.1
+	done
+}
+
+cmd=${1:-}
+(($#)) && shift
+case $cmd in
+list) cmd_list "$@" ;;
+start) cmd_start "$@" ;;
+send) cmd_send "$@" ;;
+open) cmd_open "$@" ;;
+of) cmd_of "$@" ;;
+-h | --help) usage ;;
+*) usage >&2; exit 1 ;;
+esac

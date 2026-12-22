@@ -1,0 +1,387 @@
+"""cc-t3 against a planted T3 database and a fake t3. Run with python3 -B tests/t3.py."""
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+P = 'orchestration_v2_projection'
+SCHEMA = f'''
+create table {P}_threads (thread_id, project_id, title, active_provider_thread_id, updated_at,
+    archived_at, deleted_at, payload_json, provider_instance_id);
+create table {P}_provider_threads (provider_thread_id, thread_id, driver, payload_json);
+create table {P}_runs (run_id, thread_id, ordinal, status, completed_at);
+create table {P}_runtime_requests (thread_id, status);
+create table {P}_turn_items (run_id, thread_id, ordinal, type, status, payload_json);
+create table projection_projects (project_id, workspace_root, deleted_at);
+'''
+FAKE_T3 = '''#!/bin/bash
+printf '%s\\n' "$@" >"$HOME/t3.args"
+[[ " $* " == *" - "* ]] && cat >"$HOME/t3.stdin"
+[[ -f $HOME/t3.err ]] && cat "$HOME/t3.err" >&2
+cat "$HOME/t3.out"
+exit "$(cat "$HOME/t3.rc")"
+'''
+FAKE_SPAWN = '''#!/bin/bash
+printf '%s\\n' "$@" >"$HOME/spawn.args"
+[[ -f $HOME/spawn.fail ]] && { echo "cc-spawn: no" >&2; exit 1; }
+[[ -f $HOME/registry.next ]] && cp "$HOME/registry.next" "$HOME/.claude/sessions/9.json"
+echo 77
+'''
+
+
+def iso(age):
+    at = datetime.fromtimestamp(time.time() - age, timezone.utc)
+    return at.strftime('%Y-%m-%dT%H:%M:%S.000Z')
+
+
+def sid(n):
+    return f'{n:08d}-0000-4000-8000-000000000000'
+
+
+class T3(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = h = Path(tmp.name).resolve()
+        self.data = h/'t3/userdata'
+        self.bin = h/'.claude/bin'
+        self.registry = h/'.claude/sessions'
+        self.context = h/'.claude/cache/context'
+        self.repo = h/'repo'
+        for d in (self.data, self.bin, self.registry, self.context, self.repo):
+            d.mkdir(parents=True)
+        for name in ('cc-t3', 'cc-account'):
+            (self.bin/name).symlink_to(REPO/'bin'/name)
+        self.script('t3', FAKE_T3)
+        self.script('cc-spawn', FAKE_SPAWN)
+        self.script('wzcli', '#!/bin/bash\necho "[]"\n')
+        self.t3_says('')
+        (h/'.claude/settings.json').write_text('{"model": "opus"}')
+        (h/'.claude/accounts').write_text(
+            f'work ~/.claude w@example.invalid *\nhome ~/.claude-home h@example.invalid {h}/own\n')
+        self.settings(claudeAgent={}, mine={'config': {'homePath': '~/.claude-home/'}})
+        self.server = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(self.server.close)
+        port = self.server.getsockname()[1]
+        (self.data/'server-runtime.json').write_text(json.dumps(
+            {'pid': 1, 'origin': f'http://127.0.0.1:{port}'}))
+        self.db = sqlite3.connect(self.data/'statev2.sqlite')
+        self.addCleanup(self.db.close)
+        self.db.executescript(SCHEMA)
+        self.db.execute('insert into projection_projects values (?, ?, null)', ('p', str(self.repo)))
+        self.db.commit()
+
+    def script(self, name, text):
+        path = self.bin/name
+        path.unlink(missing_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def settings(self, **providers):
+        (self.data/'settings.json').write_text(json.dumps({'providerInstances': {
+            k: {'driver': 'claudeAgent', **v} for k, v in providers.items()}}))
+
+    def t3_says(self, out, rc=0, err=''):
+        out = json.dumps(out) if isinstance(out, dict) else out
+        (self.home/'t3.out').write_text(out)
+        (self.home/'t3.rc').write_text(str(rc))
+        (self.home/'t3.err').write_text(err)
+
+    def thread(self, n, title, *runs, age=60, native='', instance='claudeAgent', driver='claudeAgent',
+               tasks=(), **extra):
+        native = sid(n) if native == '' else native
+        lineage = {'relationshipToParent': extra.pop('relation', None)}
+        self.db.execute(f'insert into {P}_threads values (?,?,?,?,?,?,?,?,?)', (
+            f'mcp:{n}', 'p', title, f'pt{n}', iso(age), extra.pop('archived', None), None,
+            json.dumps({'worktreePath': extra.pop('worktree', None), 'lineage': lineage}), instance))
+        self.db.execute(f'insert into {P}_provider_threads values (?,?,?,?)', (
+            f'pt{n}', f'mcp:{n}', driver, json.dumps({
+                'nativeThreadRef': {'nativeId': native} if native else None,
+                'pendingBackgroundTasks': list(tasks)})))
+        for i, status in enumerate(runs or ['completed']):
+            done = None if status in ('running', 'queued') else iso(age)
+            self.db.execute(f'insert into {P}_runs values (?,?,?,?,?)',
+                            (f'run{n}.{i}', f'mcp:{n}', i, status, done))
+        self.db.commit()
+        self.assertFalse(extra)
+
+    def request(self, n, question):
+        self.db.execute(f"insert into {P}_runtime_requests values (?, 'pending')", (f'mcp:{n}',))
+        self.item(n, 'user_input_request', 'waiting', questions=[
+            {'question': question, 'options': [{'label': 'Red'}, {'label': 'Blue'}]}])
+
+    def item(self, n, kind, status, **payload):
+        self.db.execute(f'insert into {P}_turn_items values (?,?,1,?,?,?)',
+                        (f'run{n}.0', f'mcp:{n}', kind, status, json.dumps(payload)))
+        self.db.commit()
+
+    def register(self, n, entrypoint, pid=None):
+        pid = pid or os.getpid()
+        (self.registry/f'{pid}.json').write_text(json.dumps(
+            {'pid': pid, 'sessionId': sid(n), 'entrypoint': entrypoint, 'name': 'x'}))
+
+    def run_t3(self, *args, rc=0, stdin='', cwd=None, **env):
+        r = subprocess.run([self.bin/'cc-t3', *args], input=stdin, text=True, capture_output=True,
+                           cwd=cwd or self.repo, timeout=30, env={
+                               'HOME': str(self.home), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
+                               'T3CODE_HOME': str(self.home/'t3'), 'LANG': 'en_GB.UTF-8', **env})
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        if rc:
+            self.assertEqual(r.stderr.count('\n'), 1, r.stderr)
+        return r.stderr if rc else r.stdout
+
+    def sent(self, name='t3'):
+        path = self.home/f'{name}.args'
+        return path.read_text().split('\n')[:-1] if path.exists() else None
+
+    def rows(self):
+        return [line.split('\t') for line in self.run_t3('list').splitlines()]
+
+    # list
+
+    def test_list_rows_and_states(self):
+        self.thread(1, ' Fix  the\tparser ', age=10)
+        self.thread(2, 'busy', 'completed', 'running', age=20)
+        self.thread(3, 'asks', 'running', age=30)
+        self.request(3, 'Which?')
+        self.thread(4, 'failed', 'completed', 'failed', age=40)
+        self.thread(5, 'recovered', 'failed', 'completed', age=50)
+        self.thread(6, 'parked', tasks=[{'taskId': 'a'}], age=60)
+        self.thread(7, 'new status', 'hatching', age=70)
+        rows = self.rows()
+        self.assertEqual([r[3] for r in rows],
+                         ['idle', 'busy', 'asking', 'errored', 'idle', 'busy', 'busy'])
+        self.assertEqual(rows[0][:6], ['mcp:1', sid(1), 'fix-the-parser', 'idle', 'work', str(self.repo)])
+        self.assertAlmostEqual(int(rows[0][6]), time.time() - 10, delta=3)
+
+    def test_list_absent_fields_and_accounts(self):
+        self.thread(1, '', 'running', native=None, age=1)
+        self.thread(2, 'mine', instance='mine', worktree='/w/t', age=2)
+        self.thread(3, 'gone', instance='deleted', age=3)
+        self.thread(4, 'cx', driver='codex', instance='codex', age=4)
+        rows = self.rows()
+        self.assertEqual(rows[0][1:5], ['-', '-', 'busy', 'work'])
+        self.assertEqual((rows[1][4], rows[1][5]), ('home', '/w/t'))
+        self.assertEqual([rows[2][4], rows[3][4]], ['-', 'codex'])
+        first = json.loads(self.run_t3('list', '--json'))[0]
+        self.assertEqual(list(first), ['thread', 'sid', 'name', 'state', 'account', 'cwd', 'updated_epoch'])
+        self.assertIsNone(first['sid'])
+
+    def test_list_leaves_out_archived_and_subagents(self):
+        self.thread(1, 'old', archived=iso(5))
+        self.thread(2, 'child', relation='subagent')
+        self.assertEqual(self.run_t3('list'), '')
+
+    # nothing to talk to
+
+    def test_no_server(self):
+        self.server.close()
+        for args in (['list'], ['of', 'x'], ['send', 'x', 'y'], ['open', 'x'], ['start', 'x']):
+            self.assertIn('not running', self.run_t3(*args, rc=6))
+        (self.data/'server-runtime.json').unlink()
+        self.assertIn('not running', self.run_t3('list', rc=6))
+
+    def test_no_app(self):
+        (self.bin/'t3').unlink()
+        self.assertIn('not installed', self.run_t3('list', rc=6))
+
+    def test_schema_change(self):
+        self.thread(1, 'a')
+        self.db.execute(f'alter table {P}_threads rename column title to heading')
+        self.assertIn('t3_db', self.run_t3('list', rc=1))
+
+    def test_session_id_moved(self):
+        self.thread(1, 'a', native=None)
+        self.assertIn('t3_db', self.run_t3('list', rc=1))
+
+    # which thread
+
+    def test_of(self):
+        self.thread(1, 'One Two')
+        for target in ('mcp:1', sid(1), 'one-two', ' ONE  two '):
+            self.assertEqual(self.run_t3('of', target), f'mcp:1\t{sid(1)}\n')
+        self.assertIn('no T3 thread', self.run_t3('of', 'three', rc=1))
+
+    def test_ambiguous_name(self):
+        self.thread(1, 'same')
+        self.thread(2, 'Same')
+        err = self.run_t3('of', 'same', rc=1)
+        self.assertIn('mcp:1', err)
+        self.assertIn('mcp:2', err)
+
+    # start
+
+    def test_start_picks_the_accounts_provider(self):
+        self.thread(1, 'x', 'running')
+        self.t3_says({'threadId': 'mcp:1'})
+        out = self.run_t3('start', '--name', 'N', '--worktree', 'main', '--account', 'home', 'do it')
+        self.assertEqual(out, f'mcp:1\t{sid(1)}\n')
+        self.assertEqual(self.sent(), ['thread', 'start', str(self.repo), '-', '--provider', 'mine',
+                                       '--model', 'opus', '--json', '--title', 'N', '--worktree', 'main'])
+        self.assertEqual((self.home/'t3.stdin').read_text(), 'do it')
+
+    def test_start_account_by_folder(self):
+        self.thread(1, 'x', 'running')
+        self.t3_says({'threadId': 'mcp:1'})
+        own = self.home/'own'
+        own.mkdir()
+        self.run_t3('start', '--model', 'haiku', '-', stdin='from stdin', cwd=own)
+        self.assertEqual(self.sent()[5:8], ['mine', '--model', 'haiku'])
+        self.assertEqual((self.home/'t3.stdin').read_text(), 'from stdin')
+        self.run_t3('start', 'x')
+        self.assertEqual(self.sent()[5], 'claudeAgent')
+
+    def test_start_without_a_provider_says_which_setting(self):
+        self.settings(claudeAgent={}, mine={'displayName': 'Mine'})
+        err = self.run_t3('start', '--account', 'home', 'x', rc=1)
+        self.assertIn(f'homePath set to {self.home}/.claude-home', err)
+        self.assertIn('Mine empty', err)
+        # ~/.claude spelled out is another keychain entry
+        self.settings(claudeAgent={'config': {'homePath': '~/.claude'}})
+        self.assertIn('homePath left empty', self.run_t3('start', '--account', 'work', 'x', rc=1))
+        self.settings(claudeAgent={'enabled': False})
+        self.assertIn('(off)', self.run_t3('start', '--account', 'work', 'x', rc=1))
+        self.assertIsNone(self.sent())
+
+    def test_start_failures(self):
+        self.t3_says('', rc=1, err="No T3 Code project matches '/x'. Pass one.\n")
+        self.assertIn('t3 project add', self.run_t3('start', 'x', rc=1))
+        self.assertIn('one prompt', self.run_t3('start', 'two', 'words', rc=1))
+        self.assertIn('unknown option', self.run_t3('start', '--nope', 'x', rc=1))
+
+    def test_start_that_never_got_a_session(self):
+        self.thread(1, 'x', 'failed', native=None)
+        self.t3_says({'threadId': 'mcp:1'})
+        self.assertIn('not started Claude', self.run_t3('start', 'x', rc=1))
+
+    # send
+
+    def test_send(self):
+        self.thread(1, 'a')
+        self.t3_says('Sent.\n')
+        self.assertEqual(self.run_t3('send', 'a', '--', '--odd text'), 'Sent.\n')
+        self.assertEqual(self.sent(), ['thread', 'send', 'mcp:1', '-'])
+        self.assertEqual((self.home/'t3.stdin').read_text(), '--odd text')
+
+    def test_send_refuses_a_held_session(self):
+        self.thread(1, 'a')
+        self.register(1, 'cli')
+        self.assertIn('open in', self.run_t3('send', 'a', 'x', rc=3))
+        self.assertIn('open in', self.run_t3('send', 'a', 'x', '--force', rc=3))
+        self.assertIsNone(self.sent())
+
+    def test_a_half_written_registry_file_hides_nobody(self):
+        self.thread(1, 'a')
+        self.register(1, 'cli')
+        (self.registry/'1.json').write_text('{"pid": 1, "sess')
+        self.run_t3('send', 'a', 'x', rc=3)
+
+    def test_t3s_own_process_and_dead_ones_do_not_hold(self):
+        self.thread(1, 'a')
+        self.register(1, 't3-code')
+        self.register(1, 'cli', pid=99999999)
+        self.t3_says('Sent.\n')
+        self.run_t3('send', 'a', 'x')
+
+    def test_unregistered_resume_holds(self):
+        self.thread(1, 'a')
+        self.t3_says('Sent.\n')
+        line = f'claude --dangerously-skip-permissions --resume {sid(1)}'
+        self.script('ps', f'#!/bin/bash\n[[ $1 == -axo ]] && echo "4242 ttys001 {line}"\nexit 0\n')
+        self.run_t3('send', 'a', 'x', rc=3)
+        # its registry file says it has moved on (/clear)
+        (self.registry/'4242.json').write_text(json.dumps({'pid': 4242, 'sessionId': sid(2)}))
+        self.run_t3('send', 'a', 'x')
+        (self.registry/'4242.json').unlink()
+        self.script('ps', f'#!/bin/bash\necho "4242 ?? {line} --output-format stream-json"\n')
+        self.run_t3('send', 'a', 'x')
+
+    def test_cold(self):
+        self.thread(1, 'a', age=3700)
+        self.t3_says('Sent.\n')
+        self.assertIn('cold', self.run_t3('send', 'a', 'x', rc=5))
+        self.run_t3('send', 'a', 'x', '--force')
+        self.assertIn('cold', self.run_t3('open', 'a', rc=5))
+        # a terminal talked to it since
+        (self.context/sid(1)).write_text(f'3\t200000\t1\t{int(time.time()) + 600}\t3600\t-\n')
+        self.run_t3('send', 'a', 'x')
+
+    def test_a_stale_terminal_record_does_not_make_it_cold(self):
+        self.thread(1, 'a')
+        (self.context/sid(1)).write_text(f'3\t200000\t1\t{int(time.time()) - 600}\t3600\t-\n')
+        self.t3_says('Sent.\n')
+        self.run_t3('send', 'a', 'x')
+
+    def test_an_old_question_is_not_cold(self):
+        self.thread(1, 'a', 'completed', 'running', age=9000)
+        self.request(1, 'Which?')
+        self.t3_says('Answered.\n')
+        self.assertEqual(self.run_t3('send', 'a', 'Red'), 'Answered.\n')
+
+    def wait(self, rc=0, **says):
+        self.t3_says({'threadId': 'mcp:1', 'runId': 'run1.0', 'reply': None, 'error': None, **says},
+                     rc=0 if says['status'] == 'completed' else 1)
+        return self.run_t3('send', 'a', 'x', '--wait', rc=rc)
+
+    def test_wait(self):
+        self.thread(1, 'a')
+        self.assertEqual(self.wait(status='completed', reply='two\nlines'), 'two\nlines\n')
+        self.assertEqual(self.sent()[-2:], ['--wait', '--json'])
+        self.assertIn('without a word', self.wait(rc=1, status='completed'))
+        self.assertIn('failed: killed', self.wait(rc=1, status='failed', error='killed'))
+        self.item(1, 'system_notice', 'completed',
+                  message='blocked by hook:\n[guard]: open in pane 5\n\n\nOriginal prompt: x\n\ny')
+        err = self.wait(rc=1, status='completed')
+        self.assertIn('blocked by hook: [guard]: open in pane 5', err)
+        self.assertNotIn('Original prompt', err)
+
+    def test_wait_ends_on_a_question(self):
+        self.thread(1, 'a', 'running')
+        self.request(1, 'Which?')
+        self.assertIn('Which? (Red | Blue)', self.wait(rc=1, status='waiting'))
+
+    def test_wait_when_t3_fails(self):
+        self.thread(1, 'a')
+        self.t3_says('', rc=1, err='noise\nThe thread is locked.\n')
+        self.assertIn('The thread is locked.', self.run_t3('send', 'a', 'x', '--wait', rc=1))
+
+    # open
+
+    def test_open(self):
+        self.thread(1, 'My Thread', instance='mine', worktree=str(self.repo))
+        (self.home/'registry.next').write_text(json.dumps(
+            {'pid': os.getpid(), 'sessionId': sid(1), 'entrypoint': 'cli'}))
+        self.assertEqual(self.run_t3('open', 'my-thread', '--workspace', 'w', '--tab'), '77\n')
+        self.assertEqual(self.sent('spawn'), [
+            '--resume', sid(1), '--cwd', str(self.repo), '--workspace', 'w', '--tab',
+            '--account', 'home', '--name', 'my-thread'])
+        self.run_t3('open', 'my-thread', rc=3)
+
+    def test_open_mid_turn(self):
+        self.thread(1, 'a', 'running')
+        self.thread(2, 'b', 'running')
+        self.request(2, 'Which?')
+        self.run_t3('open', 'a', '--force', rc=4)
+        self.assertIn('answer', self.run_t3('open', 'b', rc=4))
+        self.assertIsNone(self.sent('spawn'))
+
+    def test_open_refusals(self):
+        self.thread(1, 'a')
+        self.thread(2, 'cx', driver='codex', instance='codex')
+        self.thread(3, 'lost', instance='deleted')
+        self.assertIn('--model', self.run_t3('open', 'a', '--model', 'opus', rc=1))
+        self.assertIn('codex', self.run_t3('open', 'cx', rc=1))
+        self.assertIn('no account', self.run_t3('open', 'lost', rc=1))
+        (self.home/'spawn.fail').touch()
+        self.assertIn('cc-spawn', self.run_t3('open', 'a', rc=1))
+
+
+if __name__ == '__main__':
+    unittest.main()
