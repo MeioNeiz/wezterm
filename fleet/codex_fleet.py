@@ -241,13 +241,14 @@ def registry(include_claude):
         print(json.dumps(r))
 
 
-def offline(sid):
+def offline(sid, spare_t3=False):
     check(not sandbox(), 'offline checks require host process visibility')
     rec = data(RECORDS/(sid+'.json'))
     check(not rec or rec.get('status') == 'ended' or not owns_process(rec),
           'source process still present')
-    check(not any(r['sessionId'] == sid for r in registrations(True, strict=True)),
-          'source still registered')
+    # T3 Code keeps its idle claude two minutes, and takes in what a terminal adds meanwhile
+    check(not any(r['sessionId'] == sid and not (spare_t3 and r.get('entrypoint') == 't3-code')
+                  for r in registrations(True, strict=True)), 'source still registered')
 
 
 def rollout(sid, hint=''):
@@ -958,7 +959,8 @@ def native(provider, sid, action, cache=''):
     check(not (TRANSFERS/sid).exists(), 'already transferred or pending')
     check(not (CC/'fleet/hold'/sid).exists(), 'session on hold')
     if action == 'resume' and sys.platform.startswith('linux'):
-        offline(sid)
+        # cc-t3 open, the one caller with the flag, has seen that T3 is not mid-turn
+        offline(sid, spare_t3=bool(cache))
     other = next((CC/'projects').glob(f'*/{sid}.jsonl'), None)
     path = rollout(sid)
     record = data(RECORDS / (sid + '.json'))

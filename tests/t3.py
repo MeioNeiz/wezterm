@@ -464,6 +464,24 @@ echo 77
             self.assertIn(why, native('claude', sid(1), 'resume', flag).stderr)
             path.unlink()
 
+    def test_offline_spares_only_t3s_own_process(self):
+        code = '''
+import sys
+sys.path.insert(0, sys.argv[1])
+import codex_fleet as f
+f.sandbox = lambda: False
+f.data = lambda p: {}
+for entry in ('t3-code', 'cli'):
+    f.registrations = lambda *a, **k: iter([dict(sessionId='s', entrypoint=entry)])
+    for spare in (False, True):
+        try: f.offline('s', spare); print(entry, spare, 'ok')
+        except Exception as e: print(entry, spare, e)
+'''
+        r = subprocess.run(['python3', '-c', code, REPO/'fleet'], capture_output=True, text=True)
+        self.assertEqual(r.stdout.split('\n')[:4], [
+            't3-code False source still registered', 't3-code True ok',
+            'cli False source still registered', 'cli True source still registered'], r.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -614,7 +614,6 @@ and T3 carries on once that pane closes. `cc-t3 --help` has the commands and exi
 - `t3_db` in cc-t3 is the only reader of T3's private database: the place to look when a
   T3 update breaks something
 - `cc-pace` takes T3's figures ("by T3") when an account's own are over 10 min old
-- Linux/WSL, by reading only: `open` should fail until T3 releases the session, 2 min
 
 ## cc-privacy: the privacy dot, without the noise
 
