@@ -3735,8 +3735,8 @@ def main():
             print(f'native, not T3: {error}', file=sys.stderr)
             sys.exit(3)
         sys.exit(f'cc-t3-ui: {error}' if str(error) else 130)
-    if client.version != VERIFIED:
-        app.say(f'T3 is {client.version}, this was checked with {VERIFIED}', 6)
+    if client.version not in VERIFIED:
+        app.say(f'T3 is {client.version}, this was checked with {VERIFIED[-1]}', 6)
     app.previous = os.environ.pop(BEFORE, None)
     updated = app.new_here = bool(os.environ.pop(SAID, ''))
     failed = run(app, bool(args.new) or updated)

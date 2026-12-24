@@ -18,7 +18,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-VERIFIED = '0.1.18-nightly.20261222.6627'
+# T3 updates itself at a restart of its own: the one that runs and the one that is next
+VERIFIED = '0.1.18-nightly.20261222.6627', '0.1.18-nightly.20261224.6733'
 # T3 answers 426 to any other, so an incompatible update fails here and not midway
 PROTOCOL = 2
 LOOPBACK = ('127.0.0.1', 'localhost', '::1')
