@@ -591,6 +591,28 @@ class Starting(Case):
         u.until('Now Opus 5.6 · approval-required')
         self.assertEqual(t.thread['runtimeMode'], 'approval-required')
 
+    def test_usage_during_a_turn_sends_nothing(self):
+        now = int(time.time())
+        cache = self.server.home/'.claude/cache'
+        cache.mkdir(exist_ok=True)
+        (cache/'rate-limits').write_text(f'{now}\t14\t{now + 8000}\t50\t{now + 90000}\t-\n')
+        t = self.server.start('hello', 'Limits')
+        assert settled(t)
+        u = self.ui(t.id, size=(40, 110))
+        u.until('Echo: hello')
+        u.send('slow\r')
+        u.until('part 1.')
+        u.send('/usage\r')
+        u.until(lambda s: 'esc closes' in s and '14%' in s and '50%' in s)
+        self.assertTrue(t.active())
+        u.send('\x1b')
+        u.until(lambda s: 'esc closes' not in s)
+        self.assertTrue(t.active(), 'the esc was its own')
+        self.assertFalse(t.queued())
+        self.assertNotIn('/usage', ' '.join(texts(t) + self.server.prompts(t.sid())))
+        u.send('\x1b')
+        u.until('Stopped')
+
     def test_killed_while_t3_is_down_makes_one(self):
         u = self.ui(self.from_.id, size=(30, 110))
         u.until('Echo: hello')

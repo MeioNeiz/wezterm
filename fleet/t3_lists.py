@@ -20,12 +20,13 @@ OURS = (('new', 'first message', 'a new thread'), ('model', '', "this thread's m
         ('rename', 'NAME', 'this thread; alone, T3 writes a name'),
         ('rewind', '', 'back to before an earlier message'),
         ('branch', '', 'a fork: a new thread that knows this talk'),
+        ('usage', '', 'the limits of each account, and when they reset'),
         ('id', '', 'the full thread and session ids'), ('mail', 'NAME TEXT', 'message an agent'),
         ('copy', '', 'freeze the screen'), ('help', '', 'keys and commands'),
         ('restart', '', 'this window on the newest version'),
         ('detach', '', 'leave; the agent keeps running'))
 # Taken as a message with anything after them
-ALONE = ('id', 'copy', 'help', 'detach', 'restart', 'rewind', 'branch')
+ALONE = ('id', 'usage', 'copy', 'help', 'detach', 'restart', 'rewind', 'branch')
 # In the box of a new thread: these go to its settings
 SETS = (('project', '', 'where it runs'), ('account', '', 'the login it runs on'),
         ('model', '', 'its model'), ('effort', '', 'its effort'))

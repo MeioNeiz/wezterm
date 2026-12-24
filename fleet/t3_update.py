@@ -121,8 +121,8 @@ class Update:
         draft = self.editor.text.strip() or self.stash
         return now - self.touched > (QUIET_DRAFT if draft else QUIET) + self.new_spread and \
             self.follow and self.editor.mode in ('', 'INSERT') and not (
-            self.focus or self.rewind or self.panel or self.picker or self.help or self.review or self.sel or
-            self.search or self.recipient or self.show_mail or self.expanded or
+            self.focus or self.rewind or self.usage or self.panel or self.picker or self.help or
+            self.review or self.sel or self.search or self.recipient or self.show_mail or self.expanded or
             self.addressing is not None or self.frozen is not None or self.identity is not None)
 
     def update(self, now):

@@ -36,6 +36,7 @@ from t3_read import REFUSALS, UNREAD, Reading, letters, row_after  # noqa: E402
 from t3_select import Select  # noqa: E402
 from t3_subagents import Subagents  # noqa: E402
 from t3_update import BEFORE, HELD, SAID, Update, check  # noqa: E402
+from t3_usage import Usage  # noqa: E402
 from t3_vim import editor  # noqa: E402
 from t3_view import (  # noqa: E402
     ANSI, BLUE, BOLD, DIM, FAINT, GREEN, JOIN, SKIP, MAUVE, PEACH, RED, RESET, RULE, Shell, TEAL,
@@ -105,6 +106,7 @@ HELP = '''**Sending**
 - /model, /effort, /mode: change this one. Shift-tab: plan mode
 - /rename NAME: this thread. Alone: T3 writes a name from what was said
 - /id: the full thread and session IDs
+- /usage: the limits of each account, and when they reset. Nothing goes to the agent
 - /restart: this window on the newest version. Left alone for a while it does so by itself
 - ctrl-t: review file changes. a: all turns. tab: next file. esc: back
 - ctrl-o: tool output and reasoning in full
@@ -258,7 +260,7 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 ID = re.compile(rf'(\s*)[\'"`]?\b((?:[\w-]+:)*{UUID}(?::[\w-]+)*)[\'"`]?')
 
 
-class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents):
+class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents, Usage):
     def __init__(self, client, want=None, mail=None):
         self.client, self.want, self.mail = client, want, mail
         self.events = queue.SimpleQueue()
@@ -289,6 +291,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         self.setup_lists()
         self.setup_find()
         self.setup_rewind()
+        self.setup_usage()
         self.setup_reading()
         self.setup_update()
         self.setup_images()
@@ -370,10 +373,10 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
     def do(self, run, done=lambda result: None):
         self.jobs.put((run, done))
 
-    def apart(self, run):
+    def apart(self, run, done=lambda _: None):
         """A job no other has to wait for"""
         jobs = queue.SimpleQueue()
-        for job in ((run, lambda _: None), None):
+        for job in ((run, done), None):
             jobs.put(job)
         threading.Thread(target=self.work, args=(jobs,), daemon=True).start()
 
@@ -806,7 +809,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             self.mail_send(text, self.recipient)
             return
         if text.strip() in ('/help', '/id', '/copy', '/quit', '/exit', '/detach', '/restart',
-                            '/rewind', '/branch') or \
+                            '/rewind', '/branch', '/usage') or \
                 text.startswith('/mail ') and not self.subagent():
             self.slash(text.strip())
             return
@@ -1036,6 +1039,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             self.open_back()
         elif text == '/branch':
             self.fork()
+        elif text == '/usage':
+            self.open_usage()
         elif text.startswith('/mail '):
             words = text.split(None, 2)
             if len(words) < 3 or not self.mail or self.starting:
@@ -1352,7 +1357,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
     def may_attend(self):
         return not (self.focus or self.editor.text or self.waved == self.asked_at[0] or
                     self.for_its_parent() or
-                    self.recipient or self.picker or self.help or self.panel or self.search or
+                    self.recipient or self.picker or self.help or self.usage or self.panel or self.search or
                     self.show_mail or self.review or self.posting or self.starting or self.sel or
                     self.frozen is not None or self.identity is not None or
                     self.addressing is not None)
@@ -2001,7 +2006,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 self.id_scroll += {'up': -1, 'down': 1, 'pgup': -step,
                                    'pgdn': step}.get(value, 0)
             return
-        if self.back_key(kind, value):
+        if self.back_key(kind, value) or self.usage_key(kind, value):
             return
         if (kind, value) == ('key', 'm-c'):
             self.freeze()
@@ -3024,6 +3029,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             panel, low = self.panel_offers(self.panel_rows(w, h), w, h, len(box)), []
         elif self.rewind:
             panel, self.listing = self.back_rows(w, h), True
+        elif self.usage:
+            panel, self.listing = self.usage_panel(w, h), True
         elif self.recipient:
             low = [self.to_line(w)]
         elif self.offering():
@@ -3373,6 +3380,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             self.poll_mail(now)
             self.look(now)
             self.mind_back(now)
+            self.mind_usage(now)
             self.changed()
             self.update(now)
             if self.pane_link:

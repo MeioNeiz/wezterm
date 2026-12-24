@@ -25,6 +25,7 @@ import t3_rewind  # noqa: E402
 import t3_safety  # noqa: E402
 import t3_setup  # noqa: E402
 import t3_ui  # noqa: E402
+import t3_usage  # noqa: E402
 import t3_vim  # noqa: E402
 from t3_demo import demo_id, sample_id, stamp  # noqa: E402
 from t3_input import Editor, Keys  # noqa: E402
@@ -3888,7 +3889,7 @@ class Listing(Sample):
         self.assertEqual(self.names(app, '/')[:3], ['/new', '/model', '/effort'])
         for word, want in (('d', ['/detach', '/deploy', '/id', '/mode', '/model', '/rewind']), ('comp', ['/compact']),
                            ('mod', ['/model', '/mode']), ('mode', ['/mode', '/model']),
-                           ('hidden', []), ('off', []), ('usage', []), ('home/jmu', [])):
+                           ('hidden', []), ('off', []), ('usage', ['/usage']), ('home/jmu', [])):
             app.editor.set('')
             got = self.names(app, '/' + word)
             self.assertEqual(sorted(got) if word == 'd' else got,
@@ -7883,6 +7884,215 @@ class SendNow(unittest.TestCase):
     def test_a_compaction_is_left_alone(self):
         self.assertEqual(self.send('queued', said='/compact'),
                          ('queued as its next turn', None, [], 'm2'))
+
+
+class UsagePanel(Pointer):
+    """/usage: the newest figure of each window, and nothing to the agent"""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        env = patch.dict(os.environ, HOME=home.name)
+        env.start()
+        self.addCleanup(env.stop)
+        (self.home/'.claude/cache').mkdir(parents=True)
+        self.now = int(time.time())
+
+    def iso(self, at):
+        return datetime.fromtimestamp(at, timezone.utc).isoformat().replace('+00:00', 'Z')
+
+    def provider(self, name, driver, at, *windows, **more):
+        return dict(instanceId=name, driver=driver, enabled=True, displayName=name.title(),
+                    usageLimits=dict(checkedAt=self.iso(at), windows=[
+                        dict(id=i, label=label, usedPercent=used, windowDurationMins=minutes,
+                             **({'resetsAt': self.iso(reset)} if reset else {}))
+                        for i, label, used, minutes, reset in windows]), **more)
+
+    def config(self):
+        now = self.now
+        return dict(
+            settings=dict(providerInstances=dict(
+                claudeAgent_work=dict(driver='claudeAgent', config=dict(homePath='/w')))),
+            providers=[
+                self.provider('claudeAgent', 'claudeAgent', now - 36000,
+                              ('five_hour', 'Session', 87, 300, now - 20000),
+                              ('seven_day', 'Weekly', 35, 10080, now + 90000),
+                              ('seven_day_fable', 'Fable', 4, 10080, now + 90000)),
+                self.provider('claudeAgent_work', 'claudeAgent', now - 21600,
+                              ('five_hour', 'Session', 94, 300, now - 9000),
+                              ('monthly_spend', 'Monthly spend', 37.255, None, None)),
+                self.provider('codex', 'codex', now - 14000,
+                              ('primary', 'Weekly', 60, 10080, now + 90000)),
+                dict(instanceId='pi', driver='pi', enabled=False)])
+
+    def file(self, suffix, *row):
+        (self.home/f'.claude/cache/rate-limits{suffix}').write_text(
+            '\t'.join(map(str, row)) + '\n')
+
+    def codex(self, name, at, used, limit='codex'):
+        day = self.home/'.codex/sessions/2026/12/24'
+        day.mkdir(parents=True, exist_ok=True)
+        row = dict(timestamp=self.iso(at), payload=dict(rate_limits=dict(
+            limit_id=limit, primary=dict(used_percent=used, window_minutes=10080,
+                                         resets_at=self.now + 90000), secondary=None)))
+        with (day/f'{name}.jsonl').open('a') as f:
+            f.write(json.dumps(row, separators=(',', ':')) + '\n')
+
+    def homes(self):
+        return dict(personal=str(self.home/'.claude'), work='/w')
+
+    def gathered(self, homes=None):
+        rows = t3_usage.gather(self.config(), self.homes() if homes is None else homes)
+        return {name: dict(windows) for name, windows in rows}
+
+    def test_the_newest_of_each_window(self):
+        self.file('', self.now - 30, 14, self.now + 8000, 50, self.now + 90000, '-')
+        self.file('-work', self.now - 99999, 1, self.now - 90000, 25, self.now + 90000, '-')
+        self.codex('a', self.now - 60, 69.0)
+        self.codex('a', self.now - 5, 3.0, 'codex_other')
+        got = self.gathered()
+        self.assertEqual(['personal', 'work', 'codex'], list(got))
+        self.assertEqual([14, 50, 4], [w['used'] for w in got['personal'].values()])
+        self.assertEqual(94, got['work']['five_hour']['used'], "T3's was newer")
+        self.assertEqual(25, got['work']['seven_day']['used'], 'only the file had it')
+        self.assertEqual([69.0], [w['used'] for w in got['codex'].values()])
+
+    def test_a_mac_without_accounts_shows_its_one_account_once(self):
+        self.file('', self.now - 30, 14, self.now + 8000, 50, self.now + 90000, '-')
+        got = self.gathered({})
+        self.assertEqual(3, len(got), list(got))
+        self.assertEqual([14, 50, 4], [w['used'] for w in got['Claudeagent'].values()])
+        # And without T3's own figures
+        rows = t3_usage.gather(dict(providers=[]), {})
+        self.assertEqual(['Claude'], [name for name, _ in rows])
+
+    def test_two_logins_never_share_a_row(self):
+        config, week = self.config(), ('seven_day', 'Weekly', 11, 10080, self.now + 90000)
+        for name, driver in (('other', 'claudeAgent'), ('codex_two', 'codex')):
+            config['settings']['providerInstances'][name] = dict(
+                driver=driver, config=dict(homePath='/' + name))
+            p = self.provider(name, driver, self.now - 5, week)
+            config['providers'].append(dict(p, displayName='Codex'))
+        self.codex('a', self.now - 60, 69.0)
+        got = {name: dict(w) for name, w in t3_usage.gather(config, self.homes())}
+        self.assertEqual([69.0], [w['used'] for w in got['codex'].values()])
+        self.assertEqual([11, 11], [got[n]['seven_day']['used'] for n in ('Codex', 'Codex (codex_two)')])
+
+    def test_a_window_codex_has_no_more(self):
+        self.codex('b', self.now - 9000, 5.0)
+        day = self.home/'.codex/sessions/2026/12/24/b.jsonl'
+        day.write_text(day.read_text().replace('"secondary":null', '"secondary":' + json.dumps(dict(
+            used_percent=8, window_minutes=300, resets_at=self.now + 900))))
+        self.codex('a', self.now - 60, 69.0)
+        self.assertEqual(['primary'], list(t3_usage.from_codex(self.home/'.codex')))
+
+    def test_without_files_or_accounts(self):
+        got = self.gathered({})
+        self.assertEqual(3, len(got))
+        self.assertEqual(87, next(iter(got.values()))['five_hour']['used'])
+        self.file('', 'half a l')
+        self.assertEqual(got, self.gathered({}))
+
+    def opened(self, result=None):
+        app, self.looks = self.app(), []
+        app.apart = lambda run, done: self.looks.append((run, done))
+        app.accounts.names = dict(claudeAgent='personal', claudeAgent_work='work', codex='codex')
+        self.type(app, '/usage')
+        app.key('key', 'enter')
+        self.assertTrue(app.usage)
+        self.assertEqual(('', []), (app.editor.text, app.sending))
+        if result is not None:
+            self.looks[0][1](result)
+        return app
+
+    def type(self, app, text):
+        for ch in text:
+            app.key('text', ch)
+
+    def rows(self):
+        self.file('', self.now - 30, 14, self.now + 8000, 50, self.now + 90000, '-')
+        self.codex('a', self.now - 60, 69.0)
+        return t3_usage.gather(self.config(), self.homes())
+
+    def test_drawn(self):
+        app = self.opened()
+        self.assertIn('Looking…', '\n'.join(self.paint(app)))
+        self.looks[0][1](self.rows())
+        page = self.paint(app)
+        text = '\n'.join(page)
+        self.assertIn('personal · this thread', text)
+        self.assertRegex(text, r'5 hours +█+░+ +14% +resets')
+        self.assertRegex(text, r'week, Fable +█░+ +4% .*seen 10h ago')
+        self.assertRegex(text, r'5 hours +░+ +– +was reset .*nothing newer known')
+        self.assertNotIn('94%', text)
+        self.assertRegex(text, r'Monthly spend +█+░+ +37% +seen 6h ago')
+        self.assertLess(text.index('personal'), text.index('work'))
+        self.assertGreater(next(i for i, r in enumerate(page) if 'esc closes' in r), 10,
+                           'the chat stays in sight')
+        for h, w in ((10, 40), (14, 60), (24, 80)):
+            app.size = h, w
+            page = self.paint(app, h, w)
+            self.assertEqual(h, len(page))
+            self.assertTrue(all(t3_ui.width(row) <= w for row in page))
+
+    def test_scrolls_where_it_is_too_long(self):
+        app = self.opened(self.rows())
+        app.size = 16, 80
+        first = '\n'.join(self.paint(app, 16, 80))
+        self.assertIn('up and down for the rest', first)
+        for _ in range(30):
+            app.key('key', 'down')
+        self.assertIn('69%', '\n'.join(self.paint(app, 16, 80)))
+        self.assertTrue(app.usage)
+
+    def test_keys(self):
+        for key in ('esc', 'enter', 'c-c'):
+            app = self.opened(self.rows())
+            app.interrupt = lambda *a, **kw: self.fail('it stopped the turn')
+            app.last_press = None, 0
+            app.key('key', key)
+            self.assertIsNone(app.usage)
+            self.assertEqual(('', 0, True), (app.editor.text, app.leave_until, app.running))
+        app = self.opened(self.rows())
+        app.key('key', 'enter')
+        self.assertTrue(app.usage, 'held')
+        self.type(app, 'hi')
+        self.assertEqual((None, 'hi'), (app.usage, app.editor.text))
+        app = self.opened(self.rows())
+        app.key('paste', 'some words')
+        self.assertEqual((None, 'some words'), (app.usage, app.editor.text))
+
+    def test_a_failure_is_said(self):
+        app = self.opened(t3_ui.T3Error('no answer'))
+        self.assertIn('Not up to date: no answer', '\n'.join(self.paint(app)))
+        app.usage_seen(self.rows())
+        self.assertNotIn('Not up to date', '\n'.join(self.paint(app)))
+
+    def test_looks_again_only_while_open(self):
+        app = self.opened(self.rows())
+        app.mind_usage(time.monotonic())
+        self.assertEqual(1, len(self.looks))
+        app.mind_usage(time.monotonic() + 61)
+        app.mind_usage(time.monotonic() + 200)
+        self.assertEqual(2, len(self.looks), 'one at a time')
+        self.looks[1][1](self.rows())
+        app.last_press = None, 0
+        app.key('key', 'esc')
+        app.mind_usage(time.monotonic() + 999)
+        self.assertEqual(2, len(self.looks))
+
+    def test_a_new_question_ends_it(self):
+        app = self.opened(self.rows())
+        app.ask = lambda: ({'id': 'new'}, {}, [])
+        app.mind_usage(time.monotonic())
+        self.assertIsNone(app.usage)
+
+    def test_the_agents_own_is_not_offered(self):
+        app = self.app()
+        app.listed = lambda key, fetch: [dict(name='usage', hint='', about='theirs', put='/usage')]
+        found = [r for r in app.commands() if r['name'] == 'usage']
+        self.assertEqual([True], [r.get('ours') for r in found])
 
 
 if __name__ == '__main__':

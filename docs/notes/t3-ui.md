@@ -57,6 +57,18 @@ t3_client.py, then this list.
 - T3 keeps the pictures of a message taken back from the queue. Codex leaves out one it cannot
   decode and says nothing
 
+## Usage
+
+`/usage` is the window's own, in `t3_usage.py`: a panel over the box, no message and no turn, also
+while the agent works. The agent's own is not offered.
+
+- T3's figures (`server.getConfig`) are from its last look at the provider, hours ago at times.
+  Status lines and T3's logs have newer ones for 5 hours and the week (`cache/rate-limits*`),
+  Codex's session files for Codex. Each window shows the newest, and its age past 10 minutes
+- The week of a single model and the monthly spend only T3 has: the logs name a model by a hash
+- A window past its reset shows no figure: its last one was for a window that is gone
+- A new question closes it
+
 ## Going back, and a fork
 
 Esc esc in an empty box with nothing running, or `/rewind`: his messages that began a turn. Enter
