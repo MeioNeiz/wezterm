@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from codex_fleet import BIN, CC, ID, check, process, read
-from t3_view import clean, epoch, fold
+from t3_view import clean, epoch, fold, shell_state
 
 PANES = CC/'fleet/t3-panes'  # <pane>.json, there while a UI shows a thread in that pane
 THREADS = CC/'fleet/t3-threads'  # <sid>.json, kept: a session T3 owns is not resumed natively
@@ -250,10 +250,14 @@ class Pane:
                     said = why
                 time.sleep(2)
 
-    def show(self, thread):
+    def show(self, thread, top=None):
+        """top: the row of the thread it works for, if a subagent is on the screen. The pane
+        stays that one's: a subagent is not in the fleet"""
         if not self.writer:
             return
-        if not thread or not thread.id.startswith(('thread:', 'mcp:')):
+        if top and thread:
+            self.stay(top)
+        elif not thread or not thread.id.startswith(('thread:', 'mcp:')):
             self.wanted = None
         elif thread.loaded:
             t = thread.thread
@@ -267,6 +271,19 @@ class Pane:
             self.put(thread.id, None, '', '', '', 'unknown', self.opened)
         if self.wanted != self.written:
             self.wake.set()
+
+    def stay(self, row):
+        had = self.wanted if self.wanted and self.wanted['thread'] == row['id'] else next((
+            r for f in THREADS.glob('*.json') if (r := load(f)) and r.get('thread') == row['id']), {})
+        state = shell_state(row)
+        # What thread.state() goes by too. T3 counts those of delegate_task here only
+        if state == 'idle' and any(not j['taskId'].startswith('node:delegated-task:')
+                                   for j in row.get('pendingBackgroundTasks') or []):
+            state = 'parked'
+        self.put(row['id'], had.get('sid'), had.get('driver', ''), clean(row.get('title') or ''),
+                 had.get('cwd', ''), STATES[state] if self.client.link_up.is_set() else 'unknown',
+                 max(had.get('seen', self.opened),
+                     int(epoch(row.get('latestRunCompletedAt')) * 1000)))
 
     def put(self, thread, sid, driver, name, cwd, state, seen):
         name = re.sub(r'\s+', ' ', name).strip() or 't3-' + thread[-6:]

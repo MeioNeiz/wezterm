@@ -33,12 +33,14 @@ from t3_find import NO_ANSWER, Find  # noqa: E402
 from t3_lists import Lists  # noqa: E402
 from t3_read import REFUSALS, UNREAD, Reading, letters, row_after  # noqa: E402
 from t3_select import Select  # noqa: E402
+from t3_subagents import Subagents  # noqa: E402
 from t3_update import HELD, SAID, Update, check  # noqa: E402
 from t3_vim import editor  # noqa: E402
 from t3_view import (  # noqa: E402
     ANSI, BLUE, BOLD, DIM, FAINT, GREEN, JOIN, SKIP, MAUVE, PEACH, RED, RESET, RULE, Shell, TEAL,
     TEXT, Thread, USER_BG, YELLOW, age, aside, clean, clip, cut, draw, epoch, fit, flow,
-    fold, from_agent, heard_lines, message_out, result_tells, shell_state, spell, tabs, trim, user_block,
+    fold, from_agent, heard_lines, is_subagent, message_out, result_tells, shell_state,
+    spell, tabs, trim, user_block,
     width, wrap)
 
 # 1002: drags too, for t3_select
@@ -101,6 +103,8 @@ HELP = '''**Sending**
 - ctrl-t: review file changes. a: all turns. tab: next file. esc: back
 - ctrl-o: tool output and reasoning in full
 - ctrl-p: threads. Typing finds them by name, archived ones too, and by what was said in them
+- a subagent's row, or the line over the box while any work: a click opens it, as does ctrl-p,
+  below its thread. It is only read, but what it asks is answered there. Ctrl-g goes back
 - ctrl-g: previous. ctrl-x: toggle thread list. ctrl-l: redraw
 - ? in an empty box, or /help: this page
 - /: commands and skills, @: files, as you type. Enter or tab takes the one marked, esc closes
@@ -248,7 +252,7 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 ID = re.compile(rf'(\s*)[\'"`]?\b((?:[\w-]+:)*{UUID}(?::[\w-]+)*)[\'"`]?')
 
 
-class App(Setup, Select, Lists, Find, Reading, Update, Images):
+class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
     def __init__(self, client, want=None, mail=None):
         self.client, self.want, self.mail = client, want, mail
         self.events = queue.SimpleQueue()
@@ -403,7 +407,9 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             return
         if self.thread:
             self.places[self.thread.id] = (self.top, self.follow, self.unseen)
-            self.previous = self.thread.id
+            # Ctrl-g from a subagent is back to its parent, and from there where it went before
+            if self.shell.top(self.thread.id) != self.shell.top(tid):
+                self.previous = self.thread.id
         self.mail_result, self.history, self.next_mail = None, [], 0
         self.loading = self.screen[1:-4] if self.thread and not self.inset else []
         self.leave()
@@ -711,9 +717,10 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
                 early, self.early = self.early, None
                 if early:
                     self.notice = ''
-                    if self.editor.text == early[0]:
+                    # Only now is it known to be a subagent, if T3 does not list it
+                    if self.editor.text == early[0] and not self.only_reads():
                         self.put_in(*early)
-                if self.remember and self.remember.parent.is_dir():
+                if self.remember and self.remember.parent.is_dir() and not self.subagent():
                     try:
                         tmp = self.remember.with_suffix(f'.{os.getpid()}.tmp')
                         tmp.write_text(t.id)
@@ -767,7 +774,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             self.mail_send(text, self.recipient)
             return
         if text.strip() in ('/help', '/id', '/copy', '/quit', '/exit', '/detach', '/restart') or \
-                text.startswith('/mail '):
+                text.startswith('/mail ') and not self.subagent():
             self.slash(text.strip())
             return
         if re.fullmatch(rf"/({'|'.join(COMMANDS)})( [^\n]*)?", text.strip()) or \
@@ -778,7 +785,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         if self.starting:
             self.first(text)
             return
-        self.put_in(text, later)
+        if not self.only_reads():
+            self.put_in(text, later)
 
     def put_in(self, text, later=False):
         t = self.thread
@@ -1042,6 +1050,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
                 i.get('title') not in ('Preparing workspace', 'Workspace ready')]
 
     def interrupt(self, hold=True):
+        if self.only_reads():
+            return
         t = self.thread
         run = t.active()
         if t.pending() and time.time() > self.stop_until:
@@ -1138,8 +1148,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
 
     def to_edit(self, thread=None):
         """Those that fit in a box: a file attached in T3's own app would be lost"""
-        return [(run, m) for run, m in self.queued_by_me(thread)
-                if all(a.get('type') == 'image' for a in m.get('attachments') or [])]
+        return [(run, m) for run, m in self.queued_by_me(thread) if not self.subagent()
+                and all(a.get('type') == 'image' for a in m.get('attachments') or [])]
 
     def take_back(self, rows=None):
         """As up in Claude Code: all that I queued, a line each, ahead of the draft"""
@@ -1301,6 +1311,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
 
     def may_attend(self):
         return not (self.focus or self.editor.text or self.waved == self.asked_at[0] or
+                    self.for_its_parent() or
                     self.recipient or self.picker or self.help or self.panel or self.search or
                     self.show_mail or self.review or self.posting or self.starting or self.sel or
                     self.frozen is not None or self.identity is not None or
@@ -2036,7 +2047,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             if kind == 'key' and value not in ('enter', 'm-enter', 's-enter', 'c-j', 'c-enter'):
                 e.key(value)
                 return
-        elif self.mail and self.thread and self.thread.loaded and not self.starting:
+        elif self.mail and self.thread and self.thread.loaded and not self.starting and \
+                not self.subagent():
             if empty and kind == 'text' and value.startswith('@'):
                 self.mail_start(value[1:])
                 return
@@ -2071,7 +2083,9 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         elif value == 'esc' and self.starting:
             self.abandon()
         elif value == 'esc':
-            if self.thread and self.thread.active() and not self.stopping:
+            if self.only_reads():
+                pass
+            elif self.thread and self.thread.active() and not self.stopping:
                 self.interrupt()
             elif self.thread and self.coming():
                 self.stop_next = set(self.given)
@@ -2089,9 +2103,10 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         elif value == 'c-t':
             self.changes()
         elif value == 'c-g':
-            if self.previous and (self.previous in self.shell.threads or
-                                  self.previous in self.archive.threads):
-                self.open(self.previous)
+            up = self.back_to()
+            if up or self.previous and (self.previous in self.shell.threads or
+                                        self.previous in self.archive.threads):
+                self.open(up or self.previous)
             else:
                 other = next((t for t in self.shell.rows() if self.thread and
                               t['id'] != self.thread.id), None)
@@ -2109,7 +2124,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             self.filter.set('')
             self.picked, self.marked = self.first_pick(), None
         elif value == 'm-q':
-            if self.thread and any(r.get('queueHeld') for r in self.thread.queued()):
+            if self.thread and any(r.get('queueHeld') for r in self.thread.queued()) and \
+                    not self.only_reads():
                 self.send_held()
         elif value == 'c-c':
             self.clear_or_leave()
@@ -2207,7 +2223,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         """The threads, after a None that stands for a new one"""
         words = ' '.join(self.filter.text.lower().split())
         new = [None] if 'new thread'.startswith(words) and self.shell.loaded else []
-        return new + self.shell.rows(self.filter.text) + self.further()
+        return new + self.with_family(self.shell.rows(self.filter.text), self.filter.text) + \
+            self.further()
 
     def first_pick(self):
         rows = self.picks()
@@ -2245,7 +2262,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
     # the history: only what is on screen is ever drawn
 
     def lines(self, items, i, limit):
-        item = items[i]
+        item = self.followed(items[i])
         sending = not self.expanded and message_out(item)
         if item.get('outputOmitted') and (
                 self.expanded or sending and (item.get('status') == 'failed' or result_tells(item))):
@@ -2268,7 +2285,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
 
     def compact(self, item):
         """Tools stand close together, what somebody said does not"""
-        return item['type'] in ('command_execution', 'file_change', 'file_search') and \
+        return item['type'] in ('command_execution', 'file_change', 'file_search', 'subagent') and \
             (self.expanded or not message_out(item))
 
     def whole(self, item):
@@ -2537,7 +2554,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
 
     def header(self, w):
         t = self.thread
-        colour, word = STATES[t.state()] if t.loaded else (FAINT, 'loading')
+        colour, word = STATES[self.standing()] if t.loaded else (FAINT, 'loading')
         if self.archived() and word == 'idle':
             colour, word = FAINT, 'archived'
         if t.ended or self.link is not True:
@@ -2553,7 +2570,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             percent = f"{100 * used['usedTokens'] // used['maxTokens']}%"
         prefix = f' {FAINT}DEMO  {RESET}' if self.demo else ' '
         # Only a thread with no name is called by its id. /id has them all
-        label = '@' + title if title else 't3:' + clean(t.id[-6:])
+        label = self.subagent_title() if self.subagent() else \
+            '@' + title if title else 't3:' + clean(t.id[-6:])
         runtime = clean(t.thread.get('runtimeMode') or ACCESS)
         plan = f'{MAUVE}plan  ' if t.thread.get('interactionMode') == 'plan' else ''
         state = f'{plan}{colour}● {word}{RESET} '
@@ -2791,7 +2809,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             self.unread_choice(q, q['options'][f['at']].get('value'), self.once_shown()) \
             else 'enter to select'
         return ' · '.join(['↑↓ to move', *(['←→ to switch'] if len(ask[2]) > 1 else []), does,
-                           'esc back' if self.editor.text else 'esc to stop',
+                           'esc back' if self.editor.text else 'ctrl-g back' if self.subagent()
+                           else 'esc to stop',
                            'tab to say why' if self.on_told(q) and not f['typing'] else
                            'tab for the message box'])
 
@@ -2828,7 +2847,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         """Queued and unsent messages, then what is going on"""
         t = self.thread
         out, run = self.waiting_rows(w), t.active()
-        out += self.background_rows(w)
+        out += self.background_rows(w) + self.subagent_row(w)
         later = self.later_words()
         if later:
             out.append(f'{MAUVE}◌{RESET} {DIM}{fit(later, w - 3)}{RESET}')
@@ -2836,7 +2855,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             spin = SPIN[int(time.time() * 4) % 4]
             for_ = spell(time.time() - epoch(run.get('startedAt') or run['requestedAt']))
             word = 'Stopping' if self.stopping else 'Waiting for you' if t.pending() else 'Working'
-            hint = '' if self.stopping else ' · esc to stop'
+            hint = '' if self.stopping or self.subagent() else ' · esc to stop'
             out.append(f'{YELLOW}{spin}{RESET} {DIM}{word} {for_}{FAINT}{hint}{RESET}')
         elif not out:
             last = max((cp for cp in t.checkpoints.values()
@@ -2861,7 +2880,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
     def background_rows(self, w):
         """What the agent has running in the background, during its turn and after"""
         said = [' '.join(clean(j.get('description') or j.get('command') or 'a job').split())
-                for j in self.thread.provider().get('pendingBackgroundTasks') or []]
+                for j in self.thread.provider().get('pendingBackgroundTasks') or []
+                if j.get('childThreadId') not in self.shell.threads]
         if not said:
             return []
         if self.expanded and len(said) > 1:
@@ -2874,6 +2894,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         return self.box(self.editor, h, w, FAINT if self.focus else self.accent(),
                         'Press up to edit queued messages'
                         if self.to_edit() and not self.cleared_last() else
+                        f'Only to read, and to answer what it asks · ctrl-g back to '
+                        f'{self.works_for()[1]}' if self.subagent() else
                         self.only_read() if self.archived() else
                         'Message' if not self.thread.active() else 'Message, read in this turn'
                         if self.reads_now() else 'Message, queued after this turn')
@@ -3064,16 +3086,17 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             text = 'text put aside · ctrl-s ' + ('swaps it in' if self.editor.text else
                                                  'brings it back')
             return f' {DIM}{fit(text, w - 2)}{RESET}'
+        if self.subagent():
+            return f' {DIM}{fit("ctrl-g back · ctrl-p threads · /id · ? shortcuts", w - 2)}{RESET}'
         hints = ['enter sends · tab queues · ctrl-enter cuts in' if self.reads_now() else
                  'enter queues' if t.active() else 'enter sends',
                  'ctrl-p threads', '@ message · /id · ? shortcuts']
         return f' {DIM}{fit(" · ".join(hints), w - 2)}{RESET}'
 
     def thread_row(self, t, size, selected, detailed=False):
-        colour, word = STATES[shell_state(t)]
         here = self.thread and self.thread.id == t['id']
-        if here and self.thread.loaded:
-            colour, word = STATES[self.thread.state()]
+        colour, word = STATES[self.standing() if here and self.thread.loaded else
+                              self.shell.state(t)]
         icon = {'working': '◉', 'asking': '?', 'errored': '!', 'idle': '○',
                 'parked': '◌'}[word]
         if here and word == 'idle':
@@ -3090,20 +3113,21 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             detail = f"  {BLUE}{self.copyable('t3 id', t['id'], 't3:' + tail(t['id']))}" + detail
         side = f'{detail} {FAINT}{when:>4} '
         mark = '▎' if selected else ' '
-        title = fit(clean(t.get('title')), size - 5 - width(side))
+        title = '└ ' * is_subagent(t) + clean(t.get('title'))
+        title = fit(title, size - 5 - width(side))
         row = (f'{USER_BG if selected else ""}{self.accent() if self.thread else BLUE}'
                f'{mark} {colour}{icon} {BOLD + TEXT if selected else DIM}{title}')
         return row + ' ' * max(0, size - width(row + side)) + side + RESET
 
     def rail(self, h, w):
-        rows = self.shell.rows()
+        rows, top = self.shell.rows(), self.shell.top(self.thread.id)
         # Keep the active thread in view
-        active = next((i for i, t in enumerate(rows) if t['id'] == self.thread.id), 0)
+        active = next((i for i, t in enumerate(rows) if t['id'] == top), 0)
         room = h - 5
         start = min(max(0, active - room // 2), max(0, len(rows) - room))
         lines = [f' {BOLD}{TEXT}Threads{RESET}  {DIM}{len(rows)}{RESET}', '']
         for row in rows[start:start + room]:
-            lines.append(self.thread_row(row, w, row['id'] == self.thread.id))
+            lines.append(self.thread_row(row, w, row['id'] == top))
         lines.extend([''] * (h - len(lines) - 3))
         lines += [f'{RULE}{"─" * w}{RESET}', f' {DIM}^P  Find thread{RESET}',
                   f' {DIM}^G  Previous   ^X  Hide{RESET}']
@@ -3249,8 +3273,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         self.screen = lines
         if self.cursor and self.cursor[0] < h:
             out.append(f'\x1b[{self.cursor[0] + 1};{min(self.cursor[1], w - 1) + 1}H\x1b[?25h')
-        title = (' '.join(clean(self.thread.thread.get('title')).split())
-                 if self.thread else 'T3 threads')
+        row = self.its_top() or self.thread and self.thread.thread
+        title = ' '.join(clean(row.get('title')).split()) if row else 'T3 threads'
         if not self.demo and title != getattr(self, 'title', None):
             self.title = title
             out.append(f'\x1b]2;{title}\x1b\\')
@@ -3274,11 +3298,12 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             self.changed()
             self.update(now)
             if self.pane_link:
-                self.pane_link.show(self.thread)
+                self.show_pane()
             self.attend(now, bool(select.select([fd], [], [], 0)[0] or self.keys.buffer))
             busy = self.thread and self.thread.active() and not self.picker
-            tick = int(now * 4) if busy else (self.notice_until < time.time(),
-                                              self.copied[1] < time.time())
+            tick = int(now * 4) if busy else (
+                self.notice_until < time.time(), self.copied[1] < time.time(),
+                bool(self.thread and self.at_work()) and int(now))
             if tick != getattr(self, 'tick', None):
                 self.tick, self.dirty = tick, True
             if self.pull(now):

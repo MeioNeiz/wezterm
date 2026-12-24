@@ -1,7 +1,8 @@
 #!/usr/bin/python3
 """A stand-in `claude` for a T3 server under test: stream-json, no network, no model.
 The prompt's first word picks what it does: slow, slower, long, tool, wait, on, run (a shell
-command), escape, ask, form, approve, server (an MCP server asks), fail; else an echo. T3
+command), escape, ask, form, approve, server (an MCP server asks), agent (a subagent of its own),
+delegate (one of T3's, given the rest), fail; else an echo. T3
 passes a streaming reply on by paragraph, so slow writes paragraphs. Every prompt goes to
 $HOME/fake-claude.log, for counting deliveries; one that starts with lost is lost the first
 time. $HOME/fake-limits, if there, is the rate_limit_info it reports."""
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +43,7 @@ MODEL = option('--model') or 'claude-opus-5-6'
 prompts, answers = queue.Queue(), {}
 stop, moved = threading.Event(), threading.Event()
 wlock = threading.Lock()
+servers = {}  # MCP, as T3 gives them
 answered = {}  # the message the running turn is for
 
 
@@ -93,6 +96,7 @@ def reader():
                         'account': {'email': 'fake@example.invalid', 'subscriptionType': 'max'},
                         'pid': os.getpid()}
             elif kind == 'mcp_set_servers':
+                servers.update(m['request'].get('servers', {}))
                 body = {'added': list(m['request'].get('servers', {})), 'removed': [],
                         'errors': {}}
             elif kind == 'interrupt':
@@ -119,13 +123,13 @@ def reader():
     prompts.put(None)
 
 
-def message(blocks, mid, reason=None):
+def message(blocks, mid, reason=None, parent=None):
     planted = f'{HOME}/fake-limits'
     if os.path.exists(planted):
         with open(planted) as f:
             out(type='rate_limit_event', rate_limit_info=json.load(f), session_id=SID,
                 uuid=str(uuid.uuid4()))
-    out(type='assistant', parent_tool_use_id=None, session_id=SID, uuid=str(uuid.uuid4()),
+    out(type='assistant', parent_tool_use_id=parent, session_id=SID, uuid=str(uuid.uuid4()),
         **answered, message={'id': mid, 'type': 'message', 'role': 'assistant', 'model': MODEL,
                  'content': blocks, 'stop_reason': reason, 'stop_sequence': None,
                  'usage': {'input_tokens': 10, 'output_tokens': 10,
@@ -167,6 +171,55 @@ def tool(name, given, result, error=False):
         message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': tid,
                                               'content': text, 'is_error': error}]})
     return text
+
+
+def until(name):
+    """For a test to say when"""
+    while not (Path.home()/name).exists() and not stop.wait(0.05):
+        pass
+
+
+def agent(title):
+    """A subagent as Claude Code has it: at work till the test makes a file with its title"""
+    def works(tid):
+        task = dict(session_id=SID, task_id='a' + uuid.uuid4().hex[:16], tool_use_id=tid)
+
+        def step(subtype, **more):
+            out(type='system', subtype=subtype, uuid=str(uuid.uuid4()), **task, **more)
+        step('task_started', description=title, task_type='local_agent', prompt=f'Do {title}')
+        step('task_progress', description=f'Reading {title}.md', last_tool_name='Read',
+             usage=dict(total_tokens=10, tool_uses=1, duration_ms=10))
+        message([{'type': 'text', 'text': f'I am at {title}.'}], 'msg_' + uuid.uuid4().hex[:20],
+                parent=tid)
+        until(title)
+        step('task_notification', status='stopped' if stop.is_set() else 'completed',
+             output_file='', summary=f'{title} is done')
+        return f'{title} is done'
+    return tool('Agent', dict(description=title, prompt=f'Do {title}',
+                              subagent_type='general-purpose'), works)
+
+
+def t3_tool(name, given):
+    """Through the MCP server T3 gives its agents"""
+    server, said = servers['t3-code'], {}
+
+    def ask(method, more=None, **params):
+        body = json.dumps(dict(jsonrpc='2.0', method=method, params=params, **more or {}))
+        with urllib.request.urlopen(urllib.request.Request(
+                server['url'], body.encode(), {'Content-Type': 'application/json', **said,
+                'Accept': 'application/json, text/event-stream', **server.get('headers', {})}),
+                timeout=60) as r:
+            if session := r.headers.get('mcp-session-id'):
+                said['mcp-session-id'] = session
+            rows = r.read().decode()
+        rows = [x.removeprefix('data:') for x in rows.splitlines() if x.startswith(('data:', '{'))]
+        return json.loads(rows[-1]) if rows else {}
+    ask('initialize', dict(id=1), protocolVersion='2025-06-18', capabilities={},
+        clientInfo=dict(name='fake', version='1'))
+    ask('notifications/initialized')
+    got = ask('tools/call', dict(id=2), name=name, arguments=given)
+    log(tool=name, got=got)
+    return json.dumps(got)
 
 
 def permission(name, given):
@@ -233,6 +286,11 @@ def turn(text):
     if word == 'run':
         got = subprocess.run(text[4:], shell=True, capture_output=True, text=True)
         return say([f'exit {got.returncode}: {got.stdout}{got.stderr}'])
+    if word == 'agent':
+        return say([agent(text[6:])])
+    if word == 'delegate':
+        t3_tool('delegate_task', dict(task=text[9:], title=text[9:].title()))
+        return say(['Delegated.'])
     if word == 'escape':
         return say(['before \x1b]2;owned\x07\x1b[2Jafter \u202etxet'])
     if word == 'ask':

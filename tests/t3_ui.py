@@ -615,6 +615,81 @@ class Starting(Case):
         self.assertEqual(self.server.watch(row['id']).runs, {})
 
 
+class Under(Case):
+    """Subagents, both kinds"""
+
+    def go(self, name):
+        (self.server.home/name).touch()
+
+    def test_claudes_own_is_read_while_it_works(self):
+        t = self.server.start('agent mill', 'Parent')
+        u = self.ui(t.id, size=(30, 100))
+        shown = u.until('◌ mill: Reading mill.md')
+        self.assertRegex(shown, r'◌ Agent mill  Reading mill\.md')
+        box = shown.splitlines().index(next(r for r in shown.splitlines() if r.startswith('❯ Mess')))
+        u.send('a thought')
+        u.until('❯ a thought')
+        y, row = next((y, r) for y, r in enumerate(u.screen.text().splitlines(), 1)
+                      if '◌ Agent mill' in r)
+        x = row.index('mill') + 1
+        u.send(f'\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m')
+        shown = u.until(lambda s: 'I am at mill.' in s and 'subagent of @parent' in s)
+        self.assertIn('● working', shown)
+        u.send('do more\r')
+        u.until('Only to read: @parent gives it its work')
+        self.go('mill')
+        u.until('● idle')
+        self.assertEqual(self.server.prompts(t.sid()), ['agent mill'])
+        u.send('\x07')
+        shown = u.until(lambda s: '● Agent mill  mill is done' in s and '❯ a thought' in s)
+        self.assertNotIn('◌', shown)
+        self.assertTrue(shown.splitlines()[box].startswith('❯ a thought'))
+        # What was typed in it is still there
+        u.send('\x10')
+        u.until('└ mill')
+        u.send('\x1b[B\r')
+        u.until(lambda s: '❯ do more' in s and 'I am at mill.' in s)
+        self.assertEqual(u.screen.unknown, [])
+
+    def test_what_one_of_t3s_asks_is_answered_in_it(self):
+        t = self.server.start('delegate approve', 'Boss', mode='approval-required')
+        u = self.ui(t.id, size=(30, 100))
+        shown = u.until(lambda s: '? Approve asks for permission · click it, or ctrl-p' in s and
+                        '? Agent Approve  asks for permission' in s)
+        self.assertIn('● asking', shown)
+        self.assertNotIn('Do you want', shown)
+        # Its clock runs though the parent has no turn
+        u.until(lambda s: re.search(r'Agent Approve  asks for permission [3-9]s', s))
+        u.send('1')
+        u.until('❯ 1')
+        u.send('\x7f\x10')
+        u.until(lambda s: re.search(r'\? Boss .*asking', s) and re.search(r'\? └ Approve .*asking', s))
+        u.send('\x1b[B\r')
+        u.until(lambda s: 'touch danger' in s and 'Do you want to allow it?' in s and
+                '❯ 1. Allow once' in s)
+        u.send('1')
+        u.until(lambda s: 'Permission: ' in s and '"behavior"' in s and '● idle' in s)
+        u.send('\x07')
+        shown = u.until(lambda s: '● Agent Approve  Permission: ' in s)
+        self.assertNotIn('asks', shown)
+        self.assertEqual(u.screen.unknown, [])
+
+
+    def test_a_question_goes_to_its_parent_and_he_may_answer_it(self):
+        t = self.server.start('delegate ask', 'Chief')
+        u = self.ui(t.id, size=(30, 100))
+        shown = u.until(lambda s: '◌ Ask: asks its parent' in s and 'Delegated.' in s)
+        self.assertNotIn('● asking', shown)
+        u.send('\x10\x1b[B\r')
+        # Its parent agent is the one asked, so he has to say that he answers
+        u.until(lambda s: 'Which colour?' in s and 'tab to answer' in s)
+        u.send('\t')
+        u.until('❯ 1. Red')
+        u.send('2')
+        u.until(lambda s: 'You said ' in s and 'Blue' in s)
+        self.assertEqual(u.screen.unknown, [])
+
+
 class Archived(Case):
     def archive(self, text, title):
         t = self.server.start(text, title)

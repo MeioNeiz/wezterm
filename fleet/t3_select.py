@@ -2,7 +2,8 @@
 
 T3 has the mouse, so the terminal cannot select: this draws the selection itself. It is kept
 as places in the text and not on the screen, so it stays on its words while output streams.
-Only what was selected, or an id that was clicked, ever reaches the clipboard."""
+Only what was selected, or an id that was clicked, ever reaches the clipboard. A click on a
+subagent opens it."""
 import base64
 import os
 import re
@@ -108,9 +109,11 @@ class Select:
             self.hits.pop(y, None)
             return line
         out, x, open_, hits = [], 0, None, []
-        for part in re.split(r'(\x1b\[900[128](?:;\d+)?m)', line):
+        for part in re.split(r'(\x1b\[900[0128](?:;\d+)?m)', line):
             if part.startswith('\x1b[9001;'):
                 open_ = x, self.links[int(part[7:-1])]
+            elif part.startswith('\x1b[9000;'):
+                open_ = x, ('open', KEPT.get(int(part[7:-1])))
             elif part.startswith('\x1b[9008;'):
                 whole = KEPT.get(int(part[7:-1]))
                 what = 'path' if whole and whole[0] in '/~' else 'link' if whole and re.search(
@@ -144,8 +147,8 @@ class Select:
     # press, drag, release
 
     def pointer(self, kind, x, y):
-        """Selects, copies or puts the cursor in the box, and never anything else: it must not
-        answer, send or scroll"""
+        """Selects, copies, opens a subagent or puts the cursor in the box, and never anything
+        else: it must not answer, send or scroll"""
         if self.frozen is not None:
             return
         p = self.pressed
@@ -176,7 +179,10 @@ class Select:
             hit = self.hit(x, y)
             if (x, y) != self.pressed['at']:
                 return
-            if hit:
+            if hit and hit[2] == 'open':
+                if hit[3]:
+                    self.open(hit[3])
+            elif hit:
                 self.copy(hit[3], f'copied {hit[2]}')
             else:
                 self.click_box(x, y)

@@ -38,6 +38,7 @@ JOIN, SOURCE = '\x1b[9005;%dm', '\x1b[9006;%dm'
 COLUMN = '\x1b[9009;%dm'
 # A click up to the UNLINK copies this kept text
 CLICK, UNLINK = '\x1b[9008;%dm', '\x1b[9002m'
+OPEN = '\x1b[9000;%dm'  # a click opens the thread with that id
 KEPT, NUMBERS, KEEP = {}, {}, 32_000_000
 CONTROL = re.compile('[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]')
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
@@ -616,16 +617,40 @@ class Shell:
         elif kind == 'project.removed':
             self.projects.pop(value['projectId'], None)
 
-    def rows(self, words=''):
-        rows = [t for t in self.threads.values() if not t.get('deletedAt')
-                and (t.get('lineage') or {}).get('relationshipToParent') != 'subagent']
+    def rows(self, words='', under=None):
+        """under: the subagents of that thread instead, theirs too"""
+        # a copy in one step: workers ask too, while the window takes in what changed
+        rows = [t for t in list(self.threads.values()) if not t.get('deletedAt') and (
+                is_subagent(t) and under in self.above(t['id']) if under else not is_subagent(t))]
+        askers = self.askers() if words else ()
         for word in words.lower().split():
             word = word.removeprefix('@')
             rows = [t for t in rows if word in ' '.join((
                 t['title'], fold(t['title']), self.project(t), t['id'], 't3:' + t['id'][-6:],
                 (t.get('modelSelection') or {}).get('model') or '',
-                'archived' if t.get('archivedAt') else shell_state(t))).lower()]
+                'archived' if t.get('archivedAt') else self.state(t, askers))).lower()]
         return sorted(rows, key=lambda t: t.get('updatedAt') or '', reverse=True)
+
+    def above(self, tid):
+        """The threads a subagent works for, its own parent first"""
+        out = []
+        while is_subagent(t := self.threads.get(tid) or {}):
+            tid = t['lineage'].get('parentThreadId')
+            if not tid or tid in out:
+                break
+            out.append(tid)
+        return out
+
+    def top(self, tid):
+        return [tid, *self.above(tid)][-1]
+
+    def askers(self):
+        """The threads with a subagent under them that waits for the user"""
+        return {up for t in list(self.threads.values()) if awaits(t) for up in self.above(t['id'])}
+
+    def state(self, t, askers=None):
+        return 'asking' if t['id'] in (self.askers() if askers is None else askers) else \
+            shell_state(t)
 
     def project(self, thread):
         return self.projects.get(thread['projectId'], {}).get('title', '')
@@ -653,6 +678,26 @@ def shell_state(thread):
     status = thread.get('activityRunStatus') or thread.get('status') or 'idle'
     return {'failed': 'errored', 'waiting': 'working', 'running': 'working', 'queued': 'working',
             'preparing': 'working', 'starting': 'working'}.get(status, 'idle')
+
+
+def is_subagent(t):
+    return (t.get('lineage') or {}).get('relationshipToParent') == 'subagent'
+
+
+def busy(t):
+    state = shell_state(t)
+    # A subagent whose session died still has its question
+    return state == 'working' or state == 'asking' and (
+        not is_subagent(t) or awaits(t) or bool(t.get('activityRunStatus')))
+
+
+def awaits(t):
+    """Whether a subagent waits for the user, by T3's own rule: its parent answers its questions,
+    not its permissions, and what a dead session asked is asked no more"""
+    asks = is_subagent(t) and not t.get('deletedAt') and t.get('pendingRuntimeRequest')
+    if not asks or t.get('creationSource') == 'provider' or asks['kind'] == 'auth_refresh':
+        return False
+    return bool(asks.get('userOnly') if asks['kind'] == 'user_input' else t.get('activityRunStatus'))
 
 
 class Thread:
@@ -1078,6 +1123,35 @@ def sent_block(item, to, limit, hue):
                  f'{aside((RED if failed else YELLOW) + word + RESET) if word else ""}', limit)] + rows
 
 
+def subagent_block(item, limit, expanded):
+    """now: what it does, there while it works. Its thread can go on after this item is done"""
+    status, now = item.get('status'), item.get('now')
+    works = now is not None or status in ('running', 'pending', 'waiting')
+    failed = status == 'failed' and not works
+    stopped = status in ('interrupted', 'cancelled') and not works
+    mark, colour = ('?', PEACH) if item.get('asks') else ('◌', YELLOW) if works else \
+        ('✗', RED) if failed else ('■', PEACH) if stopped else ('●', GREEN)
+    title = flow(clean(item.get('title') or item.get('prompt') or 'no name'))
+    word = (now or clean(item.get('progress'))) if works else 'stopped' if stopped else \
+        '' if failed else clean(item.get('result'))
+    word, began = flow(word), epoch(item.get('startedAt'))
+    took = f' {spell(time.time() - began)}' if works and began else clock(item)
+    room = limit - 8 - width(took)
+    title = trim(title, max(room - 2 - width(word), room * 3 // 5) if word else room)
+    word = trim(word, room - 2 - width(title))
+    row = aside(f'{colour}{mark}{RESET} {BOLD}Agent{RESET} ') + TEXT + title
+    if word:
+        row += f'  {PEACH if item.get("asks") else FAINT}{word}'
+    row += aside(FAINT + took) + RESET
+    child = item.get('childThreadId')
+    out = [OPEN % keep(child) + row + UNLINK if child else row]
+    if expanded:
+        out += body(clean(item.get('prompt'), raw=True).strip(), limit, True)
+    if expanded and not works or failed:
+        out += body(item.get('result'), limit, expanded, RED if failed else DIM)
+    return out
+
+
 def draw(item, limit, expanded, previous=None, accent=TEXT, hue=lambda name: ''):
     """Lines for one item. A type this has never heard of still shows, by its name.
     hue: an agent's colour by its name, '' while it is not known"""
@@ -1153,6 +1227,8 @@ def draw(item, limit, expanded, previous=None, accent=TEXT, hue=lambda name: '')
     to = not expanded and message_out(item)
     if to:
         return sent_block(item, to, limit, hue)
+    if kind == 'subagent':
+        return subagent_block(item, limit, expanded)
     title = item.get('title')
     # The question itself is an item of its own
     if title in ('Workspace ready', 'AskUserQuestion') and status != 'failed':

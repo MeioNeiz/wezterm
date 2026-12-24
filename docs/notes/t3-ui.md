@@ -123,6 +123,16 @@ running `dynamic_tool` item, shown when only one fits. A form that needs words, 
 cancels by itself and the turn goes on: nothing reaches the window. With the real two:
 `tests/t3_ui_codex.py`, `tests/t3_ui_claude.py`.
 
+## Subagents
+
+- A permission one of `delegate_task` asks for is on its own thread only, and nothing in its
+  parent's tells: a thread's `pendingBackgroundTasks` leaves these out, its row in the shell has
+  them. A native one's permission is its parent's
+- What it asks in words goes to its parent agent, as T3 has it, so nobody is told here. It can
+  be answered in it all the same, after tab
+- A native one has no turns. Whether it works is in its row in the shell: `activityRunStatus`
+- The fleet does not see that one asks: its parent is idle or busy in cc-roster, tab and board
+
 ## Measured, 23 Dec 2026
 
 A key to its echo in a pty, 6,000 items, PC under heavy load, median/p99: 0.3/8 ms, streaming or
@@ -134,5 +144,6 @@ not. It was 37/47 before a key redrew only the box. WezTerm's own drawing is not
 - The change itself in Claude's permission to change a file: T3 has only the name until it is
   done (`getTurnItem` too). Codex tells it before it asks, so there the diff is shown
 - An image in an answer to a question or in a message to an agent, or from a Mac's clipboard
-- Rollback, fork, a subagent's own thread, putting a thread in the archive
+- Rollback, fork, putting a thread in the archive
+- Stopping one subagent: T3 takes `subagent.stop`, whether it works was never seen
 - Ctrl-r over all threads: T3's search gives an excerpt of the best hit in each, not the messages

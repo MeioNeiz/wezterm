@@ -359,6 +359,16 @@ class Find(unittest.TestCase):
         self.assertEqual([t['id'] for t in s.rows()], [str(n) for n in range(24, 0, -1)])
         self.assertEqual([t['id'] for t in s.rows('n3')], ['3'])
 
+    def test_a_thread_that_comes_while_a_worker_reads_the_list(self):
+        s = self.shell
+
+        class Meanwhile(dict):
+            def get(self, *a):
+                s.threads.setdefault('new', dict(self, id='new'))
+                return super().get(*a)
+        s.threads[self.ids[0]] = Meanwhile(s.threads[self.ids[0]])
+        self.assertEqual(sorted(t['id'] for t in s.rows()), sorted(self.ids))
+
 
 class Provider(unittest.TestCase):
     def thread(self, *runs, active=None):
@@ -5910,6 +5920,470 @@ class Words(Sample):
         for w in (10, 20, 40):
             for row in self.plain(app, 20, w):
                 self.assertLessEqual(width(row), w)
+
+
+class Under(Pointer):
+    """Subagents: what they do, who asks, and one opened to read"""
+
+    def kid(self, app, name, state='working', up='claude', native=False, asks=None, item=None):
+        """As T3 has one: a thread, a row in the shell and one in its parent"""
+        up = demo_id(up) if not up.startswith('thread:sub:') else up
+        tid, data = f'thread:sub:{name}', app.client.data
+        self.count = getattr(self, 'count', 0) + 1
+        top = app.shell.top(up)
+        old = data.get(tid, {}).get('thread', {})
+        thread = dict(id=tid, title=name, projectId='meio', updatedAt=stamp(500 - self.count),
+                      createdAt=old.get('createdAt') or stamp(900 - self.count), status='idle',
+                      creationSource='provider' if native else 'mcp',
+                      activityRunStatus='running' if state == 'working' or asks else None,
+                      pendingRuntimeRequest=asks and dict(id='r', kind=asks),
+                      lineage=dict(relationshipToParent='subagent', parentThreadId=up,
+                                   rootThreadId=top))
+        provider = dict(id='p', driver='claudeAgent', nativeThreadRef=dict(nativeId=SID))
+        data[tid] = dict(
+            thread=thread, messages=[], providerThreads=[] if native else [provider],
+            turnItems=[dict(id='q', ordinal=1, type='user_message', text=f'Do {name}',
+                            createdBy='agent', status='completed'),
+                       dict(id='a', ordinal=2, type='assistant_message', text=f'I am at {name}.',
+                            status='completed')] + [dict(
+                                id='ask', ordinal=3, type='approval_request', requestId='r',
+                                status='waiting', prompt='make the mill')] * bool(asks),
+            runs=[] if native else [dict(id='run', ordinal=1, requestedAt=stamp(9),
+                                         startedAt=stamp(9), providerThreadId='p',
+                                         status='running' if state == 'working' else 'completed')],
+            runtimeRequests=[dict(id='r', kind=asks, status='pending', createdAt=stamp(5))]
+            * bool(asks))
+        items = [i for i in data[up]['turnItems'] if i['id'] != tid]
+        data[up]['turnItems'] = items + [dict(
+            id=tid, ordinal=100 + len(items), type='subagent', title=name, prompt=f'Do {name}',
+            runId='run', childThreadId=tid, startedAt=stamp(75),
+            status='running' if state == 'working' else 'completed',
+            origin='provider_native' if native else 'app_owned', **item or {})]
+        app.client.shell_row(tid)
+        app.client.publish(up)
+        app.client.shell_row(up)
+        self.process(app)
+        return tid
+
+    def over(self, app, h=35, w=120):
+        """What stands between the conversation and the box"""
+        rows = self.plain(app, h, w)
+        return [r for r in rows[1:app.box_y - 1] if re.match('[◌?] (\\d+ subagents|(?!Agent))', r)]
+
+    def went(self, app):
+        self.process(app)
+        return app.thread.id
+
+    def test_its_row_says_what_it_does_and_how_it_ended(self):
+        app = self.app()
+        for state, item, want in (
+                ('working', dict(progress='Reading mill.md'), '◌ Agent mill  Reading mill.md 1m15s'),
+                ('working', dict(status='pending'), '◌ Agent mill 1m15s'),
+                ('done', dict(result='It turns.\nSlowly.', completedAt=stamp(33)),
+                 '● Agent mill  It turns. Slowly. 4_s'),
+                ('done', dict(status='cancelled', completedAt=stamp(33)), '■ Agent mill  stopped 4_s'),
+                ('done', dict(status='failed', result='No water'), '✗ Agent mill')):
+            status = item.pop('status', None)
+            tid = self.kid(app, 'mill', state, native=True, item=item)
+            if status:
+                app.client.data[demo_id('claude')]['turnItems'][-1]['status'] = status
+                app.client.publish(demo_id('claude'))
+                self.process(app)
+            shown = [re.sub('4[12]s$', '4_s', r.rstrip()) for r in self.plain(app)]
+            self.assertIn(want, shown)
+        self.assertIn('  │ No water', shown)
+        app.key('key', 'c-o')
+        self.assertIn('  │ Do mill', '\n'.join(self.plain(app)))
+        self.assertEqual(tid, app.thread.turnItems[tid]['childThreadId'])
+
+    def test_what_one_of_t3s_said_last_stands_for_its_progress(self):
+        app = self.app()
+        tid = self.kid(app, 'mill')
+        for role, want in (('assistant', '◌ Agent mill  The wheel turns 1m15s'),
+                           ('user', '◌ Agent mill 1m15s')):
+            app.client.data[tid]['thread']['latestVisibleMessage'] = dict(
+                role=role, text='The wheel\nturns')
+            app.client.shell_row(tid)
+            self.process(app)
+            self.assertIn(want, [r.rstrip() for r in self.plain(app)])
+
+    def test_it_goes_on_after_its_row_is_done(self):
+        app = self.app()
+        tid = self.kid(app, 'mill', 'done', item=dict(result='done'))
+        self.assertIn('● Agent mill  done', '\n'.join(self.plain(app)))
+        app.client.data[tid]['thread'].update(activityRunStatus='running', latestVisibleMessage=dict(
+            role='assistant', text='once more'))
+        app.client.shell_row(tid)
+        self.process(app)
+        self.assertIn('◌ Agent mill  once more', '\n'.join(self.plain(app)))
+
+    def test_one_line_over_the_box_while_any_work(self):
+        app = self.app()
+        for ch in 'half a thought':
+            app.key('text', ch)
+        self.plain(app)
+        box, before = app.box_y, self.over(app)
+        self.kid(app, 'mill', native=True, item=dict(progress='Reading a'))
+        self.assertEqual(self.over(app), ['◌ mill: Reading a'])
+        self.kid(app, 'pond', native=True)
+        self.assertEqual(self.over(app), ['◌ 2 subagents · mill: Reading a · pond'])
+        self.kid(app, 'fence', asks='command')
+        self.assertEqual(self.over(app), ['? 3 subagents · fence asks for permission · '
+                                          'mill: Reading a · pond · click it, or ctrl-p'])
+        self.assertEqual((before, app.box_y, app.editor.text), ([], box, 'half a thought'))
+        for name in ('mill', 'pond', 'fence'):
+            self.kid(app, name, 'done')
+        self.assertEqual((self.over(app), app.box_y), ([], box))
+
+    def test_the_line_is_one_row_at_any_width(self):
+        app = self.app()
+        for i in range(10):
+            self.kid(app, f'a rather long name, the number {i}', native=i % 2,
+                     asks='command' if i == 6 else None, item=dict(progress='Reading ' + 'x' * 90))
+        for w in range(24, 200, 7):
+            rows = app.subagent_row(w)
+            self.assertEqual(len(rows), 1)
+            self.assertLessEqual(width(rows[0]), w)
+            self.assertRegex(ANSI.sub('', rows[0]), r'a rath(?!.* · .{0,4}$)', w)
+            for row in self.plain(app, 30, w):
+                self.assertLessEqual(width(row), w)
+
+    def test_a_background_one_is_said_once(self):
+        app, jobs = self.app(), []
+        tid = self.kid(app, 'mill')
+        jobs += [dict(kind='subagent', description='mill', childThreadId=tid),
+                 dict(kind='command', description='Build it')]
+        app.thread.provider()['pendingBackgroundTasks'] = jobs
+        rows = [r.rstrip() for r in self.plain(app)]
+        self.assertIn('◌ In the background: Build it', rows)
+        self.assertIn('◌ mill', rows)
+
+    def test_a_click_opens_it_and_selecting_does_not(self):
+        app = self.app()
+        mill, fence = self.kid(app, 'mill', native=True), self.kid(app, 'fence', asks='command')
+        app.size = (35, 120)
+        self.paint(app)
+        rows = self.plain(app)
+        y = next(i for i, r in enumerate(rows) if 'Agent mill' in r)
+        for start in (0, 8):
+            self.assertEqual(self.mouse(app, ('press', (start, y)), ('drag', (11, y)),
+                                        ('release', (11, y))), 'mill')
+        self.assertEqual(self.went(app), demo_id('claude'))
+        app.key('key', 'esc')
+        self.click(app, 9, y)
+        self.assertEqual(self.went(app), mill)
+        app.key('key', 'c-g')
+        self.process(app)
+        self.paint(app)
+        rows = self.plain(app)
+        y = next(i for i, r in enumerate(rows) if r.startswith('? 2 subagents'))
+        self.click(app, rows[y].index('fence'), y)
+        self.assertEqual(self.went(app), fence)
+
+    def test_back_in_its_parent_where_he_was(self):
+        app = self.app('codex')
+        app.open(demo_id('claude'))
+        self.process(app)
+        data = app.client.data[demo_id('claude')]['turnItems']
+        data += [dict(id=f'n{i}', ordinal=20 + i, type='assistant_message', text=f'word {i}',
+                      status='completed') for i in range(60)]
+        mill = self.kid(app, 'mill')
+        app.key('text', 'a thought')
+        app.key('key', 'left')
+        self.plain(app)
+        app.key('wheel', -8)
+        before = self.plain(app)
+        app.open(mill)
+        self.process(app)
+        self.assertIn('I am at mill.', '\n'.join(self.plain(app)))
+        app.key('key', 'c-g')
+        self.assertEqual(self.went(app), demo_id('claude'))
+        self.assertEqual(self.plain(app), before)
+        self.assertEqual((app.editor.text, app.editor.at), ('a thought', 8))
+        app.key('key', 'c-g')
+        self.assertEqual(self.went(app), demo_id('codex'), 'and not into the subagent again')
+
+    def names(self, app):
+        return [t['title'] if t else None for t in app.picks()]
+
+    def test_ctrl_p_has_them_below_their_thread(self):
+        app = self.app()
+        self.assertEqual(self.names(app), [None, *(first := [
+            'Gear search', 'Review the ring change', 'Run the test suite', 'Gear search'])])
+        for i in range(7):
+            self.kid(app, f'old {i}', 'done')
+        self.kid(app, 'other', up='permission')
+        self.kid(app, 'mill')
+        deep = self.kid(app, 'deep', up='thread:sub:mill', native=True)
+        self.kid(app, 'fence', asks='command')
+        names = self.names(app)
+        at = names.index('fence')
+        self.assertEqual(names[at:at + 8], ['fence', 'mill', 'deep', *(f'old {i}' for i in (6, 5, 4, 3, 2))])
+        self.assertEqual(app.picks()[at - 1]['id'], demo_id('claude'))
+        self.assertEqual([n for n in names if n in first], first)
+        self.assertFalse({'other', 'old 1'} & set(names))
+        app.key('key', 'c-p')
+        shown = '\n'.join(self.plain(app))
+        self.assertRegex(shown, r'\? └ fence .* asking')
+        self.assertRegex(shown, r'◉ └ mill .* working')
+        app.key('text', 'old')
+        self.assertEqual(self.names(app), [f'old {i}' for i in range(6, -1, -1)])
+        app.key('key', 'enter')
+        self.process(app)
+        # From one of them the others are there too
+        app.key('key', 'c-p')
+        self.assertEqual(self.names(app)[at:at + 3], ['fence', 'mill', 'deep'])
+        app.open(deep)
+        self.assertRegex(ANSI.sub('', '\n'.join(app.rail(35, 60))), r'▎ . Gear search')
+        app.key('key', 'c-g')
+        self.assertEqual(self.went(app), 'thread:sub:mill')
+
+    def test_its_parent_counts_as_asking(self):
+        app = self.app()
+        self.kid(app, 'mill', native=True)
+        app.key('key', 'c-p')
+        self.assertRegex('\n'.join(self.plain(app)), r'● Gear search .* idle')
+        self.kid(app, 'fence', asks='command', up='thread:sub:mill')
+        shown = '\n'.join(self.plain(app))
+        self.assertRegex(shown, r'\? Gear search .* asking')
+        self.assertRegex(shown, r'\? └ mill .* asking')
+        app.key('text', 'asking gear')
+        self.assertEqual(app.picks()[0]['id'], demo_id('claude'))
+        app.key('key', 'esc')
+        self.assertIn('● asking', self.plain(app)[0])
+        app.open(demo_id('codex'))
+        self.process(app)
+        self.assertRegex('\n'.join(ANSI.sub('', r) for r in app.rail(35, 60)), r'\? Gear search')
+
+    def test_who_waits_for_the_user(self):
+        app = self.app()
+        for asks, more, want in (
+                ('command', {}, True), ('mcp-elicitation', {}, True),
+                ('auth_refresh', {}, False), ('user_input', {}, False),
+                ('command', dict(activityRunStatus=None), False),
+                ('command', dict(creationSource='provider'), False),
+                ('command', dict(deletedAt=stamp()), False)):
+            row = app.client.data[self.kid(app, 'mill', asks=asks)]['thread']
+            row.update(more)
+            app.client.shell_row('thread:sub:mill')
+            self.process(app)
+            self.assertEqual(demo_id('claude') in app.shell.askers(), want, (asks, more))
+            self.assertEqual(any('?' in r for r in self.over(app)), want, (asks, more))
+            if asks == 'user_input':
+                self.assertEqual(self.over(app), ['◌ mill: asks its parent'])
+        row.update(deletedAt=None, activityRunStatus='running', creationSource='mcp',
+                   pendingRuntimeRequest=dict(kind='user_input', userOnly=True))
+        app.client.shell_row('thread:sub:mill')
+        self.process(app)
+        self.assertEqual(self.over(app), ['? mill asks you · click it, or ctrl-p'])
+
+    def test_what_one_asks_is_answered_there_only(self):
+        app = self.app()
+        fence = self.kid(app, 'fence', asks='command')
+        now = time.monotonic()
+        for wait in (0, 2):
+            app.attend(now + wait)
+        self.assertIsNone(app.focus, 'never the keyboard in its parent')
+        app.key('text', '1')
+        self.assertEqual(app.editor.text, '1')
+        app.key('key', 'backspace')
+        app.open(fence)
+        self.process(app)
+        for wait in (0, 2):
+            app.attend(now + wait)
+        shown = '\n'.join(self.plain(app))
+        self.assertIn('make the mill', shown)
+        self.assertIn('ctrl-g back', shown)
+        self.assertNotIn('esc to stop', shown)
+        app.client.command = Mock()
+        while not app.jobs.empty():
+            app.jobs.get()
+        for _ in range(2):
+            app.key('key', 'esc')
+        self.assertTrue(app.focus and app.jobs.empty(), 'and nothing is stopped')
+        app.guard = lambda *a: lambda: None
+        while not app.jobs.empty():
+            app.jobs.get()
+        self.paint(app)
+        app.key('text', '1')
+        app.jobs.get_nowait()[0]()
+        self.assertEqual(app.client.command.call_args.kwargs, dict(
+            threadId=fence, requestId='r', decision='accept'))
+
+    def test_nothing_is_sent_or_changed_from_one(self):
+        app = self.app()
+        for native in (True, False):
+            tid = self.kid(app, f'mill {native}', native=native)
+            app.open(tid)
+            self.process(app)
+            self.assertIn('Only to read', '\n'.join(self.plain(app)))
+            while not app.jobs.empty():
+                app.jobs.get()
+            app.client.command = Mock()
+            app.key('text', '@gear do more')
+            for key in ('enter', 'c-enter', 'esc', 's-tab', *['tab'] * (not native)):
+                app.key('key', key)
+                self.assertIn('Only to read: @gear-search gives it its work',
+                              self.plain(app)[-1], key)
+                app.notice = ''
+            self.assertEqual(app.editor.text, '@gear do more')
+            for text in ('/rename x', '/model', '/mode plan', '/mail a b'):
+                app.editor.set(text)
+                app.key('key', 'enter')
+                self.assertEqual((app.editor.text, app.panel), (text, None))
+            self.assertTrue(app.jobs.empty())
+            app.client.command.assert_not_called()
+            app.editor.set('/id')
+            app.key('key', 'enter')
+            self.assertIsNotNone(app.identity)
+            app.key('key', 'esc')
+
+    def test_what_waits_in_its_queue_is_not_taken_back(self):
+        app = self.app()
+        tid = self.kid(app, 'mill')
+        p = app.client.data[tid]
+        p['runs'].append(dict(id='q', ordinal=2, status='queued', userMessageId='m', queueHeld=True))
+        p['messages'].append(dict(id='m', text='more', createdBy='user'))
+        app.open(tid)
+        self.process(app)
+        while not app.jobs.empty():
+            app.jobs.get()
+        for key in ('up', 'm-q'):
+            app.key('key', key)
+        self.assertTrue(app.jobs.empty())
+
+    def test_none_is_subscribed_to_before_it_is_opened(self):
+        app = self.app()
+        app.client.subscribe = Mock(side_effect=app.client.subscribe)
+        app.client.unsubscribe = Mock()
+        kids = [self.kid(app, f'mill {i}', asks='command' if i == 4 else None) for i in range(10)]
+        self.plain(app)
+        app.key('key', 'c-p')
+        self.plain(app)
+        app.client.subscribe.assert_not_called()
+        app.open(kids[4])
+        app.key('key', 'c-g')
+        self.assertEqual([c.args[2]['threadId'] for c in app.client.subscribe.call_args_list],
+                         [kids[4], demo_id('claude')])
+        self.assertEqual([c.args[0] for c in app.client.unsubscribe.call_args_list],
+                         ['thread ' + demo_id('claude'), 'thread ' + kids[4]])
+
+    def test_an_open_one_says_who_else_waits_for_an_answer(self):
+        app = self.app()
+        mill = self.kid(app, 'mill', native=True)
+        self.kid(app, 'pond')
+        app.open(mill)
+        self.process(app)
+        self.assertIn('● working', self.plain(app)[0], 'though it has no turns')
+        self.assertIn('mill · subagent of @gear-search', self.plain(app)[0])
+        self.assertEqual(self.over(app), [])
+        app.client.data[demo_id('claude')]['thread']['pendingRuntimeRequest'] = True
+        app.client.shell_row(demo_id('claude'))
+        self.kid(app, 'fence', asks='command')
+        line, = self.over(app)
+        self.assertEqual(line, '? Gear search asks · fence asks for permission · click it, or ctrl-p')
+        # Its parent has left the list, and can be read all the same
+        del app.shell.threads[demo_id('claude')]
+        app.key('key', 'c-g')
+        self.assertEqual(app.thread.id, demo_id('claude'))
+
+    def test_the_pane_stays_its_parents(self):
+        app = self.app()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(t3_link, 'THREADS', Path(tmp)):
+            up = threading.Event()
+            up.set()
+            pane = t3_link.Pane(Mock(base='', link_up=up), app.shell, pane='')
+            pane.writer = True
+            pane.show(app.thread)
+            had = dict(pane.wanted)
+            self.assertIsNone(app.its_top())
+            app.open(self.kid(app, 'mill', native=True))
+            self.process(app)
+            top = app.its_top()
+            self.assertEqual(top['id'], demo_id('claude'))
+            for more, state in (({}, 'idle'), (dict(activityRunStatus='running'), 'busy'),
+                                (dict(activityRunStatus=None, pendingBackgroundTasks=[
+                                    dict(taskId='x')]), 'shell'),
+                                (dict(pendingBackgroundTasks=[
+                                    dict(taskId='node:delegated-task:x')]), 'idle')):
+                pane.show(app.thread, dict(top, **more))
+                self.assertEqual(pane.wanted, dict(had, state=state))
+            # A window started on it knows its parent from an earlier one
+            (Path(tmp)/'x.json').write_text(json.dumps(dict(
+                thread=top['id'], sid=SID, driver='claudeAgent', name='x', cwd='/there')))
+            pane.wanted = None
+            pane.show(app.thread, top)
+            self.assertEqual([pane.wanted[k] for k in ('thread', 'sid', 'name', 'cwd')],
+                             [top['id'], SID, 'Gear search', '/there'])
+
+    def test_so_does_the_name_of_its_tab(self):
+        app = self.app('codex')
+        app.demo = False
+        app.open(self.kid(app, 'mill', up='codex'))
+        self.process(app)
+        self.paint(app)
+        self.assertIn(b'\x1b]2;Review the ring change\x1b', b''.join(self.sent))
+
+    def test_typed_before_one_that_is_not_listed_is_here_stays_in_the_box(self):
+        app = self.app()
+        app.guard = lambda *a: lambda: None
+        tid = self.kid(app, 'mill')
+        app.shell.threads.pop(tid)
+        app.open(tid)
+        app.key('text', 'do more')
+        app.key('key', 'enter')
+        app.client.command = Mock()
+        self.process(app)
+        while not app.jobs.empty():
+            app.jobs.get()[0]()
+        app.client.command.assert_not_called()
+        self.assertEqual(app.editor.text, 'do more')
+
+    def test_a_question_for_its_parent_does_not_take_the_keyboard(self):
+        app = self.app()
+        tid = self.kid(app, 'mill', asks='user_input')
+        app.client.data[tid]['turnItems'][-1].update(type='user_input_request', questions=[dict(
+            id='q', header='Mill', question='Which?', options=[dict(label='A', description='')])])
+        app.open(tid)
+        self.process(app)
+        now, app.reply = time.monotonic(), Mock()
+        for wait in (0, 2):
+            app.attend(now + wait)
+        app.key('key', 'enter')
+        app.reply.assert_not_called()
+        app.key('key', 'tab')
+        self.paint(app)
+        app.key('key', 'enter')
+        app.reply.assert_called_once_with(answers={'q': 'A'})
+
+    def test_the_pane_never_goes_to_one_whose_parent_left_the_list(self):
+        app = self.app()
+        app.pane_link = Mock()
+        app.show_pane()
+        app.pane_link.show.assert_called_once_with(app.thread, None)
+        app.open(self.kid(app, 'mill'))
+        self.process(app)
+        del app.shell.threads[demo_id('claude')]
+        app.show_pane()
+        app.pane_link.show.assert_called_once()
+
+    def test_one_whose_session_died_as_it_asked_is_not_at_work(self):
+        app = self.app()
+        tid = self.kid(app, 'mill', asks='command')
+        app.client.data[tid]['thread']['activityRunStatus'] = None
+        app.client.shell_row(tid)
+        self.process(app)
+        self.assertEqual(self.over(app), [])
+
+    def test_the_last_thread_is_never_one(self):
+        app = self.app()
+        with tempfile.TemporaryDirectory() as tmp:
+            app.remember = Path(tmp)/'last'
+            for tid in (demo_id('codex'), self.kid(app, 'mill')):
+                app.open(tid)
+                self.process(app)
+            self.assertEqual(app.remember.read_text(), demo_id('codex'))
 
 
 class Resize(Sample):

@@ -767,6 +767,8 @@ class Setup:
 
     def ready(self):
         t = self.thread
+        if self.only_reads():
+            return False
         if self.starting or not t.loaded or t.ended:
             self.say(t.ended or 'Once the thread is open')
         elif self.changing:
