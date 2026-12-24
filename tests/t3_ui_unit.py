@@ -8407,6 +8407,58 @@ class Under(Pointer):
             self.assertEqual(app.remember.read_text(), demo_id('codex'))
 
 
+class Early(Sample):
+    """Keys from before T3 said which threads there are"""
+    def before(self, want):
+        from t3_demo import Demo
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app = t3_ui.App(Demo(), want, mail=True)
+        app.cache_root, app.demo, app.link, app.size = tmp.name, True, True, (35, 120)
+        self.addCleanup(os.close, app.wake_r)
+        self.addCleanup(app.leave)
+        return app
+
+    def found(self, app):
+        app.client.subscribe('shell', '', {})
+        self.process(app)
+
+    def test_ctrl_d_does_not_leave_with_words_typed(self):
+        app = self.before(demo_id('claude'))
+        app.key('text', 'some words')
+        app.key('key', 'c-d')
+        self.assertTrue(app.running)
+        self.found(app)
+        self.assertEqual(app.editor.text, 'some words')
+        app = self.before(demo_id('claude'))
+        app.key('key', 'c-d')
+        self.assertFalse(app.running)
+
+    def test_ctrl_c_clears_as_it_does_later_and_leaves(self):
+        app = self.before(demo_id('claude'))
+        app.key('text', 'some words')
+        app.key('key', 'c-c')
+        app.key('text', 'others')
+        self.found(app)
+        self.assertEqual(app.editor.text, 'others')
+        self.assertIn('some words', app.earlier())
+        app = self.before(demo_id('claude'))
+        app.key('text', 'some words')
+        for _ in range(3):
+            app.key('key', 'c-c')
+        self.assertFalse(app.running)
+
+    def test_words_for_a_list_filter_it_and_open_nothing(self):
+        app = self.before('no such thread')
+        app.key('text', 'gear')
+        app.key('paste', ' se\narch')
+        app.key('key', 'enter')
+        app.key('text', 'more')
+        self.found(app)
+        self.assertIsNone(app.thread)
+        self.assertEqual(app.filter.text, 'gear se arch')
+
+
 class Resize(Sample):
     def test_a_queued_message_read_in_full_keeps_its_place_when_it_starts(self):
         for ends in ('starts', 'starts, and its item comes later', 'is taken back'):

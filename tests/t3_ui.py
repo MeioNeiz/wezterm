@@ -811,6 +811,7 @@ class Bang(Case):
         u = self.ui(t.id, size=(30, 100))
         u.until('Echo: hello')
         beat = self.server.repo/'beat'
+        self.addCleanup(beat.unlink, missing_ok=True)
         u.send('!(for i in $(seq 200); do echo $i; echo $i >beat; sleep .1; done) & echo begun\r')
         u.until(lambda s: '⎿' in s and 'begun' in s and 'goes with your next message' in s, 15)
         u.send('kept over it')
@@ -851,6 +852,7 @@ class Bang(Case):
 
     def test_beside_a_turn_and_through_esc_and_a_closed_window(self):
         t = self.server.start('hello', 'Beside')
+        self.addCleanup((self.server.repo/'pid').unlink, missing_ok=True)
         u = self.ui(t.id, size=(30, 100))
         u.until('Echo: hello')
         u.send('slow\r')

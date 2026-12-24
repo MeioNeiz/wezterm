@@ -773,9 +773,13 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
                     self.say(str(error), 30)
                 self.want = None
             early, self.first_keys = self.first_keys, []
-            if self.thread:  # not in the list: an enter would open any of them
-                for kind, value in early:
+            for kind, value in early:
+                if self.thread:
                     self.key(kind, value)
+                elif self.picker and kind in ('text', 'paste'):
+                    self.key(kind, value)
+                else:
+                    break  # in the list an enter would open any of them
         elif self.thread and name == self.stream(self.thread):
             t, before = self.thread, len(self.thread.turnItems)
             t.apply(value)
@@ -2017,11 +2021,12 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
     def too_early(self, kind, value):
         """Typed while the thread is still looked for: its own box comes with its draft"""
         if self.thread or self.starting or self.shell.loaded or self.picker or self.panel or \
-                self.help or kind == 'wheel' or value == 'c-d':
+                self.help or kind == 'wheel':
             return False
-        if (kind, value) == ('key', 'c-c'):
-            had, self.first_keys = self.first_keys, []
-            return bool(had)
+        # With words before it neither leaves, and the box can bring back what ctrl-c clears
+        if kind == 'key' and value in ('c-c', 'c-d') and self.first_keys[-1:] in (
+                [], [('key', 'c-c')]):
+            return False
         self.first_keys.append((kind, value))
         return True
 
@@ -3585,11 +3590,21 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
 
 def between(mode, on):
     """The terminal while one version follows the other: what is typed is not echoed over the
-    picture, and an enter stays one. `on` False is the way back"""
+    picture, an enter stays one, and ctrl-c and ctrl-s are keys. `on` False is the way back"""
     mode = list(mode)
-    for at, bits in ((0, termios.ICRNL), (3, termios.ECHO | termios.ICANON | termios.IEXTEN)):
+    for at, bits in ((0, termios.ICRNL | termios.IXON),
+                     (3, termios.ECHO | termios.ICANON | termios.IEXTEN | termios.ISIG)):
         mode[at] = mode[at] & ~bits if on else mode[at] | bits
+    mode[3] &= ~termios.NOFLSH
     return mode
+
+
+def waits():
+    """No T3 yet, for as long as it takes: ctrl-c leaves again"""
+    if os.environ.get(SAID):
+        mode = termios.tcgetattr(sys.stdin.fileno())
+        mode[3] |= termios.ISIG | termios.NOFLSH  # with it, what was typed stays for `give_back`
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, mode)
 
 
 def run(app, typed=False):
@@ -3643,10 +3658,17 @@ def run(app, typed=False):
 
 
 def give_back():
-    """The terminal, when no new version follows after all"""
-    fd = sys.stdin.fileno()
+    """The terminal, when no new version follows after all. A shell below would run what was
+    typed for the agent: it is shown instead"""
+    fd, data = sys.stdin.fileno(), b''
+    while select.select([fd], [], [], 0)[0] and (more := os.read(fd, 65536)):
+        data += more
     os.write(sys.stdout.fileno(), LEAVE.encode())
-    termios.tcsetattr(fd, termios.TCSADRAIN, between(termios.tcgetattr(fd), False))
+    termios.tcsetattr(fd, termios.TCSAFLUSH, between(termios.tcgetattr(fd), False))
+    words = ''.join('\n' if value == 'enter' else value if kind in ('text', 'paste') else ''
+                    for kind, value in Keys().feed(data + PASTED)).strip()
+    if words:
+        print(f'cc-t3-ui: typed and not sent:\n{words}', file=sys.stderr)
 
 
 def main():
@@ -3678,7 +3700,7 @@ def main():
     link = app.pane_link = Pane(client, app.shell, None if args.new else args.thread)
     try:
         # Something else can be started instead of a new one, so no waiting for T3
-        client.start() if args.new else link.connect()
+        client.start() if args.new else link.connect(waits)
         if args.new:
             import t3_new
             if why := t3_new.prepare(app, args):

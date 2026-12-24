@@ -249,7 +249,7 @@ class Pane:
             self.writer = threading.Thread(target=self.write, daemon=True)
             self.writer.start()
 
-    def connect(self):
+    def connect(self, waits=lambda: None):
         """T3 may start after a restart brings this pane back. Never a reason for Claude"""
         from t3_client import Unsent, runtime
         said = ''
@@ -265,6 +265,7 @@ class Pane:
                 if why != said:
                     print(f'{why}. Waiting for it, ctrl-c leaves', flush=True)
                     said = why
+                    waits()
                 time.sleep(2)
 
     def show(self, thread, top=None):
