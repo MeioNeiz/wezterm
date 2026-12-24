@@ -16,6 +16,7 @@ import tempfile
 import time
 import uuid
 import context_budget as budget_policy
+import t3_safety
 
 HOME = Path.home()
 CC = HOME / '.claude'
@@ -1074,8 +1075,7 @@ def empty_composer(pane, sid):
 
 
 def cold_at(sid, seen_ms):
-    ctx = read(CACHE/'context'/sid).split()
-    return int(ctx[3]) if len(ctx)>3 and ctx[3].isdigit() else int(seen_ms)//1000 + 3600
+    return t3_safety.recorded(sid) or int(seen_ms)//1000 + t3_safety.CACHE_TTL
 
 
 def panes():
@@ -1176,13 +1176,13 @@ def native(provider, sid, action, cache=''):
                         row = json.loads(line)
                         if row['type']=='event_msg' and row['payload'].get('type')=='task_complete':
                             at = datetime.fromisoformat(row['timestamp'].replace('Z','+00:00')).timestamp()
-        check(at > 0 and -5 <= time.time()-at < 3600,
+        check(at > 0 and -5 <= time.time()-at < t3_safety.CACHE_TTL,
               f'cold or unknown age (activity {at}, now {int(time.time())}), use cc-handover --new')
     else:
         check(not (path or record), 'cannot open a Codex thread in Claude')
-        ctx = read(CACHE/'context'/sid).split()
-        if not cache and len(ctx) > 3 and ctx[3].isdigit():
-            check(time.time() < int(ctx[3]), 'cold Claude thread, use a fresh handover')
+        until = t3_safety.recorded(sid)
+        if not cache and until:
+            check(time.time() < until, 'cold Claude thread, use a fresh handover')
 
 
 def brief(row, why):

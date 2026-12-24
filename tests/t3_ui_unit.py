@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 from pathlib import Path
 
@@ -27,7 +28,8 @@ from t3_select import CHOSEN, invert  # noqa: E402
 from t3_setup import title_of  # noqa: E402
 from t3_read import letters  # noqa: E402
 from t3_view import (  # noqa: E402
-    ANSI, BOLD, RESET, SOURCE, Shell, Thread, clean, cut, draw, fit, markdown, width, wrap)
+    ANSI, BOLD, DIM, ITALIC, RESET, SOURCE, Shell, Thread, clean, cut, draw, fit, inline, markdown,
+    width, wrap)
 
 # Not whoever runs this: their editorMode would turn typing into commands
 t3_vim.SETTINGS = Path(os.devnull)
@@ -207,6 +209,43 @@ class View(unittest.TestCase):
         self.assertEqual(draw(item, 72, False), [])
         for over in (dict(streaming=False), dict(status='interrupted')):
             self.assertIn('Check', ''.join(draw({**item, **over}, 72, False)))
+
+    def test_marks_in_a_line(self):
+        for text, seen in (
+                ('***both*** and _slanted_ and __two words__', 'both and slanted and two words'),
+                ('**bold with `code` and [a](https://e.x) in it**', 'bold with code and a in it'),
+                (r'a \*star\* and \_under\_ and \`tick\`', 'a *star* and _under_ and `tick`'),
+                ('`` a ` tick `` and `` `x` ``', 'a ` tick and `x`'),
+                ('[link with `code`](https://e.x/a_(b)) ![a picture](p.png "title")',
+                 'link with code a picture'),
+                ('<https://e.x/_a_/b>, https://e.x/_a_/b.', 'https://e.x/_a_/b, https://e.x/_a_/b.'),
+                # None of these is a mark
+                *((same, same) for same in (
+                    'snake_case_name and __init__ and __main__.py', 'src/_a_/b and _test_.py',
+                    '2*3*4 and *.py, *.js', 'src/*.py, tests/*.py', 'a/**/b.py and c/**/d.py', 'a < b > c', r'C:\Users\me and \d+',
+                    'a ** b __ c * d _ e'))):
+            self.assertEqual(self.plain(text, 200), [seen])
+        self.assertEqual(self.plain('## Closed `one` ##', 60), ['Closed one'])
+        self.assertEqual(self.plain('# In C#', 60), ['In C#'])
+
+    def test_bold_goes_on_after_what_is_in_it(self):
+        for base in ('', DIM):
+            row = inline('**a `b` *c* d** e', base)
+            at = {ch: row[:row.index(ch)].rpartition(RESET)[2] for ch in 'acde'}
+            self.assertIn(BOLD, at['a'])
+            self.assertIn(BOLD, at['c'])
+            self.assertIn(ITALIC, at['c'])
+            self.assertIn(BOLD, at['d'])
+            self.assertNotIn(ITALIC, at['d'])
+            self.assertNotIn(BOLD, at['e'])
+            self.assertTrue(all(base in codes for codes in at.values()))
+
+    def test_every_row_of_an_indented_line_is_indented(self):
+        self.assertEqual(self.plain('- one\n\n  two three four five', 14),
+                         ['• one', '', '  two three', '  four five'])
+        for limit in (4, 5, 9, 12):
+            for row in self.plain(' ' * 8 + 'two three four', limit):
+                self.assertLessEqual(width(row), limit)
 
     def test_quotes(self):
         rows = self.plain('> one\n>\n> - two\n> > three\n>four\n\nfive', 60)
@@ -2697,6 +2736,19 @@ class Recall(Busy):
                 self.assertIn('q', app.eager)
                 self.assertFalse({'a', 'c'} & set(app.eager))
                 self.assertEqual((app.sidebar, app.stash, app.editor.text), (side, '', ''))
+
+    def test_send_now_leaves_a_turn_that_has_not_read_its_message(self):
+        now = datetime.now(timezone.utc)
+        for status, ago, cuts in (('starting', None, False), ('running', 0, False),
+                                  ('running', 5, True)):
+            app = self.running()
+            app.thread.turnItems = {}
+            app.thread.runs['run'].update(status=status, startedAt=ago is not None and (
+                now - timedelta(seconds=ago)).isoformat() or None)
+            app.key('text', 'now')
+            self.assertEqual('run.interrupt' in [c[0] for c in self.cut(app, 'c-enter')], cuts,
+                             (status, ago))
+            self.assertEqual(len(app.eager), 1)
 
     def test_send_now_never_answers_nor_stops_for_nothing(self):
         self.assertEqual(self.cut(self.running(), 'c-enter'), [])

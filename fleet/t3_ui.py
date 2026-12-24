@@ -17,6 +17,7 @@ import tty
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import t3_client  # noqa: E402
 import t3_safety  # noqa: E402
 from t3_client import (Client, T3Error, Uncertain, Unsent, VERIFIED, new_id,  # noqa: E402
                        wait_until)
@@ -764,10 +765,8 @@ class App(Setup, Select, Lists, Reading, Update):
             if not message.get('tried'):
                 guard()
                 message['tried'] = True
-            return self.client.command(
-                'message.dispatch', message['cid'], threadId=tid, messageId=message['mid'],
-                text=message['text'], attachments=[], dispatchMode=message['mode'],
-                createdBy='user', creationSource='web', **intent)
+            return t3_client.message(self.client, tid, message['mid'], message['text'],
+                                     message['cid'], message['mode'], by='user', **intent)
 
         def done(result):
             if message not in self.sending:
@@ -832,8 +831,13 @@ class App(Setup, Select, Lists, Reading, Update):
             m = t.messages.get(q.get('userMessageId')) or {}
             if m and not from_agent(m) and not is_command(m.get('text') or ''):
                 self.eager.setdefault(m['id'])
-        writing = not any(i.get('status') == 'running' and i.get('runId') == run['id'] and
-                          i['type'] not in WRITING for i in t.turnItems.values())
+        said = [i for i in t.turnItems.values()
+                if i.get('runId') == run['id'] and i['type'] != 'user_message']
+        # Stopped before the agent has read what started it, a turn takes that message with it
+        begun = run['status'] == 'running' and (
+            said or time.time() - epoch(run.get('startedAt')) > 1)
+        writing = begun and not any(i.get('status') == 'running' and i['type'] not in WRITING
+                                    for i in said)
         if text.strip():
             self.submit(later=writing)
             if writing and self.sending:

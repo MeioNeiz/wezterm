@@ -1,6 +1,7 @@
 #!/bin/bash
-# T3 Code threads as fleet sessions: list, start, message, open in a pane. T3's own CLI does
-# every write; only t3_db reads its private database, for what the CLI never prints
+# T3 Code threads as fleet sessions: list, start, message, open in a pane. A start is
+# cc-spawn's (fleet/t3_spawn.py), a message goes by T3's own CLI, which also answers a
+# question and waits. Only t3_db reads T3's private database, for what the CLI never prints
 
 set -u
 # The GUI runs these with PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -11,7 +12,6 @@ source "$HOME/.claude/bin/cc-account" --lib
 readonly T3_DATA="${T3CODE_HOME:-$HOME/.t3}/userdata"
 FLEET=$(readlink -f "${BASH_SOURCE[0]}")
 readonly FLEET="${FLEET%/bin/*}/fleet"
-readonly PROMPT_CACHE_TTL=3600
 readonly US=$'\x1f'
 readonly E_OPEN=3 E_BUSY=4 E_COLD=5 E_DOWN=6
 
@@ -138,8 +138,7 @@ readonly JQ_PROVIDERS="$JQ_KEY"'
 	| (($settings[0].providerInstances // {}) | {claudeAgent: {driver: "claudeAgent"}} + .
 		| to_entries | map(select(.value.driver == "claudeAgent")
 			| ((.value.config.homePath // "") | tidy) as $h
-			| {id: .key, on: (.value.enabled != false), home: $h, label: .value.displayName,
-				account: (if $h == "" then ($by_dir[$home + "/.claude"] // null)
+			| {id: .key, account: (if $h == "" then ($by_dir[$home + "/.claude"] // null)
 					elif $h == $home + "/.claude" then null else $by_dir[$h] end)})) as $providers |'
 
 with_providers() { # [jq options] <filter>
@@ -207,18 +206,10 @@ refuse_held() {
 	quit $E_OPEN "${T_NAME:-$T_THREAD} is open in $pane: talk to it there, or close it first"
 }
 
-# Warm till the later of what a terminal's statusLine recorded and T3's last turn plus the
-# TTL: T3's turns have no statusLine, native Claude turns never reach T3
 refuse_cold() {
-	local now exp="" until=0
 	case $T_STATE in busy | asking) return 0 ;; esac
-	[[ $T_RAN =~ ^[0-9]+$ ]] && until=$((T_RAN + PROMPT_CACHE_TTL))
-	# No field is ever empty in that file
-	[[ -n $T_SID && -r $HOME/.claude/cache/context/$T_SID ]] &&
-		IFS=$'\t' read -r _ _ _ exp _ <"$HOME/.claude/cache/context/$T_SID"
-	[[ $exp =~ ^[0-9]+$ ]] && ((exp > until)) && until=$exp
-	now=$(date +%s)
-	((until == 0 || now < until)) && return 0
+	cache_until_t3 "$T_SID" "$T_RAN"
+	[[ -z $CACHE_UNTIL ]] || (($(date +%s) < CACHE_UNTIL)) && return 0
 	quit $E_COLD "${T_NAME:-$T_THREAD} is cold: waking it pays for its whole context again." \
 		"Start a fresh one from its transcript (--force does it anyway)"
 }
@@ -245,7 +236,7 @@ cmd_of() {
 }
 
 cmd_start() {
-	local account="" name="" model="" cwd=$PWD ref="" out err rc instance rows sid state
+	local account="" name="" model="" cwd=$PWD ref="" prompt rc
 	while (($#)); do
 		case $1 in
 		--account | --name | --model | --cwd | --worktree) [[ -n ${2:-} ]] || die "$1 needs a value" ;;
@@ -274,58 +265,20 @@ cmd_start() {
 	elif [[ -n $account ]]; then
 		die "--account: no accounts set up ($ACCT_FILE)"
 	fi
-	# Without a map there is one login, the default folder's
-	instance=$(with_providers -rn --arg a "$account" '
-		[$providers[] | select(.on) | select(if $a == "" then .home == "" else .account == $a end)]
-		| (map(select(.id == "claudeAgent")) + .)[0].id // empty') ||
-		die "T3's settings.json does not read"
-	if [[ -z $instance ]]; then
-		local k="acct_dir_$account" want
-		want="set to ${!k:-}"
-		[[ ${!k:-} == "$ACCT_HOME" || -z $account ]] && want="left empty"
-		die "no enabled T3 Claude provider logs in as ${account:-the default account}: one needs" \
-			"its homePath $want (T3 Settings, Providers). Now: $(with_providers -rn '
-				$providers | map("\(.label // .id) \(if .home == "" then "empty" else .home end)"
-					+ (if .on then "" else " (off)" end)) | join(", ")')"
-	fi
-	# T3 wants a model with its provider: the one a terminal session would get
-	if [[ -z $model ]]; then
-		local home_of="acct_dir_$account"
-		model=$(jq -r '.model // empty' "${!home_of:-$HOME/.claude}/settings.json" 2>/dev/null)
-		[[ -n $model && $model != default ]] || model=opus
-	fi
-
-	# [1m] is Claude Code's own spelling, which T3 refuses. It has it as an option of the 4.6
-	# models alone and refuses that option on any other
-	local args=(thread start "$cwd" - --provider "$instance" --model "${model%\[1m\]}" --json)
-	[[ $model == *-4-6'[1m]' ]] && args+=(--option contextWindow=1m)
-	[[ -n $name ]] && args+=(--title "$name")
-	[[ -n $ref ]] && args+=(--worktree "$ref")
-	err=$(mktemp) || exit 1
-	# shellcheck disable=SC2064
-	trap "rm -f '$err'" EXIT
-	if [[ $1 == - ]]; then out=$(t3 "${args[@]}" 2>"$err"); else
-		out=$(printf '%s' "$1" | t3 "${args[@]}" 2>"$err")
-	fi
-	rc=$?
-	T_THREAD=$(jq -r '.threadId // empty' <<<"$out" 2>/dev/null)
-	if ((rc != 0)) || [[ -z $T_THREAD ]]; then
-		out=$(tail -1 "$err")
-		[[ $out == "No T3 Code project"* ]] && out="$cwd is in no T3 project: t3 project add <repo>"
-		die "${out:-T3 started nothing}"
-	fi
-	# The session id appears once T3 has made the worktree and launched Claude
-	SECONDS=0
-	while ((SECONDS < 60)); do
-		rows=$(threads) || { printf '%s\t-\n' "$T_THREAD"; exit 1; }
-		IFS=$US read -r sid state < <(jq -r --arg t "$T_THREAD" 'select(.thread == $t)
-			| "\(.sid // "")\u001f\(.state)"' <<<"$rows")
-		[[ -n ${sid:-} ]] && { printf '%s\t%s\n' "$T_THREAD" "$sid"; return 0; }
-		[[ ${state:-} == errored ]] && break
-		sleep 0.1
-	done
-	printf '%s\t-\n' "$T_THREAD"
-	die "the thread is there but T3 has not started Claude on it: t3 thread show $T_THREAD"
+	local home="acct_dir_$account" args got why
+	args=(--sid --cwd "$cwd" --home "${!home:-}" --name "$name" --model "$model")
+	[[ -n $ref ]] && args+=(--worktree= --base "$ref")
+	if [[ $1 == - ]]; then prompt=$(jq -Rs .); else prompt=$(printf '%s' "$1" | jq -Rs .); fi
+	[[ $prompt != '""' ]] || die "start needs a prompt, and got an empty one"
+	# Two answers: the thread, then the session its first turn gave it
+	{ IFS=$US read -r rc T_THREAD _; IFS=$US read -r got why; } < <(
+		python3 -B "$FLEET/t3_spawn.py" launch "${args[@]}" <<<"$prompt" 2>/dev/null)
+	[[ ${rc:-} == 0 ]] || die "${T_THREAD:-T3 started nothing}"
+	[[ $got != 3 ]] || die "$why" # and the thread is gone again
+	[[ $got == 0 ]] || die "${why:-T3 has not confirmed the prompt}: t3 thread show $T_THREAD"
+	printf '%s\t%s\n' "$T_THREAD" "$why"
+	[[ $why != - ]] || die "the thread is there but T3 has not started Claude on it:" \
+		"t3 thread show $T_THREAD"
 }
 
 # What a finished `t3 thread send --wait --json` means. T3 exits 0 on a hook's refusal

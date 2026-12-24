@@ -27,7 +27,7 @@
 #   source ~/.claude/bin/cc-account --lib
 #   acct_load; acct_for <dir>; acct_start <dir>; acct_current; acct_env <name>
 #   acct_suffix <name>; acct_limits <name> <dir>; acct_fallback <name> <dir>
-#   acct_t3_limits [now]; acct_blind <name>
+#   acct_t3_limits [now]; acct_blind <name>; cache_until <sid> [ms]; cache_until_t3 <sid> [s]
 
 ACCT_FILE="$HOME/.claude/accounts"
 ACCT_OVR_FILE="$HOME/.claude/account-overrides"
@@ -415,6 +415,29 @@ acct_blind() {
 	return 0
 }
 
+# When the prompt cache of session $1 goes cold, into CACHE_UNTIL, an epoch: the expiry its
+# statusLine recorded, else its last activity, $2 in ms, plus the TTL. Empty: nothing says.
+# The TTL is also in wezterm.lua, cc-board and fleet/t3_safety.py; cc-doctor compares them
+PROMPT_CACHE_TTL=3600
+cache_until() {
+	CACHE_UNTIL=""
+	# No field is ever empty in that file, so tab IFS is safe
+	[[ -n $1 && -r $ACCT_HOME/cache/context/$1 ]] &&
+		IFS=$'\t' read -r _ _ _ CACHE_UNTIL _ <"$ACCT_HOME/cache/context/$1"
+	[[ $CACHE_UNTIL =~ ^[0-9]+$ ]] && return 0
+	CACHE_UNTIL=""
+	[[ ${2:-} =~ ^[0-9]+$ ]] && (($2 > 0)) && CACHE_UNTIL=$(($2 / 1000 + PROMPT_CACHE_TTL))
+	return 0
+}
+# A T3 thread's, $2 being when its last turn ended: the later of the two. T3's turns have no
+# statusLine, and a terminal's never reach T3
+cache_until_t3() {
+	cache_until "$1"
+	[[ ${2:-} =~ ^[0-9]+$ ]] && (($2 + PROMPT_CACHE_TTL > ${CACHE_UNTIL:-0})) &&
+		CACHE_UNTIL=$(($2 + PROMPT_CACHE_TTL))
+	return 0
+}
+
 [[ ${1-} == --lib ]] && return 0
 
 set -u
@@ -438,9 +461,6 @@ readonly SEED='installMethod autoUpdates autoUpdatesProtectedForNative
 readonly SEED_PROJECT='hasTrustDialogAccepted allowedTools mcpServers enabledMcpjsonServers
 	disabledMcpjsonServers hasClaudeMdExternalIncludesApproved
 	hasClaudeMdExternalIncludesWarningShown'
-readonly CTX_DIR="$HOME/.claude/cache/context"
-# Must match cc-board, cc-fleet, cc-handover
-readonly PROMPT_CACHE_TTL=3600
 # A queued switch, one file a session id: `to\tuntil epoch (0: none)\tname\tqueued epoch`,
 # its follow-up prompt in <sid>.then. One watcher serves them all (cc-roster is 0.4s)
 readonly SWITCH_DIR="$HOME/.claude/fleet/switch"
@@ -634,13 +654,9 @@ seed() {
 	rm -f "$tmp"
 }
 
-# warm or cold, as every reader decides it: expires_at, else last activity + the TTL
-cache_cold() {
-	local sid=$1 seen_ms=$2 exp="-" now
-	now=$(date +%s)
-	[[ -r $CTX_DIR/$sid ]] && IFS=$'\t' read -r _ _ _ exp _ <"$CTX_DIR/$sid"
-	[[ $exp =~ ^[0-9]+$ ]] || exp=$((${seen_ms:-0} / 1000 + PROMPT_CACHE_TTL))
-	((now >= exp))
+cache_cold() { # sid, last activity in ms
+	cache_until "$@"
+	(($(date +%s) >= ${CACHE_UNTIL:-0}))
 }
 
 # The resume that replaces the session's pane, one argument a line

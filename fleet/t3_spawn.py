@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 
 import t3_safety
-from t3_client import Client, T3Error, Uncertain, Unsent, new_id, wait_until
+from t3_client import Client, T3Error, Uncertain, Unsent, message, new_id, wait_until
 from t3_setup import ACCESS, EFFORTS, effort_option
 from t3_talk import PLAIN
 from t3_view import ACTIVE, Shell, Thread, clean, fold
@@ -231,8 +231,9 @@ def selection(offers, driver, asked, effort, usual):
     return Client.selection(model['instance'], model['model'], **options)
 
 
-def worktree(cwd, name, dry):
-    """(folder, branch when it was made here), named and placed as Claude Code does"""
+def worktree(cwd, name, dry, base=''):
+    """(folder, branch when it was made here), named and placed as Claude Code does. With a
+    `base` it is a new one, from there"""
     main = checkout(cwd)
     if not main:
         raise No(f'{cwd} is not in a repository T3 can make a worktree of')
@@ -244,10 +245,13 @@ def worktree(cwd, name, dry):
     if path.exists():
         if git(path, 'rev-parse', '--show-toplevel') != str(path.resolve()):
             raise No(f'{path} is there and is no worktree')
+        if base:
+            raise No(f'{path} is there already')
         return path, ''
     if dry:
         return path, branch
-    base = 'origin/HEAD' if git(main, 'rev-parse', '-q', '--verify', 'origin/HEAD') else 'HEAD'
+    if not base:
+        base = 'origin/HEAD' if git(main, 'rev-parse', '-q', '--verify', 'origin/HEAD') else 'HEAD'
     done = subprocess.run(['git', '-C', main, 'worktree', 'add', '-q', '--no-track', '-b',
                            branch, path, base], capture_output=True, text=True,
                           stdin=subprocess.DEVNULL)
@@ -293,7 +297,7 @@ def make(t3, a, dry=False):
     tid, branch, folder = new_id('thread:'), '', cwd
     title = a.name or f'{a.provider}-{tid[-6:]}'
     if a.worktree is not None:
-        folder, branch = worktree(cwd, a.worktree or fold(title), dry)
+        folder, branch = worktree(cwd, a.worktree or fold(title), dry, a.base)
     level = next((o['value'] for o in chosen['options'] if o['id'] in EFFORTS), '')
     made = types.SimpleNamespace(id=tid, folder=str(folder), branch=branch, title=title,
                                  model=chosen['model'], effort=level)
@@ -413,10 +417,7 @@ def send(t3, made, text):
     # Before the prompt, so a kill in between leaves a note that finds no turn
     note = promise(made.id, mid, made.title, new=True)
     try:
-        settle(lambda: t3.client.command(
-            'message.dispatch', 'cc-spawn:' + mid, threadId=made.id, messageId=mid, text=text,
-            attachments=[], dispatchMode={'type': 'queue_after_active'}, createdBy='user',
-            creationSource='web'))
+        settle(lambda: message(t3.client, made.id, mid, text, 'cc-spawn:' + mid, by='user'))
     except Uncertain as error:
         raise No(str(error), MAYBE) from None
     except T3Error:
@@ -504,10 +505,8 @@ def tell(t3, note, text):
         t3_safety.check(t.sid(), t.driver(), t.last_status(), t.ran())
         with alone(t.id):
             if not add(t3, t.id, 'done-' + note['message'], text):
-                t3.client.command('message.dispatch', 'cc-spawn-done:' + note['message'],
-                                  threadId=t.id, messageId='done-' + note['message'], text=text,
-                                  attachments=[], dispatchMode={'type': 'queue_after_active'},
-                                  createdBy='agent', creationSource='web')
+                message(t3.client, t.id, 'done-' + note['message'], text,
+                        'cc-spawn-done:' + note['message'])
         return True
     except (T3Error, t3_safety.Refused):
         return False
@@ -630,7 +629,7 @@ def main():
     p = argparse.ArgumentParser(prog='t3_spawn')
     p.add_argument('does', choices=('check', 'launch', 'watch'))
     p.add_argument('--provider', choices=('claude', 'codex'), default='claude')
-    for option in ('home', 'cwd', 'name', 'model', 'effort'):
+    for option in ('home', 'cwd', 'name', 'model', 'effort', 'base'):
         p.add_argument('--' + option, default='')
     p.add_argument('--worktree')
     p.add_argument('--access', default=ACCESS)

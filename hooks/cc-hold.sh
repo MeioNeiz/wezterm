@@ -13,9 +13,6 @@ payload=$(cat)
 
 readonly NOTES="$HOME/.claude/fleet/notes.tsv"
 readonly HOLDDIR="$HOME/.claude/fleet/hold"
-readonly CTX_DIR="$HOME/.claude/cache/context"
-# Assumed when the context record has no expiry. Must match wz, wezterm.lua, cc-board
-readonly CACHE_TTL=3600
 readonly UUID='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
 # Space-separated with a space each end, for a plain *" $sid "* test.
@@ -37,20 +34,19 @@ refuse_held() {
 	exit 2
 }
 
-# wz refuse_cold's rule: idle or errored, past expires_at, else statusUpdatedAt + 1h
-cold() {
-	local sid=$1 status=$2 seen=$3 exp=""
-	case $status in idle | errored) ;; *) return 1 ;; esac
-	# No field is ever empty in that file, so tab IFS is safe here
-	[[ -r $CTX_DIR/$sid ]] && IFS=$'\t' read -r _ _ _ exp _ <"$CTX_DIR/$sid"
-	[[ -n $NOW ]] || NOW=$(date +%s)
-	if [[ $exp =~ ^[0-9]+$ ]]; then
-		((NOW >= exp))
-	elif [[ $seen =~ ^[0-9]+$ ]] && ((seen > 0)); then
-		((NOW >= seen / 1000 + CACHE_TTL))
-	else
-		return 1
+cold() { # sid, status, last activity in ms: as wz refuse_cold
+	local lib
+	case $2 in idle | errored) ;; *) return 1 ;; esac
+	if [[ -z $NOW ]]; then
+		NOW=$(date +%s)
+		# Without its link, the one beside this hook in the repo: no rule would let all through
+		lib=$HOME/.claude/bin/cc-account
+		[[ -r $lib ]] || { lib=$(readlink "$0" || echo "$0"); lib=${lib%/*}/../bin/cc-account; }
+		# shellcheck source=bin/cc-account
+		source "$lib" --lib
 	fi
+	cache_until "$1" "$3"
+	[[ -n $CACHE_UNTIL ]] && ((NOW >= CACHE_UNTIL))
 }
 
 # Every send pays one jq over the registry (about 10 ms). cc-roster, the resolver of record

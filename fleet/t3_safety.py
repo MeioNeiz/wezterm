@@ -75,16 +75,19 @@ def holder(sid, home=None):
     return None
 
 
+def recorded(sid, home=None):
+    """When the prompt cache goes cold as its statusLine saw it, an epoch, or 0"""
+    try:
+        path = Path(home or Path.home())/'.claude/cache/context'/sid
+        return int(path.read_text().split('\t')[3])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 def warm_until(sid, ran, home=None):
     """Epoch, or 0 when nothing says. Terminal turns never reach T3 and T3's have no
-    statusLine, so the later of the two counts"""
-    until = int(ran) + CACHE_TTL if ran else 0
-    try:
-        fields = (Path(home or Path.home())/'.claude/cache/context'/sid).read_text().split('\t')
-        until = max(until, int(fields[3]))
-    except (OSError, ValueError, IndexError):
-        pass
-    return until
+    statusLine, so the later of the two counts. cc-account's cache_until_t3 in bash"""
+    return max(int(ran) + CACHE_TTL if ran else 0, recorded(sid, home))
 
 
 def check(sid, driver, state, ran, home=None, allow_cold=False):

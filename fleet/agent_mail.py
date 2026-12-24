@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import t3_client  # noqa: E402
 import t3_safety  # noqa: E402
 from t3_client import Client, T3Error  # noqa: E402
 from t3_view import Shell, Thread, clean, fold, shell_state  # noqa: E402
@@ -389,11 +390,9 @@ def deliver(message, allow_cold=False, link=None, late=None):
                     raise MailError('that thread is archived in T3')
                 t3_safety.check(t.sid(), t.driver(), t.last_status(), t.ran(),
                                 allow_cold=allow_cold)
-                link.client.command('message.dispatch', 'cc-mail:' + message['id'],
-                                    threadId=t.id, messageId=message['id'], text=words(message),
-                                    attachments=[], dispatchMode={'type': 'queue_after_active'},
-                                    createdBy='user' if message['from']['kind'] == 'user'
-                                    else 'agent', creationSource='web')
+                t3_client.message(link.client, t.id, message['id'], words(message),
+                                  'cc-mail:' + message['id'],
+                                  by='user' if message['from']['kind'] == 'user' else 'agent')
         receipt(message, 'accepted', by='t3')
     return receipts(message['id'])
 

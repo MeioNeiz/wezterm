@@ -233,7 +233,25 @@ def cut(text, limit):
 
 
 PATH = r'(?:~|(?<![\w/.:~-]))/[^\s`\'"()\[\]<>|;,]*[^\s`\'"()\[\]<>|;,.:]'
-MARKED = re.compile(r'(`[^`\n]+`|\[(?:[^\]\n]+)\]\([^()\s]+\))')
+# Bold and italic can hold any of these, and nothing in them is itself bold or italic
+MARKED = re.compile(
+    r'(?<!`)(?P<ticks>`+)(?!`)(?P<code>[^\n]+?)(?<!`)(?P=ticks)(?!`)'
+    r'|!?\[(?P<label>(?:`[^`\n]+`|[^][\n`])+)\]'
+    r'\((?P<to>(?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\)'
+    r'|<(?P<auto>https?://[^\s<>]+)>|(?P<url>https?://[^\s<>*`"]+)'
+    r'|\\(?P<mark>[*_`\[\]#~<>|])')
+# What stands for bold, italic and one of the above until it is drawn: no text has these
+STRONG, SLANT, APART = '\ufdd1', '\ufdd2', '\ufdd3'
+SET_APART = re.compile(f'({STRONG}|{SLANT}|{APART}\\d+{APART})')
+EMPHASIS = [(re.compile(a), b) for a, b in (
+    (r'(?<![\w*])\*\*\*(?=[^\s*])([^*\n]+?)(?<=\S)\*\*\*(?![\w*])',
+     rf'{STRONG}{SLANT}\1{SLANT}{STRONG}'),
+    # Neither src/**/a.py nor tests/*.py nor __init__ is meant as one
+    (r'(?<!/)\*\*(?=\S)(.+?)(?<=\S)\*\*', rf'{STRONG}\1{STRONG}'),
+    (r'(?<![\w/.-])__(?=(?:[^\s_]|_(?!_))+\s)((?:[^_\n]|_(?!_))+)(?<=\S)__(?![\w/-])',
+     rf'{STRONG}\1{STRONG}'),
+    (r'(?<![\w*/])\*(?=[^\s*.])([^*\n]+?)(?<=[^\s/])\*(?![\w*]|\.\w)', rf'{SLANT}\1{SLANT}'),
+    (r'(?<![\w/.-])_(?=[^\s_])([^_\n]+?)(?<=\S)_(?![\w/-]|\.\w)', rf'{SLANT}\1{SLANT}'))]
 
 
 def clickable(text, whole, colour):
@@ -251,28 +269,46 @@ def by_name(path):
 
 def inline(text, base='', short=False):
     """short: long paths by their file name, also outside links"""
-    def styled(on):
-        return lambda m: f'{on}{m[1]}{RESET}{base}'
+    apart = []
 
     def path(m):
         name = by_name(m[0])
-        return clickable(name, m[0], BLUE) + base if name else m[0]
-    parts = MARKED.split(text)
-    for i, part in enumerate(parts):
-        if i % 2 and part[0] == '`':
-            code = part[1:-1]
+        return clickable(name, m[0], BLUE) if name else m[0]
+
+    def set_apart(m):
+        if m['code']:
+            code = m['code']
+            if len(m['ticks']) > 1 and code[0] == code[-1] == ' ' and code.strip():
+                code = code[1:-1]
             name = short and by_name(code)
-            parts[i] = clickable(name, code, BLUE) + base if name else f'{PEACH}{code}{RESET}{base}'
-        elif i % 2:
-            label, target = part[1:-1].split('](', 1)
-            label = label.strip('`') or label
-            parts[i] = clickable(by_name(label) or label, target, BLUE) + base
+            apart.append(clickable(name, code, BLUE) if name else f'{PEACH}{code}{RESET}')
+        elif m['label']:
+            label = re.sub(r'`([^`]+)`|\*\*(.+?)\*\*', r'\1\2', m['label'])
+            apart.append(clickable(by_name(label) or label, m['to'], BLUE))
         else:
-            part = re.sub(r'\*\*(?=\S)(.+?)(?<=\S)\*\*', styled(BOLD), part)
-            part = re.sub(r'(?<![\w*])\*(?=[^\s*])([^*\n]+?)(?<=\S)\*(?![\w*])',
-                          styled(ITALIC), part)
-            parts[i] = re.sub(PATH, path, part) if short else part
-    return base + ''.join(parts) + (RESET if base else '')
+            apart.append(m['auto'] or m['url'] or m['mark'])
+        return f'{APART}{len(apart) - 1}{APART}'
+    text = MARKED.sub(set_apart, re.sub(f'[{STRONG}{SLANT}{APART}]', '', text))
+    for pattern, by in EMPHASIS:
+        text = pattern.sub(by, text)
+    out, on = [base], []
+    for i, part in enumerate(SET_APART.split(text)):
+        if part in (STRONG, SLANT):
+            style = BOLD if part == STRONG else ITALIC
+            if style in on:
+                on.remove(style)
+                out += [RESET, base, *on]
+            else:
+                on.append(style)
+                out.append(style)
+            continue
+        if i % 2:
+            part = apart[int(part[1:-1])]
+        elif short:
+            part = re.sub(PATH, path, part)
+        # What was coloured in it ends with a reset, which ends these too
+        out += [part, base, *on] if RESET in part else [part]
+    return ''.join(out) + (RESET if base else '')
 
 
 DELIMITER = re.compile(r'\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?')
@@ -499,7 +535,7 @@ def markdown(text, limit, previous=None, short=False, writing=False, base=''):
             prefix = aside(RULE + '│ ' if fence_label else '  ') + TEAL
             out += [prefix + row + RESET for row in chop(tabs(line), max(limit - 2, 4))]
             continue
-        head = re.match(r'(#{1,6})\s+(.*)', line)
+        head = re.match(r'(#{1,6})\s+(.*?)(\s#+)?\s*$', line)
         if head:
             out += wrap(inline(tabs(head[2]), BOLD + BLUE, short), limit)
             continue
@@ -515,7 +551,12 @@ def markdown(text, limit, previous=None, short=False, writing=False, base=''):
         if '|' in line and line.strip().startswith('|'):
             out += wrap(tabs(line), limit)
             continue
-        out += wrap(inline(tabs(line), base, short), limit)
+        line = tabs(line)
+        pad = ' ' * indent(line)
+        if len(pad) > limit // 2:
+            pad = ''
+        out += [(aside(pad) if n else pad) + row for n, row in enumerate(
+            wrap(inline(line[len(pad):], base, short), limit - len(pad)))]
     return out
 
 

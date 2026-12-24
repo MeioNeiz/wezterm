@@ -83,7 +83,7 @@ class Send(Case):
         rc, said = self.cc_t3('start', '--name', 'long', 'hello')
         self.assertEqual(rc, 0, said)
         t = self.server.watch(said.split('\t')[0])
-        self.assertEqual(t.thread['modelSelection']['model'], 'opus')
+        self.assertRegex(t.thread['modelSelection']['model'], r'^claude-opus-\d')
         self.idle(t)
         rc, said = self.cc_t3('start', '--name', 'older', '--model', 'claude-opus-4-6[1m]', 'hello')
         self.assertEqual(rc, 0, said)

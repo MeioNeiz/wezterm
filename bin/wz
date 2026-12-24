@@ -22,10 +22,6 @@ readonly EVENT_KEEP=5000
 readonly ACTIONS_DIR="$HOME/.claude/fleet/actions.d"
 # By full path: cron and the GUI need not have ~/.local/bin on PATH.
 readonly ROSTER="$HOME/.claude/bin/cc-roster"
-# The statusLine's record per session; field 4 is when its prompt cache expires.
-readonly CTX_DIR="$HOME/.claude/cache/context"
-# Assumed when that record has no expiry. Must match wezterm.lua, cc-board and cc-fleet.
-readonly CACHE_TTL=3600
 # What LEADER+t and LEADER+T jump to, and wz toasts lists:
 # `epoch\tpane\trank\ttitle\tsid\tbody`, `-` when absent; older lines stop at title
 readonly NOTIFY_LOG="$CACHE/notify-log"
@@ -480,7 +476,7 @@ key_bytes() {
 # mid-turn is live, and a shell pane has no session, so both pass. One on hold (cc-note)
 # waits for Jacob, warm or not.
 refuse_cold() {
-	local pane=$1 row sid name status seen exp="" now
+	local pane=$1 row sid name status seen
 	row=$(session_tsv | awk -F'\t' -v p="$pane" -v us=$'\x1f' '
 		$5 == p { print $1 us $2 us $3 us $8; exit }')
 	[[ -n $row ]] || return 0
@@ -490,16 +486,10 @@ refuse_cold() {
 		die "refused: $name is on hold ($why): only Jacob wakes it. Ask him (--force types anyway)"
 	fi
 	case $status in idle | errored) ;; *) return 0 ;; esac
-	now=$(date +%s)
-	# No field is ever empty in that file, so IFS=tab is safe here.
-	[[ -r $CTX_DIR/$sid ]] && IFS=$'\t' read -r _ _ _ exp _ <"$CTX_DIR/$sid"
-	if [[ $exp =~ ^[0-9]+$ ]]; then
-		((now < exp)) && return 0
-	elif [[ $seen =~ ^[0-9]+$ ]] && ((seen > 0)); then
-		((now < seen / 1000 + CACHE_TTL)) && return 0
-	else
-		return 0
-	fi
+	# shellcheck source=bin/cc-account
+	source "$HOME/.claude/bin/cc-account" --lib
+	cache_until "$sid" "$seen"
+	[[ -z $CACHE_UNTIL ]] || (($(date +%s) < CACHE_UNTIL)) && return 0
 	die "refused: $name is $status and its prompt cache is cold: waking it rewrites its whole" \
 		"context. Hand it over instead: cc-handover $name --new (--force types anyway)"
 }

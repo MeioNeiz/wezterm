@@ -427,7 +427,7 @@ def deliver(want, sid, text, allow_cold=False, mid=None, idle=False, t3=None, no
     import t3_safety
     import t3_spawn
     from messaging import attributed
-    from t3_client import Uncertain, Unsent, new_id
+    from t3_client import Uncertain, Unsent, message, new_id
     check(text.strip(), 'empty message')
     text = attributed(text)
     with contextlib.nullcontext(t3) if t3 else asking() as t3:
@@ -466,11 +466,8 @@ def deliver(want, sid, text, allow_cold=False, mid=None, idle=False, t3=None, no
             while not sent:
                 try:
                     # The same command id each time, so T3 takes it once
-                    client.command('message.dispatch', 'wz:' + mid, threadId=thread, messageId=mid,
-                                   text=text, attachments=[],
-                                   dispatchMode={'type': 'queue_after_active'},
-                                   createdBy='agent', creationSource='web',
-                                   **({'deliveryIntent': 'auto'} if now else {}))
+                    message(client, thread, mid, text, 'wz:' + mid,
+                            **({'deliveryIntent': 'auto'} if now else {}))
                     sent = True
                 except (Uncertain, Unsent):
                     check(time.monotonic() < deadline, unsure)

@@ -240,6 +240,60 @@ class Native(Spawn):
         self.assertEqual((len(self.threads()), self.native()), (1, []))
 
 
+class CcT3(Spawn):
+    """The same launch without a pane: cc-t3 start"""
+
+    def cc_t3(self, *args, rc=0, stdin='', cwd=None):
+        if not (self.bin/'cc-t3').is_symlink():
+            (self.bin/'cc-t3').symlink_to(REPO/'bin/cc-t3')
+        r = subprocess.run(['bash', self.bin/'cc-t3', 'start', *map(str, args)], text=True,
+                           capture_output=True, input=stdin, timeout=60, cwd=cwd or self.repo,
+                           env={**self.server.env, 'SHELL': '/bin/bash'})
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        return r.stderr if rc else r.stdout
+
+    def test_prints_the_thread_and_its_session(self):
+        words = '-x  "y"\nz '
+        out = self.cc_t3('--name', self.n, '--model', 'claude-opus-4-6[1m]', '-', stdin=words)
+        thread, = self.threads()
+        with t3_spawn.T3() as t3:
+            self.assertEqual(out, f"{thread['id']}\t{t3.thread(thread['id']).sid()}\n")
+            said = [m['text'] for m in t3.thread(thread['id']).messages.values()
+                    if m['role'] == 'user']
+        self.assertEqual(said, [words])
+        chosen = thread['modelSelection']
+        self.assertEqual(chosen['model'], 'claude-opus-4-6')
+        self.assertIn({'id': 'contextWindow', 'value': '1m'}, chosen['options'])
+        self.assertEqual(self.commands(), [])
+        self.assertIn('is held by a T3 thread', self.cc_t3('--name', self.n, 'x', rc=1))
+
+    def test_a_worktree_from_a_branch(self):
+        def git(*args):
+            return subprocess.run(['git', '-C', self.repo, *args], check=True, text=True,
+                                  capture_output=True).stdout.strip()
+        first = git('rev-parse', 'HEAD')
+        git('branch', 'older-' + self.n)
+        git('-c', 'user.name=x', '-c', 'user.email=x@example.invalid', 'commit', '-q',
+            '--allow-empty', '-m', 'newer')
+        self.cc_t3('--name', self.n, '--worktree', 'older-' + self.n, 'x')
+        path = self.repo/'.claude/worktrees'/self.n
+        self.assertEqual(t3_spawn.git(path, 'rev-parse', 'HEAD'), first)
+        with t3_spawn.T3() as t3:
+            self.assertEqual(t3.thread(self.threads()[0]['id']).thread['worktreePath'], str(path))
+        self.assertIn('no worktree: ', self.cc_t3('--name', self.n + 'b', '--worktree', 'none', 'x',
+                                                  rc=1))
+        self.assertEqual(self.threads(self.n + 'b'), [])
+
+    def test_no_provider_or_project(self):
+        (self.home/'.claude/accounts').write_text(
+            'personal ~/.claude a@example.invalid *\nwork ~/.claude-work b@example.invalid\n')
+        self.addCleanup((self.home/'.claude/accounts').unlink)
+        self.assertIn('no T3 Claude provider logs in from',
+                      self.cc_t3('--account', 'work', '--name', self.n, 'x', rc=1))
+        self.assertIn('t3 project add', self.cc_t3('--name', self.n, 'x', cwd=self.server.root, rc=1))
+        self.assertEqual(self.threads(), [])
+
+
 class Choice(unittest.TestCase):
     """What a machine with both providers offers, planted: this T3 has no Codex"""
 

@@ -50,8 +50,8 @@ readonly TRIVIAL_TEXT=160
 readonly CLIP_MAX=1100
 readonly CLIP_HEAD=650
 readonly CTX_DIR="$HOME/.claude/cache/context"
-# Assumed when the statusLine has not recorded an expiry. Must match cc-board and cc-fleet
-readonly PROMPT_CACHE_TTL=3600
+# shellcheck source=bin/cc-account
+source "$HOME/.claude/bin/cc-account" --lib
 
 usage() {
 	cat <<'USAGE'
@@ -431,24 +431,21 @@ closes_source() {
 
 # Whether resuming a session would hit its prompt cache. A cold one is never woken or
 # resumed: a fresh session reading its transcript costs a brief, a resume re-reads the
-# whole context. The statusLine records the expiry and recache price (fields 4 and 6 of
-# cache/context/<sid>); without them the last reply plus PROMPT_CACHE_TTL. Sets CACHE_WARM
+# whole context. The statusLine records the recache price too. Sets CACHE_WARM
 # (warm, cold or empty for unknown), CACHE_COST ("~40k tokens" or empty) and CACHE_NOTE.
 cache_note() {
-	local sid=$1 now expires recache pct window at left
+	local sid=$1 now expires recache pct window left
 	CACHE_NOTE=""
 	CACHE_WARM=""
 	CACHE_COST=""
 	now=$(date +%s)
-	IFS=$'\x1f' read -r pct window expires recache < <(awk -F'\t' 'NR == 1 {
-		printf "%s\x1f%s\x1f%s\x1f%s", $1, $2, $4, $6 }' "$CTX_DIR/$sid" 2>/dev/null)
-	case ${expires:-} in '' | - | *[!0-9]*) expires="" ;; esac
-	if [[ -z $expires ]]; then
-		at=$(jq -r --arg s "$sid" 'select(.sessionId == $s)
-			| ((.statusUpdatedAt // .updatedAt // 0) / 1000 | floor)' \
-			"$HOME"/.claude/sessions/*.json 2>/dev/null | head -1)
-		[[ $at =~ ^[0-9]+$ ]] && ((at > 0)) && expires=$((at + PROMPT_CACHE_TTL))
-	fi
+	IFS=$'\x1f' read -r pct window recache < <(awk -F'\t' 'NR == 1 {
+		printf "%s\x1f%s\x1f%s", $1, $2, $6 }' "$CTX_DIR/$sid" 2>/dev/null)
+	cache_until "$sid"
+	[[ -n $CACHE_UNTIL ]] || cache_until "$sid" "$(jq -r --arg s "$sid" 'select(.sessionId == $s)
+		| .statusUpdatedAt // .updatedAt // 0 | floor' \
+		"$HOME"/.claude/sessions/*.json 2>/dev/null | head -1)"
+	expires=$CACHE_UNTIL
 	case ${recache:-} in '' | - | *[!0-9]*) recache="" ;; esac
 	if [[ -z $recache && ${pct:-} =~ ^[0-9]+$ && ${window:-} =~ ^[0-9]+$ ]]; then
 		recache=$((pct * window / 100))
@@ -559,8 +556,6 @@ leader_account() {
 	while IFS= read -r -d '' item; do
 		case $item in CLAUDE_CONFIG_DIR=*) dir=${item#*=} ;; esac
 	done <"/proc/$pid/environ" || die "cannot read source account"
-	# shellcheck source=bin/cc-account
-	source "$HOME/.claude/bin/cc-account" --lib
 	acct_load
 	CLAUDE_CONFIG_DIR=$dir acct_current
 	acct_env "$ACCT" || die "unregistered source account"

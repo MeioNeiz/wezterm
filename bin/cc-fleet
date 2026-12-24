@@ -35,9 +35,6 @@ CTX_WARN=200
 grep -Eq '"autoCompactEnabled": *true' "$HOME/.claude/settings.json" 2>/dev/null && CTX_WARN=330
 readonly CTX_WARN
 readonly CTX_FULL=250
-# The prompt cache's life, from statusUpdatedAt, when the statusLine has not recorded the
-# real expiry (it drops to 5m in overage). Must match cc-board and wezterm.lua.
-readonly PROMPT_CACHE_TTL=3600
 # Background sessions (claude --bg) have no registry file and no pane: only this.
 readonly JOBS="$HOME/.claude/jobs"
 # `<short id>` -> the updatedAt epoch you have read with --job. Past JOB_DAYS a finished
@@ -55,6 +52,8 @@ readonly WRITE_CENTS_FALLBACK=800
 
 # shellcheck source=bin/cc-colour
 source "$HOME/.claude/bin/cc-colour" --lib
+# shellcheck source=bin/cc-account
+source "$HOME/.claude/bin/cc-account" --lib
 
 # Colour only for a terminal: piped, 55% of the output was escape codes.
 if [[ -t 1 ]]; then
@@ -356,10 +355,8 @@ if [[ -n $job_id ]]; then
 		[[ $j_needs != "-" ]] && printf 'needs   %s\n' "$j_needs"
 		[[ $j_result != "-" ]] && printf 'result  %s\n' "$j_result"
 		# Never wake a cold one: its successor reads it from disk instead.
-		j_exp=""
-		[[ -r $CTX_DIR/$j_sid ]] && IFS=$'\t' read -r _ _ _ j_exp _ <"$CTX_DIR/$j_sid"
-		[[ $j_exp =~ ^[0-9]+$ ]] || j_exp=$((j_at + PROMPT_CACHE_TTL))
-		if ((now < j_exp)); then
+		cache_until "$j_sid" "${j_at}000"
+		if ((now < ${CACHE_UNTIL:-0})); then
 			printf 'resume  claude --resume %s\n' "$j_sid"
 		else
 			printf 'cold    cc-handover %s --new\n' "$j_sid"

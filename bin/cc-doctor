@@ -446,7 +446,7 @@ function agree(name, files, label,   a, n, i, k, v, seen, nd, s) {
 	n = split(files, a, " ")
 	for (i = 1; i <= n; i++) {
 		k = a[i]
-		# cc-fleet has a CACHE_TTL of its own (its rows, 8s): the prompt one is named apart
+		# cc-account's is named apart, as it is sourced beside others' names
 		if (name == "CACHE_TTL" && ("PROMPT_CACHE_TTL", k) in val) {
 			v = val["PROMPT_CACHE_TTL", k]
 			s = s (s ? ", " : "") loc["PROMPT_CACHE_TTL", k] " " v " (PROMPT_CACHE_TTL)"
@@ -639,11 +639,11 @@ cmd_doctor() {
 
 	check_links
 
-	local ttl="wezterm.lua bin/cc-board bin/cc-fleet bin/cc-handover bin/wz hooks/cc-hold.sh"
+	local ttl="wezterm.lua bin/cc-board bin/cc-account fleet/t3_safety.py"
 	local parked="wezterm.lua bin/cc-board bin/cc-roster"
 	out=$(LC_ALL=C awk -v repo="$REPO" -v ttl_files="$ttl" -v parked_files="$parked" \
 		"$REPO_AWK" "$REPO/setup.sh" "$REPO/docs/research/sources.md" "$REPO/wezterm.lua" \
-		"$REPO"/bin/* "$REPO/hooks/cc-hold.sh")
+		"$REPO"/bin/* "$REPO/fleet/t3_safety.py")
 	local results="" more
 	while IFS= read -r line; do
 		tag=${line%%$'\t'*}

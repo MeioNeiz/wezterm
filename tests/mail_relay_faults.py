@@ -12,6 +12,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 from t3_server import REPO, Case, enter, wait_until
 
@@ -160,10 +161,34 @@ class Kill(Pair):
                           "nth(mail, 'write_once', 3, 'before')",
                           "nth(mail, 'write_once', 3, 'after')"):
                 with self.subTest(victim=name, fault=fault):
-                    self.killed(getattr(self, name), fault)
-                    self.pc.stop()
-                    for m in (self.pc, self.mac):
-                        subprocess.run(['rm', '-r', m.home/'mail'], check=True)
+                    try:
+                        self.killed(getattr(self, name), fault)
+                    finally:
+                        # Or the next one fails on what this one left
+                        self.pc.stop()
+                        for m in (self.pc, self.mac):
+                            m.fault = ''
+                            subprocess.run(['rm', '-r', m.home/'mail'], check=True)
+
+    def test_written_to_a_dead_mac(self):
+        """The pipe breaks under a line on its way there, before the link is seen to end"""
+        there, back = self.crossing()
+        self.mac.fault = "nth(os, 'link', 1, 'before')"
+        lines = base.CUT.splitlines()
+        lines[-1:] = [lines[-1].replace('carry(', 'pass_on('), "print('dead', file=sys.stderr, flush=True)",
+                      'upward.join(20)', 'p.kill(); os._exit(0)']
+        with mock.patch.object(base, 'CUT', '\n'.join(lines)):
+            p = self.pc.relay(self.mac)
+        self.assertEqual(p.stderr.readline(), b'dead\n')
+        late = self.pc.cli('send', 'beta@mac', 'late', **ALPHA).split()[0]
+        self.assertIn(b'again in', p.stderr.readline())
+        self.pc.stop()
+        self.mac.fault = ''
+        self.pc.relay(self.mac)
+        self.until(lambda: [self.pc.status(there), self.pc.status(late), self.mac.status(back)]
+                   == ['on mac, unread'] * 2 + ['on pc, unread'], 40)
+        self.assertEqual(self.pc.boxes(), sorted(f'{m}.json' for m in (there, back, late)))
+        self.assertEqual(self.pc.boxes(), self.mac.boxes())
 
     def test_half_a_line(self):
         far = Peer(self, self.mac)

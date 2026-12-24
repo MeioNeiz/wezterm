@@ -57,10 +57,11 @@ WEZTERM_PANE reaches WSL through WSLENV. WSL's shell is zsh (`claude-config/wsl/
   a third source (`get-text` on a timer buys nothing).
   Formats and who reads what: `.claude/context/state-files.md`
 - **A cold session is never woken or resumed.** Cold is past `expires_at` in the context
-  file, else `statusUpdatedAt` + `CACHE_TTL` (1h, in wezterm.lua, cc-board, cc-fleet,
-  cc-handover, wz). `wz send`/`key` and `cc-handover --to` refuse one (`--force` is
-  Jacob's), resume hints show only while warm, a cold pane restores armed with a handover.
-  A successor reads the transcript and output from disk; sessions never brief each other
+  file, else `statusUpdatedAt` + `CACHE_TTL` (1h). One rule a language: `cache_until` in
+  cc-account, `t3_safety.py`, wezterm.lua. `wz send`/`key` and `cc-handover --to` refuse
+  one (`--force` is Jacob's), resume hints show only while warm, a cold pane restores armed
+  with a handover. A successor reads the transcript and output from disk; sessions never
+  brief each other
 - A state string you switch on has to be told about every new value Claude writes
   (`waiting`, `shell` both arrived after their readers did)
 

@@ -9,7 +9,7 @@ import time
 import t3_safety
 import t3_spawn
 from codex_fleet import ROOT, TRANSFERS, check, data
-from t3_client import T3Error, Uncertain, new_id
+from t3_client import T3Error, Uncertain, message, new_id
 from t3_view import ACTIVE
 
 BEGIN = 6  # s for a turn that is starting to run: it cannot be stopped before that
@@ -100,10 +100,9 @@ def stop(want, sid, reason, text):
             note = t3_spawn.promise(tid, mid, name)
             try:
                 with untold(run['userMessageId']) if run else contextlib.nullcontext():
-                    t3_spawn.settle(lambda: t3.client.command(
-                        'message.dispatch', f'wz-stop{tries}:{mid}', threadId=tid, messageId=mid,
-                        text=attributed(f'{said}\n\n{text}'), attachments=[], dispatchMode=mode,
-                        createdBy='agent', creationSource='web'))
+                    t3_spawn.settle(lambda: message(
+                        t3.client, tid, mid, attributed(f'{said}\n\n{text}'),
+                        f'wz-stop{tries}:{mid}', mode))
                 break
             except Uncertain:
                 raise ValueError('T3 has not confirmed it, look before you send it again') from None

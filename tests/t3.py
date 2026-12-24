@@ -223,66 +223,12 @@ class T3(unittest.TestCase):
 
     # start
 
-    def test_start_picks_the_accounts_provider(self):
-        self.thread(1, 'x', 'running')
-        self.t3_says({'threadId': 'mcp:1'})
-        out = self.run_t3('start', '--name', 'N', '--worktree', 'main', '--account', 'home', 'do it')
-        self.assertEqual(out, f'mcp:1\t{sid(1)}\n')
-        self.assertEqual(self.sent(), ['thread', 'start', str(self.repo), '-', '--provider', 'mine',
-                                       '--model', 'opus', '--json', '--title', 'N', '--worktree', 'main'])
-        self.assertEqual((self.home/'t3.stdin').read_text(), 'do it')
-
-    def test_start_takes_claudes_spelling_of_the_long_context(self):
-        self.thread(1, 'x', 'running')
-        self.t3_says({'threadId': 'mcp:1'})
-        (self.home/'.claude/settings.json').write_text('{"model": "opus[1m]"}')
-        self.run_t3('start', 'x')
-        self.assertEqual(self.sent()[6:], ['--model', 'opus', '--json'])
-        self.run_t3('start', '--model', 'claude-opus-4-6[1m]', 'x')
-        self.assertEqual(self.sent()[6:], ['--model', 'claude-opus-4-6', '--json', '--option',
-                                           'contextWindow=1m'])
-
-    def test_start_takes_the_accounts_own_model(self):
-        self.thread(1, 'x', 'running')
-        self.t3_says({'threadId': 'mcp:1'})
-        (self.home/'.claude-home').mkdir()
-        (self.home/'.claude-home/settings.json').write_text('{"model": "sonnet"}')
-        self.run_t3('start', '--account', 'home', 'x')
-        self.assertEqual(self.sent()[5:8], ['mine', '--model', 'sonnet'])
-
-    def test_start_account_by_folder(self):
-        self.thread(1, 'x', 'running')
-        self.t3_says({'threadId': 'mcp:1'})
-        own = self.home/'own'
-        own.mkdir()
-        self.run_t3('start', '--model', 'haiku', '-', stdin='from stdin', cwd=own)
-        self.assertEqual(self.sent()[5:8], ['mine', '--model', 'haiku'])
-        self.assertEqual((self.home/'t3.stdin').read_text(), 'from stdin')
-        self.run_t3('start', 'x')
-        self.assertEqual(self.sent()[5], 'claudeAgent')
-
-    def test_start_without_a_provider_says_which_setting(self):
-        self.settings(claudeAgent={}, mine={'displayName': 'Mine'})
-        err = self.run_t3('start', '--account', 'home', 'x', rc=1)
-        self.assertIn(f'homePath set to {self.home}/.claude-home', err)
-        self.assertIn('Mine empty', err)
-        # ~/.claude spelled out is another keychain entry
-        self.settings(claudeAgent={'config': {'homePath': '~/.claude'}})
-        self.assertIn('homePath left empty', self.run_t3('start', '--account', 'work', 'x', rc=1))
-        self.settings(claudeAgent={'enabled': False})
-        self.assertIn('(off)', self.run_t3('start', '--account', 'work', 'x', rc=1))
-        self.assertIsNone(self.sent())
-
-    def test_start_failures(self):
-        self.t3_says('', rc=1, err="No T3 Code project matches '/x'. Pass one.\n")
-        self.assertIn('t3 project add', self.run_t3('start', 'x', rc=1))
+    def test_start_refuses_before_it_asks_t3(self):
         self.assertIn('one prompt', self.run_t3('start', 'two', 'words', rc=1))
         self.assertIn('unknown option', self.run_t3('start', '--nope', 'x', rc=1))
-
-    def test_start_that_never_got_a_session(self):
-        self.thread(1, 'x', 'failed', native=None)
-        self.t3_says({'threadId': 'mcp:1'})
-        self.assertIn('not started Claude', self.run_t3('start', 'x', rc=1))
+        self.assertIn('empty one', self.run_t3('start', '-', rc=1))
+        self.assertIn('no account', self.run_t3('start', '--account', 'nobody', 'x', rc=1))
+        self.assertIn('no such directory', self.run_t3('start', '--cwd', '/none', 'x', rc=1))
 
     # send
 

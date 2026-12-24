@@ -695,8 +695,8 @@ both links for every bin/ script, plus hooks, wezterm.lua, statusline.sh and the
 cc-toast built from its current source; settings.json running every command setup.sh
 registers, with its Notification matcher (read from setup.sh's `$want` at run time, so
 the list lives in one place); `PARKED_MAX`, `PARKED_MONITOR_MAX` and `CACHE_TTL` equal in
-every reader (cc-fleet's own `CACHE_TTL` is its row cache; its `PROMPT_CACHE_TTL` is
-compared); every `wezterm cli` call passing `--no-auto-start`; wezterm.lua loading; the
+every place that has it (cc-account's is `PROMPT_CACHE_TTL`, which its `cache_until` uses for
+every other script); every `wezterm cli` call passing `--no-auto-start`; wezterm.lua loading; the
 survey in `research/sources.md` behind the running Claude Code (warn only, never a fail);
 and the running version's new values acknowledged.
 

@@ -435,6 +435,14 @@ class Client:
         return True
 
 
+def message(client, tid, mid, text, command_id, mode=None, by='agent', **more):
+    """Give a thread one message: as its next turn, or as `mode` says. The same `command_id`
+    again is the same message to T3, so a lost reply may be asked for once more"""
+    return client.command('message.dispatch', command_id, threadId=tid, messageId=mid, text=text,
+                          attachments=[], dispatchMode=mode or {'type': 'queue_after_active'},
+                          createdBy=by, creationSource='web', **more)
+
+
 def interrupted(result):
     """A server going down ends its streams this way before it drops the link"""
     cause = result.get('cause')

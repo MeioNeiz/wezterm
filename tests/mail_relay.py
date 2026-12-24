@@ -25,12 +25,19 @@ CUT = r'''
 import subprocess, sys, threading, os
 up, down = int(sys.argv[1]), int(sys.argv[2])
 p = subprocess.Popen(sys.argv[3:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-def carry(a, b, limit):
+def pass_on(a, b, limit):
     for n, line in enumerate(iter(a.readline, b''), 1):
         if limit and n > limit: break
         b.write(line); b.flush()
+def carry(a, b, limit):
+    try:
+        pass_on(a, b, limit)
+    except BrokenPipeError:
+        # Its last lines may still be on their way: the other direction ends this
+        if b is p.stdin: return
     p.kill(); os._exit(0)
-threading.Thread(target=carry, args=(sys.stdin.buffer, p.stdin, up), daemon=True).start()
+upward = threading.Thread(target=carry, args=(sys.stdin.buffer, p.stdin, up), daemon=True)
+upward.start()
 print('Welcome to the Mac', flush=True)
 carry(p.stdout, sys.stdout.buffer, down)
 '''
