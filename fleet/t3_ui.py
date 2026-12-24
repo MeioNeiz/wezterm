@@ -300,6 +300,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         # Other agents' by their names, the ones to look up, and the pins they are for
         self.their_hues, self.to_ask, self.pinned = {}, [], None
         self.half = {}  # answers in words not sent yet, by (request, question)
+        self.asked_in = {}  # the thread of each request that was in front
+        self.answered = set()  # requests
         self.forms = {}  # how far each question form was filled in, by request
         self.leave_until = self.stop_until = 0
         self.stopping = self.stopped = self.cold = None
@@ -545,6 +547,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
 
     def leave(self):
         if self.thread:
+            self.closed_words(True)
             self.save()
             waits = self.thread.loaded and self.reads_now() and set(self.eager) & (
                 self.coming() | {q.get('userMessageId') for q in self.thread.queued()})
@@ -623,9 +626,30 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                                      if r == rid]})
         return out
 
+    def closed_words(self, leaving=False):
+        """What was typed for a question that is closed, and was not its answer: up has it.
+        leaving: that of one still in front too, and what record() has no place for"""
+        t, found = self.thread, []
+        if not t.loaded or not self.half:
+            return
+        still = {r['id'] for r, _ in t.pending()}
+        for rid, index in list(self.half):
+            if self.asked_in.get(rid) != t.id or rid not in self.answered and (
+                    rid in still and not (leaving and rid not in self.forms) or
+                    not leaving and self.focus and self.focus['id'] == rid):
+                continue
+            text = self.half.pop((rid, index))
+            if rid not in self.answered and text.strip():
+                found.append(text)
+        for text in found:
+            self.clear(text)
+        if found and not leaving:
+            self.say('That question is closed · up brings back what you typed for it')
+
     def fill_in(self, saved):
         for s in saved:
             try:
+                self.asked_in[s['id']] = self.thread.id
                 places = {i: (at, set(marked)) for i, at, marked in s['places']}
                 at, marked = places[s['index']]
                 self.forms[s['id']] = {'id': s['id'], 'index': s['index'], 'at': at,
@@ -746,6 +770,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 else:
                     self.focus['gone'] = True
                 self.say('that question is closed')
+            self.closed_words()
             if self.stopping and self.stopping not in [r['id'] for r in t.runs.values()
                                                        if r['status'] not in ('completed', 'failed',
                                                                               'interrupted',
@@ -798,7 +823,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
 
     def put_in(self, text, later=False):
         t = self.thread
-        if self.going:
+        if self.going and self.going_in == t.id:
             self.say(self.going + ' then enter sends this')
             return
         if t.ended:
@@ -1340,6 +1365,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             self.say(self.elsewhere(ask[0]))
             return
         rid = ask[0]['id']
+        self.asked_in[rid] = self.thread.id
         self.focus = self.forms.get(rid) or {
             'id': rid, 'index': 0, 'at': 0, 'marked': set(), 'answers': {}, 'places': {},
             'sent': False}
@@ -1566,6 +1592,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
     def reply(self, **fields):
         f, t = self.focus, self.thread
         f['sent'] = True
+        self.answered.add(f['id'])
         guard, tid = self.guard(True), t.id
 
         def run():
@@ -1578,6 +1605,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 self.focus = None
             if isinstance(result, Exception):
                 f['sent'] = False
+                self.answered.discard(f['id'])
                 self.say(f'not answered: {result}', 20)
         self.do(run, done)
 
@@ -3075,6 +3103,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             return f' {YELLOW}{fit(clean(self.notice), w - 2)}{RESET}'
         if self.link is not True:
             return f' {RED}{fit(f"{clean(self.link)}, trying again", w - 2)}{RESET}'
+        if self.going and self.thread and self.going_in == self.thread.id:
+            return f' {MAUVE}{self.going}{RESET}'
         if self.focus and self.question_hint():
             return f'  {DIM}{fit(self.question_hint(), w - 3)}{RESET}'
         if self.panel:
@@ -3117,6 +3147,10 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             return f' {DIM}{fit(text, w - 2)}{RESET}'
         if self.subagent():
             return f' {DIM}{fit("ctrl-g back · ctrl-p threads · /id · ? shortcuts", w - 2)}{RESET}'
+        if self.recipient:
+            return f' {DIM}{fit("enter sends it to the agent · esc back to this thread", w - 2)}{RESET}'
+        if t and t.ended:
+            return f' {DIM}{fit("ctrl-p threads · /id · ? shortcuts", w - 2)}{RESET}'
         hints = ['enter sends · tab queues · ctrl-enter cuts in' if self.reads_now() else
                  'enter queues' if t.active() else 'enter sends',
                  'ctrl-p threads', '@ message · /id · ? shortcuts']
@@ -3426,6 +3460,8 @@ def run(app, typed=False):
         failed = traceback.format_exc()
     finally:
         try:
+            if app.thread:
+                app.closed_words(True)
             app.save()
             app.save_words()
             app.finish()

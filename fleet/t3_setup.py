@@ -723,8 +723,11 @@ class Setup:
         else:
             self.editor, self.picker = Editor(), True
         self.editor.killed = text or self.editor.killed
+        # ctrl-y is over with the next thread or restart, and the file of this one is gone
+        self.unsent = '\n'.join(filter(None, (self.unsent, text)))
+        self.save_words()
         self.say(('It may still turn up in ctrl-p' if unsure else 'Not started') +
-                 (' · ctrl-y brings back what you typed' if text else ''))
+                 (' · ctrl-y or /new brings back what you typed' if text else ''))
 
     # the open thread
 

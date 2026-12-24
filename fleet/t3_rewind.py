@@ -83,7 +83,7 @@ def busy(t):
 class Rewind:
     def setup_rewind(self):
         self.rewind = None  # the list, while it is open: its rows, which one, whether it asks
-        self.going = ''  # what T3 is busy with
+        self.going = self.going_in = ''  # what T3 is busy with, and in which thread
         self.last_esc = self.first_esc = self.open_at = 0
         self.brought = 0  # till when an enter was meant for what was in the box before
         self.armed = 0, 0  # the esc before this one if it may be the first of two, s since any
@@ -290,7 +290,7 @@ class Rewind:
         self.cleared = [*self.cleared, *mine]
         self.save()
         self.close_back()
-        self.going, guard = 'Going back…', self.guard(True)
+        self.going, self.going_in, guard = 'Going back…', tid, self.guard(True)
 
         def still_so(cid):
             now = self.as_it_is(tid)
@@ -374,7 +374,7 @@ class Rewind:
             name = re.sub(r' \d+$', '', name)
         if self.rewind:
             self.close_back()
-        self.going, guard = 'Forking…', self.guard(True)
+        self.going, self.going_in, guard = 'Forking…', tid, self.guard(True)
 
         def run():
             guard()

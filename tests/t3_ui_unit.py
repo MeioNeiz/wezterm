@@ -5372,6 +5372,147 @@ class Rewinding(Pointer):
         self.assertAlmostEqual(app.thread.ran(), was, 2)
         self.assertAlmostEqual(app.thread.had(app.thread.provider().get('providerInstanceId'))[1], was, 2)
 
+    # how the parts of the window meet
+
+    def new_thread(self, *words):
+        app = self.app()
+        app.cache_folder().mkdir(parents=True, exist_ok=True)
+        app.starting = dict(state='failed', error='no', launch=dict(title='x', selection=dict(
+            instanceId='claudeAgent')))
+        for word in words:
+            app.key('text', word)
+        return app
+
+    def test_what_was_typed_for_a_thread_that_did_not_start(self):
+        app = self.new_thread('for the new one')
+        app.key('key', 'esc')
+        self.assertIsNone(app.starting)
+        app.open(demo_id('codex'))
+        self.assertIn('for the new one', app.unsent)
+        self.assertIn('/new', app.notice or '/new')
+        app.open_panel('new')
+        self.assertIn('for the new one', app.typed())
+
+    def test_it_is_on_disk_at_once(self):
+        app = self.new_thread('for the new one')
+        app.key('key', 'esc')
+        kept = ''.join(p.read_text() for p in app.cache_folder().glob('*.json'))
+        self.assertIn('for the new one', kept)
+
+    def ready(self, app):
+        app.client.link_up = threading.Event()
+        app.client.link_up.set()
+        self.assertTrue(app.safe())
+
+    def test_no_new_version_while_t3_goes_back_or_forks(self):
+        app = self.talk()
+        self.ready(app)
+        self.go(app)
+        self.assertFalse(app.safe())
+        self.assertIn('Going back', ' '.join(self.plain(app)))
+        self.job(app)
+        app.editor.set('')
+        app.recall = None
+        self.assertTrue(app.safe())
+        app.slash('/branch')
+        app.notice = ''
+        self.assertFalse(app.safe())
+        self.assertIn('Forking', ' '.join(self.plain(app)))
+
+    def test_no_new_version_under_the_open_list(self):
+        app = self.talk()
+        app.touched, app.new_spread = 0, 0
+        self.assertTrue(app.unused(self.clock))
+        app.open_back()
+        self.assertFalse(app.unused(self.clock))
+
+    def test_no_new_version_before_the_turn_has_what_was_meant_for_it(self):
+        app = self.talk()
+        self.ready(app)
+        self.turn(app, 'fourth', 'running')
+        self.turn(app, 'now', 'queued')
+        app.eager = {'mnow': None}
+        self.assertFalse(app.safe())
+        app.thread.runs['run5']['status'] = 'cancelled'
+        self.assertTrue(app.safe())
+
+    def test_another_thread_can_be_written_to_meanwhile(self):
+        app = self.talk()
+        self.go(app)
+        app.open('other')
+        app.thread.loaded = True
+        app.editor.set('hello')
+        app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], ['hello'])
+        self.assertNotIn('Going back', app.footer(150))
+
+    def test_the_footer_of_mail_and_of_an_ended_thread(self):
+        app = self.talk()
+        app.recipient = dict(on='t3', name='ben', target='x', mid='0' * 36, host=None)
+        self.assertNotIn('ctrl-p', app.footer(150))
+        self.assertIn('esc', app.footer(150))
+        app.recipient, app.thread.ended = None, 'This thread was deleted'
+        self.assertNotIn('enter sends', app.footer(150))
+
+    def words_for_a_question(self):
+        app = self.talk()
+        self.turn(app, 'fourth', 'running')
+        app.thread.runtimeRequests = {'r': dict(id='r', kind='user_input', status='pending',
+                                                createdAt='2026-12-24T00:00:00Z')}
+        app.thread.turnItems['q'] = dict(
+            id='q', type='user_input_request', requestId='r', ordinal=999, runId='run4',
+            questions=[dict(id='q', question='Which?', multiSelect=False, options=[
+                dict(label=x, description=x) for x in ('Red', 'Blue')])])
+        app.enter_focus()
+        for key in ('down', 'down'):
+            app.key('key', key)
+        for letter in 'own words':
+            app.key('text', letter)
+        return app
+
+    def test_words_for_a_question_that_is_gone(self):
+        for how in ('open', 'end'):
+            app = self.words_for_a_question()
+            app.thread.runtimeRequests['r']['status'] = 'resolved'
+            app.focus['gone'] = True
+            path = app.drafts.path
+            app.open('other') if how == 'open' else (app.closed_words(True), app.save())
+            self.assertIn('own words', path.read_text(), how)
+
+    def test_words_for_a_question_he_left_with_tab(self):
+        for sent in (False, True):
+            app = self.words_for_a_question()
+            app.key('key', 'enter' if sent else 'tab')
+            app.thread.runtimeRequests['r']['status'] = 'resolved'
+            app.closed_words()
+            self.assertEqual([text for _, text in app.cleared], [] if sent else ['own words'])
+            app.closed_words()
+            self.assertEqual(len(app.cleared), not sent)
+        # Still open: they wait there, also after another thread
+        app = self.words_for_a_question()
+        tid = app.thread.id
+        app.key('key', 'tab')
+        app.open('other')
+        app.thread.loaded = True
+        app.closed_words()
+        self.assertEqual((app.cleared, app.half), ([], {('r', 0): 'own words'}))
+        self.assertEqual(app.asked_in, {'r': tid})
+
+    def test_words_for_a_question_closed_while_he_was_elsewhere(self):
+        app = self.words_for_a_question()
+        t, tid, path = app.thread, app.thread.id, app.drafts.path
+        app.open('other')
+        self.assertIn('own words', path.read_text())
+        t.runtimeRequests['r']['status'] = 'resolved'
+        was, app.thread = app.thread, t
+        snapshot = self.projection(app)
+        app.thread = was
+        app.open(tid)
+        app.on_t3(app.stream(app.thread), dict(snapshot))
+        self.assertTrue(app.thread.loaded)
+        app.save()
+        self.assertIn('own words', path.read_text())
+
 
 class Approving(Pointer):
     COMMAND = 'git push --force origin main && rm -rf "$HOME/x  y" ' + \
@@ -6382,6 +6523,9 @@ class Form(Sample):
         new.thread.loaded = True
         new.thread.runtimeRequests['r']['status'] = 'resolved'
         self.assertEqual(new.record()['answers'], [])
+        del new.sent  # the stand-in from form()
+        new.closed_words()
+        self.assertEqual([text for _, text in new.cleared], ['half an answer'])
 
     def test_a_damaged_answer_is_left_out(self):
         app = self.form()
