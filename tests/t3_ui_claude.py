@@ -395,11 +395,18 @@ class Subagents(Case):
         self.assertNotIn('→ @', u.screen.text())
 
     def test_what_ends_without_its_answer(self):
-        u = self.begin('Ends', agent('mill', 'refuse'), bash('sleep 1', 'Doze', run_in_background=True))
+        go = self.server.repo/'doze-go'
+        os.mkfifo(go)
+        self.addCleanup(go.unlink)
+        u = self.begin('Ends', agent('mill', 'refuse'), bash('cat doze-go', 'Doze', run_in_background=True))
         u.until(lambda s: '✗ Agent mill' in s and '✗ Subagent "mill" failed' in s, 15)
         if '↑↓ to move' in u.screen.text() or 'You can answer' in u.screen.text():
             u.until('↑↓ to move')
             u.send('1')
+        # Not before that turn is over: of two that end close together T3 may keep only the first
+        self.assertTrue(wait_until(lambda: u.pump(.02) or len(self.t.runs) == 2 and all(
+            r['status'] == 'completed' for r in self.t.runs.values()), 15))
+        os.close(os.open(go, os.O_WRONLY | os.O_NONBLOCK))
         u.until('● Command "Doze" finished', 15)
 
 
