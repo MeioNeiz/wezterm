@@ -44,6 +44,8 @@ if [[ ${1:-} == --test ]]; then
 	check "Context at 150k (75%)" 75 200000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
 	typed '<cross-session-message from=x>hi'
+	typed '[from meiosim-opus-coord-11] checkpoint and stop'
+	[[ ! -e $HOME/.claude/cache/context-nag/s1.typed ]] || { echo "peer counted as chat"; fails=1; }
 	check "Context at 150k (15%)." 15 1000000
 	rm -f "$HOME/.claude/cache/context-nag/s1"
 	CC_SPAWN_PROMPT=1 typed '# Handover'
@@ -86,7 +88,7 @@ if [[ ${1:-} == prompt ]]; then
 	p=${p#"${p%%[![:space:]]*}"}
 	case $p in
 	"<cross-session-message"* | "<task-notification"* | "<teammate-message"* | \
-		"[Cross-session"* | "Another Claude session sent"* | "") exit 0 ;;
+		"[from "*"] "* | "[Cross-session"* | "Another Claude session sent"* | "") exit 0 ;;
 	esac
 	[[ -n $sid ]] || exit 0
 	mkdir -p "$state" 2>/dev/null

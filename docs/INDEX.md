@@ -5,6 +5,8 @@ editing cover the rules. Come here for the reasoning, a measurement, or a format
 
 | read it when | file |
 |---|---|
+| T3: what is being done, by whom, what waits | [T3 plan](notes/t3-plan.md) |
+| the T3 window's keys and behaviour, what T3 offers, cc-t3 | [window](notes/t3-ui.md), [keys](notes/t3-keys.md), [parity](notes/t3-parity.md), [cc-t3](notes/t3.md) |
 | WSL Codex, the picker and project coordination | [Codex](codex.md), [coordinator](coordinator.md) |
 | comparing AGENTS.md, CLAUDE.md and shared workflows | [Claude and Codex](notes/claude-codex.md) |
 | WSL typing lag, shell startup and Windows status updates | [WSL responsiveness](notes/wsl-speed.md) |

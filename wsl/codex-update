@@ -1,0 +1,25 @@
+#!/bin/bash
+# The fleet runs with --no-daemon. Only update the standalone CLI selection.
+set -euo pipefail
+
+root=$HOME/.codex/packages/standalone
+cli=$HOME/.local/bin/codex
+# Respect explicit version pins and a switch to another package manager.
+[[ -f $root/auto-update-version ]] || exit 0
+release=$(<"$root/auto-update-version")
+[[ $(readlink "$root/current") == "$root/releases/$release" ]] || exit 0
+[[ $(readlink "$cli") == "$root/current/bin/codex" ]] || exit 0
+
+current=${release%%-*}
+latest=$(curl -qfsSL --max-time 30 https://releases.openai.com/codex/channels/latest |
+    jq -er '.tag_name | capture("^rust-v(?<v>[0-9]+[.][0-9]+[.][0-9]+)$").v')
+dpkg --compare-versions "$latest" gt "$current" || exit 0
+
+# Download completely before execution. The installer rechecks the selection
+# under its own lock and verifies the release before switching the current link.
+installer=$(mktemp)
+trap 'rm -f "$installer"' EXIT
+curl -qfsSL --max-time 30 https://chatgpt.com/codex/install.sh -o "$installer"
+grep -q CODEX_INSTALL_IF_LATEST "$installer"
+env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/bin:/bin" CODEX_NON_INTERACTIVE=1 \
+    CODEX_INSTALL_IF_LATEST=1 CODEX_UPDATE_FROM_RELEASE="$release" sh "$installer"

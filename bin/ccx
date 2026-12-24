@@ -76,8 +76,8 @@ held() {
 		[[ -f $f && $f != *.name ]] || continue
 		while IFS=$'\x1f' read -r pane sid name at; do
 			[[ $at =~ ^[0-9]+$ ]] || continue
-			held=""
-			{ IFS= read -r held <"$MAP/$pane"; } 2>/dev/null
+			held_by "$pane"
+			held=$HELD
 			[[ $held == "$sid" ]] || continue
 			IFS=$'\x1f' read -r name status claude < <(printf '%s\n' "$roster" |
 				awk -F'\t' -v s="$sid" '$1 == s { printf "%s\x1f%s\x1f%s\n", $2, $3, $7; exit }')
@@ -86,6 +86,18 @@ held() {
 				'$2 == "-" { printf "%s\t%s\t%s\t%s\n", n, age, $1, $3 }'
 		done < <(awk -F'\t' '{ printf "%s\x1f%s\x1f%s\x1f%s\n", $1, $2, $3, $4 }' "$f")
 	done
+}
+
+# The session a pane holds now, into HELD. A pane showing a T3 thread has no map entry, and
+# one there is a former session's
+HELD=""
+held_by() {
+	HELD=""
+	if [[ -e $HOME/.claude/fleet/t3-panes/$1.json ]] && IFS=$'\t' read -r _ HELD _ \
+		< <("$HOME/.claude/bin/cc-codex" t3 pane "$1" 2>/dev/null); then
+		return
+	fi
+	{ IFS= read -r HELD <"$MAP/$1"; } 2>/dev/null
 }
 
 # Typed keys land after whatever is in the prompt, and Enter would send the lot; in a
@@ -131,6 +143,8 @@ row_of() {
 # waiting: keys would answer it
 give_name() {
 	local pane=$1 sid=$2 took=$3 to=${4:-} n i
+	# its title is T3's, and /rename typed there would be a message to it
+	"$HOME/.claude/bin/cc-codex" t3 pane "$pane" >/dev/null 2>&1 && return 1
 	"$HOME/.claude/bin/cc-codex" guard "$pane" "$sid" identity || return 1
 	row_of "$sid"
 	[[ $ROW_NAME == "$took" ]] || return 1
@@ -259,8 +273,8 @@ while IFS=$'\x1f' read -r pane sid name at; do
 	[[ $at =~ ^[0-9]+$ ]] || at=$now
 	[[ -n $pane && $pane != "$me" ]] || continue
 	[[ $live == *" $pane "* ]] || continue
-	held=""
-	{ IFS= read -r held <"$MAP/$pane"; } 2>/dev/null
+	held_by "$pane"
+	held=$HELD
 	if [[ $held != "$sid" ]]; then
 		kept+=" $name (pane reused)"
 		continue

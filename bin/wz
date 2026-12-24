@@ -71,10 +71,13 @@ watching
   wz pipe <target> [--command <cmd>] [--interval S]
 
 driving
-  wz send [--idle] [--enter | --paste | --receipt [--timeout S]] <target> <text>
+  wz send [--idle | --now | --later] [--enter | --paste | --receipt [--timeout S]] <target> <text>
                                       submit by default (--enter), --paste leaves a draft
                                       --receipt waits for a matching prompt, no retry
                                       --idle requires an empty idle prompt
+                                      A T3 thread reads it in the turn it is on, at the next
+                                      step, as a terminal session does (--now says the same).
+                                      --later: as its next turn there, for what can wait
   wz key <target> <key>...            enter esc tab up down ctrl-c ...
                                       both refuse an idle session whose prompt cache is
                                       cold (cc-handover <name> --new); --force types anyway
@@ -241,6 +244,12 @@ cmd_read() {
 	case $lines in '' | *[!0-9]*) die "read: -n needs a line count" ;; esac
 	case $tail_n in '' | *[!0-9]*) die "read: --tail needs a line count" ;; esac
 	local pane
+	pane=$("$ROSTER" --pane "$target" 2>/dev/null)
+	if [[ ${pane:--} == - ]] && t3_only "" "$target"; then
+		echo "wz: $target is on no screen, this is the last it said" >&2
+		cmd_last "$target"
+		return
+	fi
 	pane=$(resolve "$target") || exit 1
 	{
 		if ((lines > 0)); then
@@ -279,6 +288,11 @@ cmd_last() {
 		"$ROSTER" --row "$target" |
 			awk -F'\t' '{ printf "%s\x1f%s\x1f%s\x1f%s\x1f%s", $1, $6, $2, $3, $8 }'
 	)
+	if [[ -z ${sid:-} ]] && t3_only "" "$target" || { [[ -n ${sid:-} ]] && t3_owned "$sid"; }; then
+		$json && reply=--json || reply=""
+		"$HOME/.claude/bin/cc-codex" t3 last "${sid:-$target}" ${reply:+"$reply"}
+		return
+	fi
 	[[ -n ${sid:-} ]] || die "no fleet session at \"$target\""
 
 	if [[ -r $HOME/.codex/fleet/records/$sid.json ]]; then
@@ -485,8 +499,29 @@ refuse_cold() {
 		"context. Hand it over instead: cc-handover $name --new (--force types anyway)"
 }
 
+# Sets the caller's thread and name when the pane shows that session's T3 thread
+t3_pane() {
+	local owner
+	[[ -e $HOME/.claude/fleet/t3-panes/$1.json ]] || return 1
+	IFS=$'\t' read -r thread owner _ _ name _ \
+		< <("$HOME/.claude/bin/cc-codex" t3 pane "$1" 2>/dev/null) && [[ $owner == "$2" ]]
+}
+
+# For what cc-roster does not list: a T3 thread whose pane is closed, or never had one.
+# $1 is what cc-roster said, empty for a plain miss: a name it calls ambiguous stays so
+t3_only() { # $1: its words, $2: target, $3: sid when it had a row
+	[[ -z $1 && $2 != . && ! $2 =~ ^[0-9]+$ ]] || return 1
+	[[ -z ${3:-} ]] || "$HOME/.claude/bin/cc-codex" t3 known "$3" >/dev/null 2>&1
+}
+
+# T3 says what a thread of its own said, in a pane or not
+t3_owned() { # $1: sid
+	[[ ! -r $HOME/.codex/fleet/records/$1.json ]] &&
+		"$HOME/.claude/bin/cc-codex" t3 known "$1" >/dev/null 2>&1
+}
+
 cmd_send() {
-	local action=submit force=false idle=false timeout=""
+	local action=submit force=false idle=false now=false later=false timeout=""
 	while (($#)); do
 		case ${1:-} in
 		--enter) shift ;;
@@ -497,6 +532,8 @@ cmd_send() {
 			[[ $action == submit ]] || die "refused: choose --paste or --receipt"
 			action=${1#--}; shift ;;
 		--idle) idle=true; shift ;;
+		--now) now=true; shift ;;
+		--later) later=true; shift ;;
 		--force) force=true; shift ;;
 		-h | --help) usage; return ;;
 		--) shift; break ;;
@@ -504,6 +541,8 @@ cmd_send() {
 		*) break ;;
 		esac
 	done
+	! $now || { ! $idle && ! $force && ! $later && [[ $action == submit ]]; } ||
+		die "refused: --now goes with no other option"
 	[[ -z $timeout || $action == receipt ]] || die "refused: --timeout needs --receipt"
 	(($#)) || die "send: need a target"
 	local target=$1 pane
@@ -515,10 +554,30 @@ cmd_send() {
 		mode=compose
 	fi
 	[[ $target == . ]] && target=${WEZTERM_PANE:-}
-	row=$("$ROSTER" --row "$target") || die "refused: unverified receiver"
-	IFS=$'\x1f' read -r sid _ _ _ pane _ <<<"${row//$'\t'/$'\x1f'}"
-	[[ $pane =~ ^[0-9]+$ ]] || die "refused: receiver has no pane"
 	$force && mode=force
+	local thread="" name=$target said
+	said=$(mktemp) || exit 1
+	row=$("$ROSTER" --row "$target" 2>"$said")
+	[[ -n $row ]] && cat "$said" >&2
+	if [[ -z $row ]] && t3_only "$(<"$said")" "$target"; then
+		thread=$target sid=-
+	elif [[ -z $row ]]; then
+		cat "$said" >&2
+		rm -f "$said"
+		die "refused: unverified receiver"
+	else
+		IFS=$'\x1f' read -r sid name _ _ pane _ <<<"${row//$'\t'/$'\x1f'}"
+		[[ $pane == - ]] && t3_owned "$sid" && thread=$sid
+	fi
+	rm -f "$said"
+	if [[ -n $thread ]] || { [[ $pane =~ ^[0-9]+$ ]] || die "refused: receiver has no pane"
+		t3_pane "$pane" "$sid"; }; then
+		[[ $action != paste ]] && ! $idle ||
+			die "refused: $name is a T3 thread: --paste and --idle have no box to use there"
+		$later || $force || mode=now
+		"$HOME/.claude/bin/cc-codex" t3 send "$thread" "$sid" "$name" "$mode" "$*"
+		return
+	fi
 	$force || refuse_cold "$pane" || exit 1
 	"$HOME/.claude/bin/cc-codex" send "$pane" "$sid" "$mode" "$action" "$*" "$timeout"
 }
@@ -536,6 +595,9 @@ cmd_key() {
 	IFS=$'\x1f' read -r sid _ _ _ pane _ <<<"${row//$'\t'/$'\x1f'}"
 	[[ $pane =~ ^[0-9]+$ ]] || die "receiver has no pane"
 	$force && mode=force
+	local thread name
+	! t3_pane "$pane" "$sid" ||
+		die "refused: $name is a T3 thread and keys would land in Jacob's draft; wz send reaches it"
 	$force || refuse_cold "$pane" || exit 1
 	"$HOME/.claude/bin/cc-codex" guard "$pane" "$sid" "$mode" || exit 1
 	for k in "$@"; do
@@ -705,11 +767,12 @@ cmd_break() {
 # reflow_plan <narrow|fill> <windows> <workspace> <min>: a line per set of panes to lay out
 # afresh: label, width, panes a tab, every pane in order, those to move out first.
 # Only tabs that are one row of panes, none zoomed, no board: anything stacked or zoomed was
-# laid out by hand. A full tab is never touched by fill. Claude is read from the tty, as in
-# cc-spawn: cc-roster lists a session seconds after its spawn
+# laid out by hand. A full tab is never touched by fill. Claude and cc-t3-ui are read from
+# the tty, as in cc-spawn: cc-roster lists a session seconds after its spawn
 reflow_plan() {
 	local ttys
-	ttys=$(ps -axo tty=,comm= | awk '$2 ~ /(^|\/)claude$/ { print $1 }' | tr '\n' ' ')
+	ttys=$(ps -axo tty=,command= | awk '$2 ~ /(^|\/)claude$/ ||
+		($2 ~ /python/ && /\/t3_ui\.py( |$)/) { print $1 }' | tr '\n' ' ')
 	wzcli list --format json 2>/dev/null | jq -r --arg mode "$1" --arg wins "$2" \
 		--arg ws "$3" --argjson min "$4" --argjson max "$REFLOW_MAX" --arg ttys "$ttys" \
 		--arg board "$BOARD_TITLE" '
@@ -975,14 +1038,20 @@ cmd_successor() {
 	[[ -n $hops ]] || return 0
 	live=$(wzcli list --format json 2>/dev/null | jq -r '.[].pane_id') || return 0
 	while IFS=$'\t' read -r hop_pane hop_sid; do
-		printf '%s\n' "$live" | grep -Fxq -- "$hop_pane" || continue
 		held=""
-		{ IFS= read -r held <"$HOME/.claude/wezterm-sessions/$hop_pane"; } 2>/dev/null
+		if [[ -e $HOME/.claude/fleet/t3-threads/$hop_sid.json ]]; then
+			# a T3 thread can move to another pane
+			IFS=$'\t' read -r _ held _ hop_pane _ < <("$HOME/.claude/bin/cc-codex" t3 showing "$hop_sid" 2>/dev/null)
+		else
+			{ IFS= read -r held <"$HOME/.claude/wezterm-sessions/$hop_pane"; } 2>/dev/null
+		fi
+		printf '%s\n' "$live" | grep -Fxq -- "$hop_pane" || continue
 		[[ $held == "$hop_sid" ]] && found=$hop_pane$'\t'$hop_sid
 	done <<<"$hops"
 	[[ -n $found ]] || return 0
 	name=$(jq -r --arg s "${found#*$'\t'}" 'select(.sessionId == $s) | .name // empty' \
 		"$HOME"/.claude/sessions/*.json 2>/dev/null | head -1)
+	[[ ! -e $HOME/.claude/fleet/t3-threads/${found#*$'\t'}.json ]] || name=$("$ROSTER" --row "${found#*$'\t'}" | cut -f2)
 	printf '%s\t%s\n' "$found" "${name:--}"
 }
 
@@ -1293,6 +1362,15 @@ cmd_wait() {
 	[[ $target == . ]] && target=$(resolve .)
 	[[ -n $target ]] || die "wait: need a target"
 	[[ -n $state ]] || die "wait: need --state or --event"
+	# T3 has a thread from the moment cc-spawn returns, and knows when its turn ends
+	if row=$("$ROSTER" --row "$target" 2>&1); then
+		sid=${row##*$'\n'}
+		sid=${sid%%$'\t'*}
+		! t3_owned "$sid" || { "$HOME/.claude/bin/cc-codex" t3 wait "$sid" "$state" "$timeout"; return; }
+	elif t3_only "$row" "$target" && "$HOME/.claude/bin/cc-codex" t3 find "$target" >/dev/null 2>&1; then
+		"$HOME/.claude/bin/cc-codex" t3 wait "$target" "$state" "$timeout"
+		return
+	fi
 	# cc-spawn can return before SessionStart. Only an absent name gets
 	# grace. Never retry a diagnostic (ambiguous name, expired roster, etc.).
 	until row=$("$ROSTER" --row "$target" 2>&1); do
@@ -1358,6 +1436,11 @@ cmd_pipe() {
 	fi
 }
 
+# T3 gives its agents no pane variable: theirs is the one that shows their thread
+if [[ -z ${WEZTERM_PANE:-} && -n ${T3CODE_THREAD_ID:-} ]]; then
+	WEZTERM_PANE=$("$HOME/.claude/bin/cc-codex" t3 me 2>/dev/null | cut -f4)
+	[[ $WEZTERM_PANE != - ]] || WEZTERM_PANE=""
+fi
 command -v wezterm >/dev/null || die "wezterm is not on PATH"
 command -v jq >/dev/null || die "jq is not on PATH"
 

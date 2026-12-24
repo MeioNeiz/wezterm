@@ -358,6 +358,14 @@ scan_hook_maps() {
 		[[ $p =~ ^[0-9]+$ ]] || continue
 		map_set "hk_sid_$p" "$sid"
 	done
+	# A pane showing a T3 thread; its map entry, if any, is a former session's
+	for f in "$HOME"/.claude/fleet/t3-panes/*.json; do
+		[[ -r $f ]] || break
+		while IFS=$'\t' read -r _ sid _ p _; do
+			[[ $p =~ ^[0-9]+$ && $sid != - ]] && map_set "hk_sid_$p" "$sid" && map_set "t3p_$p" 1
+		done < <("$HOME/.claude/bin/cc-codex" t3 panes 2>/dev/null)
+		break
+	done
 	for f in "$PANE_STATE"/*; do
 		[[ -r $f ]] || continue
 		# Split by hand: tab is IFS whitespace, so `IFS=$'\t' read` folds the empty detail
@@ -1525,6 +1533,10 @@ style_of() {
 		STATE=working
 		GLYPH="●"
 		COLOUR=$GREEN
+	elif [[ ${E_KIND[i]} == unknown ]]; then
+		STATE=waiting
+		GLYPH="●"
+		COLOUR=$FAINT
 	elif [[ ${E_KIND[i]} == shell ]]; then
 		STATE=shell
 		GLYPH="›"
@@ -1593,6 +1605,26 @@ build_strip() {
 	STRIP=$out
 }
 
+# "work limits not known since 01:46": hooks/cc-limits.sh marks an account whose T3 agents
+# work without a fresh figure, until the file it names is written again. As acct_blind
+BLIND=""
+blind_line() {
+	local f told since file at secs hm
+	BLIND=""
+	for f in "$HOME"/.claude/cache/limits/blind-*; do
+		[[ ${f##*/} == *.* ]] && continue
+		{ read -r _ _ told since file <"$f"; } 2>/dev/null || continue
+		at=0
+		{ read -r at _ <"$HOME/.claude/cache/$file"; } 2>/dev/null
+		[[ $told == 1 && $since == "$at" ]] || continue
+		BLIND+="${BLIND:+ · }${f##*/blind-} limits not known"
+		((since > 0)) || continue
+		secs=$(((since + TZOFF) % 86400))
+		printf -v hm '%02d:%02d' $((secs / 3600)) $((secs % 3600 / 60))
+		BLIND+=" since $hm"
+	done
+}
+
 HEADER=""
 HEADER_LINES=2
 build_header() {
@@ -1624,6 +1656,11 @@ build_header() {
 	printf -v spacer '%*s' "$gap" ''
 	HEADER="${HOME_POS}${BLUE}▤  ${BOLD}${head}${RESET}${spacer}${DIM}${right}${RESET}${EOL}"$'\n'
 	HEADER_LINES=2
+	blind_line
+	if [[ -n $BLIND ]]; then
+		HEADER+="  ${ORANGE}${BLIND:0:COLS-4}${RESET}${EOL}"$'\n'
+		HEADER_LINES=3
+	fi
 	if [[ -n $filter ]]; then
 		HEADER+="${YELLOW}  /${filter}${RESET}${DIM}  ${#IDX[@]} of ${#E_PANE[@]}${RESET}${EOL}"$'\n'
 		return
@@ -2507,7 +2544,7 @@ open_t3() {
 	build_frame "opening ${E_NAME[i]}…"
 	printf '%s' "$FRAME"
 	painted=$FRAME
-	if out=$("$T3_CLI" open "${E_T3[i]}" --new-tab 2>"$work/t3.err" </dev/null); then
+	if out=$("$T3_CLI" open "${E_T3[i]}" --synced --new-tab 2>"$work/t3.err" </dev/null); then
 		out=${out##*$'\n'}
 		[[ $out =~ ^[0-9]+$ ]] && jump "$out"
 		paused=true
@@ -2706,8 +2743,10 @@ while :; do
 		set_clock $((NOW + CACHE_LEFT))
 		back="claude --resume brings it back while warm (till ${CLOCK})"
 		[[ -f $HOME/.codex/fleet/records/${E_ID[i]}.json ]] && back="cc-spawn --codex --resume ${E_ID[i]}"
+		k="t3p_${E_PANE[i]}"
 		((CACHE_LEFT == 0)) && back="cold, so cc-handover --new picks it up"
 		((CACHE_LEFT < 0)) && back="cache state unknown, so treat it as cold: cc-handover --new"
+		[[ -n ${!k:-} ]] && back="it stays in T3 and enter reopens it"
 		build_frame "close ${E_NAME[i]:-pane ${E_PANE[i]}}? the chat survives, $back.  y/n"
 		printf '%s' "$FRAME"
 		painted=$FRAME

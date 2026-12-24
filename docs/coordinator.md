@@ -8,6 +8,13 @@ If a command sandbox cannot see the mux, stop at review and use the normal
 authorised host execution route for the registered session. Do not export
 someone else's thread ID, change permissions or simulate a registration.
 
+For a quick ledger index use `cc-codex coord status --brief`. The same index
+goes to coordinators in the opt-in `CC_CODEX_GUIDANCE=short` trial.
+It lists pending decisions, recent updates, open steps and task counts.
+Task names appear in reverse creation order within each state. The index
+marks omissions and skips live roster checks. Check full status before acting,
+especially when a recorded pause or assignment may have changed.
+
 ## Before a transfer
 
 Check `cc-codex status` and `cc-codex coord status` first. If the named
@@ -106,7 +113,8 @@ cc-codex coord status
 * New tabs use `cc-spawn --tab --from` with the current leader's pane,
   worktree and worker name. Both run on host permissions: Claude with
   `--dangerously-skip-permissions`, Codex with the full-access marker's `--yolo`.
-  Codex uses high effort by default. No internal delegation.
+  Codex inherits the configured effort unless explicitly overridden.
+  No internal delegation.
 * A plan records the owner's TEAM row when present. A change blocks dispatch
   until the lead checks the new scope and records it with `resolve`. The
   ledger prevents duplicate task IDs, outstanding owners and exact duplicate
@@ -134,6 +142,23 @@ cc-codex coord status
   steps. Run `cc-codex coord report` to refresh shared status and cc-note.
   Report verified results, remaining work, owners and decisions needed
   directly to Jacob in the coordinator tab.
+
+
+## Agents in T3
+
+Leader and workers may be T3 threads, mixed with terminals. The commands are the same.
+
+* The ledger follows a T3 agent by its thread and asks T3 at each command. A closed pane
+  or a missing roster row says nothing about it. While T3 does not answer, commands that
+  need it refuse and status says so.
+* `dispatch --new` starts where `~/.config/wezterm/t3-default` says, a terminal without it.
+  `--existing` gives one queued turn, never keys, to an idle thread with no queue.
+* After an uncertain delivery `dispatch --adopt` asks T3 whether the assignment arrived.
+  `--existing` may repeat it: T3 takes the same attempt once.
+* `resolve --stopped` needs the thread archived or deleted.
+* `watch --wake` continues a T3 leader, Codex or Claude. `step --on-stop` does not exist
+  there. A T3 Codex gets no coordinator reminder after compaction: run `coord review`.
+* A first takeover needs the thread open in a pane, for the workspace.
 
 ## When MeioSim checks queue on WSL
 

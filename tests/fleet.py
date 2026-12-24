@@ -84,6 +84,16 @@ esac
         pid,fd=pty.fork()
         if not pid:
             os.close(wr)
+            if name == 'claude':
+                # cc-account reads /proc/PID/environ. Only exec replaces the
+                # caller's initial environment with the fixture's account.
+                os.dup2(rd, 0)
+                code = """import ctypes, os
+ctypes.CDLL(None).prctl(15, b'claude', 0, 0, 0)
+os.write(1, b'+')
+os.read(0, 1)
+"""
+                os.execve('/usr/bin/python3', ['claude', '-c', code], self.env)
             if native_args:
                 os.chdir(self.home)
                 os.dup2(rd,0)
@@ -103,11 +113,11 @@ for line in sys.stdin:
                     result=subprocess.run([self.bin/'cc-codex','work',*request['work_args']],
                         env={**self.env,'CODEX_THREAD_ID':request['session_id']},
                         cwd=self.home,capture_output=True,text=True)
-                    put(self.home/'reply',[result.returncode,result.stdout,result.stderr])
+                    self.publish_reply([result.returncode, result.stdout, result.stderr])
                     continue
                 result=subprocess.run([self.bin/'cc-codex','hook'],input=line,env=self.env,
                                       cwd=self.home,capture_output=True,text=True)
-                put(self.home/'reply',result.stdout)
+                self.publish_reply(result.stdout)
             os._exit(0)
         os.close(rd)
         def cleanup():
@@ -115,6 +125,8 @@ for line in sys.stdin:
             os.waitpid(pid,0)
             os.close(fd)
         self.addCleanup(cleanup)
+        if name == 'claude':
+            self.assertEqual(os.read(fd, 1), b'+')  # prctl before registration
         return pid,wr
 
     def add_claude(self, pane, name):
@@ -126,11 +138,18 @@ for line in sys.stdin:
         put(self.cc/'projects/test'/(sid+'.jsonl'),'{"type":"user","message":{"content":"test task"}}\n')
         return sid
 
+    def publish_reply(self, value):
+        # The parent polls for existence. Even an empty reply can be valid.
+        with tempfile.NamedTemporaryFile(dir=self.home, mode='w', delete=False) as f:
+            f.write(value if isinstance(value, str) else json.dumps(value))
+        os.replace(f.name, self.home/'reply')
+
     def hook(self,event,**kw):
         reply=self.home/'reply'
         reply.unlink(missing_ok=True)
         os.write(self.pipe,(json.dumps(dict(hook_event_name=event,session_id=self.sid,
-                 cwd=str(self.home),transcript_path=str(self.rollout),**kw))+'\n').encode())
+                 cwd=str(kw.pop('cwd', self.home)),
+                 transcript_path=str(self.rollout),**kw))+'\n').encode())
         for _ in range(300):
             if reply.exists():
                 break
@@ -286,9 +305,12 @@ with unittest.mock.patch.object(codex_fleet, 'sandbox', return_value=False):
                      ('blue','--new','--claude'),('blue','--save')]:
             self.cmd('cc-handover', *args,'--dry-run')
         self.cmd('cc-account','switch','green','--to','codex','--dry-run')
-        for effort in ('high','max'):
-            self.assertIn('effort='+effort,self.cmd('cc-spawn','--codex','--dry-run',
-                          *(['--effort','max'] if effort=='max' else [])))
+        for flags in ((), ('--fleet-ui',)):
+            preview = self.cmd('cc-spawn','--codex','--dry-run',*flags)
+            self.assertNotIn('model_reasoning_effort=',preview)
+        for effort in ('medium','high','max'):
+            self.assertIn('model_reasoning_effort='+effort,
+                          self.cmd('cc-spawn','--codex','--dry-run','--effort',effort))
         self.assertFalse(self.log())
         self.assertFalse(self.trans.exists())
 
@@ -375,18 +397,34 @@ with unittest.mock.patch.object(codex_fleet, 'sandbox', return_value=False):
         self.assertEqual(self.log().count('send-text'),1)
         put(self.home/'fail','')
         self.cmd(REPO/'bin/wz','send','green','hello',fail=True)
-        self.assertEqual(self.log().count('send-text'),2)
+        # Three tries, as the prompt stays empty
+        self.assertEqual(self.log().count('send-text'),4)
         self.add_claude(13,'Blue')
         self.cmd('cc-roster','--pane','blue',fail=True)
         self.cmd(REPO/'bin/wz','send','blue','hello',fail=True)
-        self.assertEqual(self.log().count('send-text'),2)
+        self.assertEqual(self.log().count('send-text'),4)
+
+    def test_no_handover_into_a_draft(self):
+        self.hook('Stop',last_assistant_message='next step')
+        self.add_claude(13,'red')
+        put(self.home/'composer','❯ half a thought\n')
+        for args in [('red','--to','green'),('blue','--to','green')]:
+            self.cmd('cc-handover',*args,fail=True)
+            self.assertIn('draft or unrecognised prompt',self.last_err)
+        self.assertNotIn('send-text',self.log())
+        self.assertFalse(self.trans.exists())
+        put(self.home/'composer','❯ \n')
+        self.cmd('cc-handover','red','--to','green')
+        self.assertEqual(self.log().count('send-text'),1)
 
     def test_wrong_receiver_and_source_changed(self):
         self.hook('Stop',last_assistant_message='next step')
         self.cmd('cc-handover','blue','--to','green')
         e=json.loads(self.trans.read_text())
-        self.hook('UserPromptSubmit',prompt='changed')
+        # A prompt there is blocked and changes nothing, a turn still at work does
+        self.hook('PostToolUse',tool_name='Bash')
         self.cmd('cc-codex','accept',e['token'],CLAUDE_CODE_SESSION_ID=self.claude,WEZTERM_PANE='12',fail=True)
+        self.assertIn('source activity',self.last_err)
         self.assertIn('pending',self.trans.read_text())
         self.assertNotIn('kill-pane',self.log())
 
@@ -502,8 +540,7 @@ return {{}}
         self.assertIn(b'ready',os.read(fd,128))
 
     def test_workspace_picker(self):
-        put(self.home/'.codex/session_index.jsonl',
-            json.dumps(dict(id=self.sid, thread_name='Check split focus'))+'\n')
+        put(self.root/'titles'/self.sid, 'Check split focus\n')
         self.cli(21,'resume','--last')
         self.cli(27,'--','--no-daemon')
         self.cli(28,'--remote','unix://dummy')
@@ -538,10 +575,10 @@ return {{}}
         parts=[lua[lua.index('function closed_ws.staging('):lua.index('function closed_ws.read_lines(')],
                block('digest_rows'),lua[lua.index('local UNINFORMATIVE ='):lua.index('-- dropped to keep')],
                *(block(f) for f in ('is_working','has_claude_glyph','is_ascii_alnum','strip_glyph')),
-               lua[lua.index('digest.context ='):lua.index('local function pane_label(')],block('pane_label'),
+               block('pane_label'),
                lua[lua.index('local FRESH_SECONDS ='):lua.index('local function pane_status(')],
                block('pane_status'),block('fleet_pad'),lua[lua.index('local NEED ='):].splitlines()[0],
-               lua[lua.index('local WS_STATES ='):lua.index('-- in a file, not memory: a config reload')],
+               lua[lua.index('local WS_STATES ='):lua.index('---One dir per workspace:')],
                lua[lua.index('function digest.workspace_chat'):lua.index('-- LEADER+X deletes')]]
         config=self.home/'picker.lua'
         put(config,(REPO/'tests/picker.lua').read_text().replace('-- INSERT','\n'.join(parts)))

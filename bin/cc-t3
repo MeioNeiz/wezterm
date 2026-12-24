@@ -20,14 +20,17 @@ cc-t3 - T3 Code threads in the fleet
 
   cc-t3 list [--json]   every project's threads, newest first. TSV, absent is `-`:
                         thread, sid, name, state, account, cwd, updated_epoch
-                        state: busy idle asking errored, as T3 knows it (turns made in a
-                        terminal show in cc-roster only)
+                        state: busy idle asking errored, as T3 knows it (native Claude
+                        activity shows in cc-roster only)
   cc-t3 start [--account A] [--name N] [--model M] [--cwd D] [--worktree REF] <prompt|->
                         prints thread<TAB>sid. --cwd is inside a T3 project
   cc-t3 send <T> <text|-> [--wait] [--force]
                         busy: its next turn. asking: the answer. --wait prints the reply
-  cc-t3 open <T> [--force] [cc-spawn placement flags]
-                        the thread in a pane, on its own account; prints the pane
+  cc-t3 chat <T> [--force]    chat through T3 in this terminal
+  cc-t3 open <T> [--native|--synced] [--force] [cc-spawn placement flags]
+                        the thread in a pane; prints the pane. Default: native Claude
+                        UI on its own account. --synced: cc-t3-ui, any provider, warm
+                        or not, mid-turn too; the pane that shows it already if one does
   cc-t3 of <T>          thread<TAB>sid
 
 <T>: a thread id, a session id, or a name as cc-roster folds it.
@@ -201,6 +204,10 @@ holder() {
 # answers nothing while T3's idle process is registered under the same session id
 refuse_held() {
 	local pid pane
+	if [[ -n $T_SID ]]; then
+		[[ ! -e $HOME/.claude/fleet/hold/$T_SID ]] || die "session on hold"
+		[[ ! -e $HOME/.codex/fleet/transfers/$T_SID ]] || die "session has a transfer"
+	fi
 	[[ -n $T_SID ]] && pid=$(holder "$T_SID") || return 0
 	pane=$("$HOME/.claude/bin/wzcli" list --format json 2>/dev/null |
 		jq -r --arg t "/dev/$(ps -o tty= -p "$pid" | tr -d ' ')" \
@@ -210,7 +217,7 @@ refuse_held() {
 }
 
 # Warm till the later of what a terminal's statusLine recorded and T3's last turn plus the
-# TTL: T3's turns have no statusLine, a terminal's never reach T3
+# TTL: T3's turns have no statusLine, native Claude turns never reach T3
 refuse_cold() {
 	local now exp="" until=0
 	case $T_STATE in busy | asking) return 0 ;; esac
@@ -367,6 +374,10 @@ cmd_send() {
 	((${#words[@]} == 2)) && [[ -n ${words[1]} ]] || die "send needs a thread and one text, or - to read it"
 	need_server
 	find_thread "${words[0]}"
+	if [[ -n ${chat_id:-} ]]; then
+		[[ $T_THREAD == "$chat_id" && $T_SID == "$chat_sid" &&
+			$T_ACCOUNT == "$chat_account" ]] || die "thread or account changed, reopen the chat"
+	fi
 	refuse_held
 	$force || refuse_cold
 
@@ -390,13 +401,83 @@ cmd_send() {
 	die "${out:-t3 thread send failed ($rc)}"
 }
 
+# Messages come from a provider, not the terminal. Strip terminal control codes
+# from the replay and replies, keeping line breaks and tabs.
+chat_text() {
+	jq -Rr 'gsub("[\u0000-\u0008\u000b-\u001f\u007f-\u009f]"; "")'
+}
+
+chat_history() {
+	local history display
+	history=$(t3 thread show "$T_THREAD" --messages 12 --json) || return 1
+	display=$(jq -r '.messages[] | select(.role == "user" or .role == "assistant")
+		| (if .role == "user" then "You" else "Claude" end) + "> " + .text' \
+		<<<"$history" 2>/dev/null) || return 1
+	[[ -z $display ]] || printf '%s\n' "$display" | chat_text
+}
+
+# Keep the provider under T3. A separate claude --resume would write only
+# Claude's transcript, leaving both sides of every turn out of the T3 UI.
+cmd_chat() {
+	local target=$1 line part reply rc force=false
+	shift
+	if [[ ${1:-} == --force ]]; then force=true; shift; fi
+	(($# == 0)) || die "chat takes a thread and optional --force"
+	need_server
+	find_thread "$target"
+	[[ ${T_DRIVER:-claudeAgent} == claudeAgent && -n $T_SID ]] ||
+		die "chat needs a Claude thread with a session"
+	refuse_held
+	[[ -n $T_ACCOUNT || ! -s $HOME/.claude/accounts ]] ||
+		die "no account for this T3 provider"
+	local chat_id=$T_THREAD chat_sid=$T_SID chat_account=$T_ACCOUNT
+	printf 'T3 · %s · %s\n' "${T_NAME:-$T_THREAD}" "${T_ACCOUNT:-default}" | chat_text
+	chat_history || die "could not load T3 history"
+	printf '%s\n' 'Messages go through T3. /history refreshes, /multi starts a block, /quit closes.'
+	while IFS= read -er -p 'You> ' line; do
+		case $line in
+		/quit | /exit) break ;;
+		/history) chat_history || die "could not load T3 history"; continue ;;
+		/multi)
+			printf '%s\n' 'Finish with /send on a line of its own, or /cancel.'
+			line=""
+			while :; do
+				IFS= read -er -p '  > ' part || return 0
+				[[ $part != /cancel ]] || { line=""; break; }
+				[[ $part != /send ]] || break
+				line+="$part"$'\n'
+			done
+			line=${line%$'\n'} ;;
+		esac
+		[[ $line =~ [^[:space:]] ]] || continue
+		# Re-resolve the pinned thread on every turn. Send the body on stdin,
+		# never as shell code or an option. Never replay on an uncertain exit.
+		printf 'Waiting for T3…\n'
+		if $force; then
+			reply=$(printf '%s' "$line" | cmd_send --force --wait "$chat_id" - 2>&1)
+		else
+			reply=$(printf '%s' "$line" | cmd_send --wait "$chat_id" - 2>&1)
+		fi
+		rc=$?
+		force=false
+		if ((rc == 0)); then
+			printf 'Claude> %s\n' "$reply" | chat_text
+		else
+			printf '%s\n' "$reply" | chat_text >&2
+			printf '%s\n' 'Check /history before resending.' >&2
+		fi
+	done
+}
+
 cmd_open() {
-	local target=${1:-} force=false dry=false flags=() pane
+	local target=${1:-} force=false dry=false native=true flags=() pane
 	[[ -n $target && $target != -* ]] || die "open needs a thread, session id or name"
 	shift
 	while (($#)); do
 		case $1 in
 		--force) force=true ;;
+		--native) native=true ;;
+		--synced) native=false ;;
 		--dry-run) dry=true; flags+=("$1") ;;
 		--right | --left | --top | --bottom | --up | --down | --tab | --new-tab | --window | --squeeze)
 			flags+=("$1") ;;
@@ -404,12 +485,26 @@ cmd_open() {
 			[[ -n ${2:-} ]] || die "$1 needs a value"
 			flags+=("$1" "$2")
 			shift ;;
-		*) die "open takes --force and cc-spawn's placement flags, not \"$1\"" ;;
+		*) die "open takes --native, --synced, --force and placement flags, not \"$1\"" ;;
 		esac
 		shift
 	done
 	need_server
 	find_thread "$target"
+	pane=""
+	[[ -n $T_SID && -d $HOME/.claude/fleet/t3-panes ]] &&
+		IFS=$'\t' read -r _ _ _ pane _ < <("$HOME/.claude/bin/cc-codex" t3 showing "$T_SID" 2>/dev/null)
+	if ! $native; then
+		if [[ -z $pane ]]; then
+			pane=$("$HOME/.claude/bin/cc-spawn" --t3-ui "$T_THREAD" --cwd "$T_CWD" \
+				${flags[@]+"${flags[@]}"}) || exit 1
+		fi
+		printf '%s\n' "$pane"
+		return 0
+	fi
+	# Two writers if both were open
+	[[ -z $pane ]] || quit $E_OPEN "${T_NAME:-$T_THREAD} is open as a T3 thread in pane $pane:" \
+		"close it there first"
 	[[ ${T_DRIVER:-claudeAgent} == claudeAgent ]] || die "${T_NAME:-$T_THREAD} is a $T_DRIVER thread, not Claude"
 	refuse_held
 	case $T_STATE in
@@ -445,6 +540,7 @@ case $cmd in
 list) cmd_list "$@" ;;
 start) cmd_start "$@" ;;
 send) cmd_send "$@" ;;
+chat) (($#)) || die "chat needs a thread"; cmd_chat "$@" ;;
 open) cmd_open "$@" ;;
 of) cmd_of "$@" ;;
 -h | --help) usage ;;

@@ -1,0 +1,10 @@
+#!/bin/bash
+# T3 Code threads in a full-screen terminal UI, T3 the only writer. Prototype, not linked by
+# setup.sh: docs/notes/t3-ui.md
+self=${BASH_SOURCE[0]}
+while [[ -L $self ]]; do
+	link=$(readlink "$self")
+	[[ $link == /* ]] || link="$(dirname "$self")/$link"
+	self=$link
+done
+exec python3 -B "$(dirname "$self")/../fleet/t3_ui.py" "$@"

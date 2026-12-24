@@ -6,7 +6,7 @@ import time
 
 from codex_fleet import (BIN, CACHE, CC, ID, LIVE, MAP, RECORDS, TRANSFERS, cold_at, data,
                          launch_note, read, owns_process, registrations, sandbox, valid,
-                         previous_settings, claim_pane)
+                         previous_settings, claim_pane, displayed_status)
 from context_budget import visible
 
 
@@ -149,7 +149,9 @@ def report(doctor=False):
             previous_settings(r)
             reviewer = r.get('reviewer') or 'unknown'
             effort = r.get('effort') or 'unknown'
-            status = 'reviewing' if r['status'] == 'waiting' and reviewer == 'auto_review' else r['status']
+            status = displayed_status(r)
+            if status == 'waiting' and reviewer == 'auto_review':
+                status = 'reviewing'
             from context_budget import role
             owner = role(r['cwd'], sid)
             if owner == 'unknown':

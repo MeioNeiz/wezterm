@@ -8,6 +8,7 @@ import uuid
 from codex_fleet import (CC, RECORDS, ROOT, TRANSFERS, atomic, check, data, lock,
                          one, run, sandbox, verify)
 import coordinator as coord
+import coord_t3
 
 WAKE = ('Continue the authorised coordinator queue. Run cc-codex coord review and status. '
         'Check fresh evidence, verify results independently, reconcile failures and continue '
@@ -28,6 +29,8 @@ def step(s, a, me):
     check(not old or (old['state'], old['text']) != (a.state, text), 'unchanged step')
     revision = uuid.uuid4().hex
     if a.on_stop:
+        check(not coord_t3.thread_of(me),
+              'T3 has no continuation on stop: coord watch --wake continues a T3 leader')
         check(a.state == 'ready' and coord.provider(me) == 'codex',
               'native continuation requires a ready Codex leader step')
         check(not sandbox(), 'arming a native continuation requires authorised host visibility')
@@ -88,6 +91,8 @@ def observation(s, t, rows, now, stale):
         }[state]
     try:
         row = coord.find_worker(t, rows, s)
+    except coord_t3.Away as exc:
+        return '', str(exc)
     except ValueError as exc:
         if not t.get('sid') and now - t['since'] < 60000:
             return '', 'awaiting first registration and report'
@@ -132,15 +137,20 @@ def readiness(s, rows, stale):
 def wake(s, rows, events, save):
     sid = s['leader']
     check(not (TRANSFERS/sid).exists(), 'source frozen, waiting for cancellation or accepted takeover')
-    matches = [r for r in rows if r[0] == sid]
-    check(len(matches) == 1, 'leader absent or ambiguous, waiting for restart')
-    leader = matches[0]
-    pane = leader[4]
-    check(coord.provider(leader) == 'codex' and leader[5] and
-          coord.project(leader[5]) == Path(s['root']), 'need a Codex leader in this checkout')
+    thread = s.get('thread')
+    if thread:
+        leader = coord_t3.live(thread)
+        check(leader[0] == sid, 'the leader has a new session, waiting for its next command')
+    else:
+        matches = [r for r in rows if r[0] == sid]
+        check(len(matches) == 1, 'leader absent or ambiguous, waiting for restart')
+        leader = matches[0]
+    check((thread or coord.provider(leader) == 'codex') and leader[5] and
+          coord.project(leader[5]) == Path(s['root']), 'need a Codex or T3 leader in this checkout')
     check(not (CC/'fleet/hold'/sid).exists(), 'leader held')
     check(leader[2] == 'idle', 'leader ' + leader[2] + ', waiting for idle')
-    record = data(RECORDS/(sid+'.json'))
+    record = (dict(startedAt=thread, promptAt=coord_t3.turns(leader)) if thread
+              else data(RECORDS/(sid+'.json')))
     previous = s.get('wake', {})
     identity = [sid, record['startedAt']]
     if previous.get('state') == 'uncertain':
@@ -154,13 +164,16 @@ def wake(s, rows, events, save):
     elif (not any(event[2] == 'ready' for event in events)
           and all(t['state'] == 'verified' for t in s['tasks'].values())):
         return 'no outstanding work'
-    check(coord.visible().get(pane) == s['workspace'], 'leader outside workspace')
-    check(verify(pane, sid, 'to')[2] == 'idle', 'leader changed')
+    check(coord.placed(leader, coord.visible(), s), 'leader outside workspace')
+    check(coord.proof(leader, 'to')[2] == 'idle', 'leader changed')
     # Record intent before touching the mux. A crash or partial paste cannot replay.
     s['wake'] = dict(identity=identity, events=events, state='uncertain',
                      promptAt=record.get('promptAt', 0), at=int(time.time()))
     save()
-    run('wz', 'send', '--idle', '--enter', sid, WAKE)
+    if thread:
+        coord_t3.give(leader, WAKE, str(uuid.uuid4()))
+    else:
+        run('wz', 'send', '--idle', '--enter', sid, WAKE)
     s['wake']['state'] = 'sent'
     save()
     return 'continuation sent once to ' + sid
@@ -175,9 +188,14 @@ def watch(root, a):
     first = initial['leader']
     caller = os.getenv('CODEX_THREAD_ID') or os.getenv('CLAUDE_CODE_SESSION_ID')
     if caller:
-        check(coord.actor(root, coord.roster())[0] == first, 'only leader or operator can watch')
-    anchor = os.getenv('WEZTERM_PANE')
-    check(anchor and coord.visible().get(anchor) == initial['workspace'], 'watch in the project workspace')
+        me = coord.actor(root, coord.roster())
+        check(me[0] == first, 'only leader or operator can watch')
+    if caller and coord_t3.thread_of(me):
+        check(coord.placed(me, coord.visible(), initial), 'watch in the project workspace')
+    else:
+        anchor = os.getenv('WEZTERM_PANE')
+        check(anchor and coord.visible().get(anchor) == initial['workspace'],
+              'watch in the project workspace')
     previous = None
     while True:
         try:

@@ -91,9 +91,15 @@ home = os.path.expanduser("~")
 for p in json.load(sys.stdin):
     pane = p["pane_id"]
     try:
-        sid = open(f"{home}/.claude/wezterm-sessions/{pane}").read().strip()
-    except OSError:
-        continue
+        # a T3 thread shown there now, else the last session that claimed the pane
+        link = json.load(open(f"{home}/.claude/fleet/t3-panes/{pane}.json"))
+        os.kill(link["pid"], 0)
+        sid = link["sid"]
+    except (OSError, ValueError, KeyError):
+        try:
+            sid = open(f"{home}/.claude/wezterm-sessions/{pane}").read().strip()
+        except OSError:
+            continue
     if sid:
         print(pane, p["tty_name"], sid)
 ' 2>/dev/null

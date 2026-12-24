@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for stable Codex CLI updates every hour
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target

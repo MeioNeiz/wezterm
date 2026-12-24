@@ -1,0 +1,883 @@
+"""What a T3 thread looks like: its state from the server's events, and that as lines.
+No terminal and no network here."""
+import json
+import re
+import time
+import unicodedata
+from datetime import datetime
+
+import t3_talk as talk
+
+ACTIVE = ('preparing', 'starting', 'running', 'waiting')
+DONE = ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+COLLECTIONS = {'checkpoint': 'checkpoints', 'run': 'runs', 'turn-item': 'turnItems', 'runtime-request': 'runtimeRequests',
+               'message': 'messages', 'provider-thread': 'providerThreads'}
+
+RESET = '\x1b[0m'
+BOLD = '\x1b[1m'
+ITALIC = '\x1b[3m'
+
+
+def rgb(value, ground=38):
+    return f'\x1b[{ground};2;{value >> 16};{value >> 8 & 255};{value & 255}m'
+
+
+# Catppuccin Mocha, the greys as .claude/rules/screen.md has them
+RULE, FAINT, DIM, TEXT = rgb(0x585b70), rgb(0x7f849c), rgb(0x9399b2), rgb(0xcdd6f4)
+GREEN, RED, YELLOW, BLUE, MAUVE, PEACH, TEAL = map(
+    rgb, (0xa6e3a1, 0xf38ba8, 0xf9e2af, 0x89b4fa, 0xcba6f7, 0xfab387, 0x94e2d5))
+USER_BG = rgb(0x313244, 48)
+# Marks for t3_select, which no terminal sees. Copying gives the source and not the screen, so
+# what drawing changes is said here: not text but decoration, a whole row of it, a row that
+# carries on the one above after what stood between them, and the source of the next cell
+ASIDE, ENDASIDE, SKIP = '\x1b[9003m', '\x1b[9004m', '\x1b[9007m'
+JOIN, SOURCE = '\x1b[9005;%dm', '\x1b[9006;%dm'
+# A click up to the UNLINK copies this kept text
+CLICK, UNLINK = '\x1b[9008;%dm', '\x1b[9002m'
+KEPT, NUMBERS, KEEP = {}, {}, 32_000_000
+CONTROL = re.compile('[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]')
+ANSI = re.compile(r'\x1b\[[0-9;]*m')
+
+
+TABBED = r'\x1b\[9006;\d+m[^\x1b](?:\x1b\[9006;0m[^\x1b])*'
+WORDS = re.compile(TABBED + r'|\x1b\[[0-9;]*m| +|[^ \x1b]+')
+CELLS = re.compile(TABBED + r'|\x1b\[[0-9;]*m|[^\x1b]')
+
+
+def keep(text):
+    """A number for a text. The oldest go when there is too much, never the first two"""
+    if text not in NUMBERS:
+        number = NUMBERS[text] = max(KEPT, default=-1) + 1 if len(KEPT) < 3 else \
+            next(reversed(KEPT)) + 1
+        KEPT[number] = text
+        keep.size += len(text)
+        while keep.size > KEEP and len(KEPT) > 3:
+            old = next(n for n in KEPT if n > 1)
+            keep.size -= len(KEPT[old])
+            del NUMBERS[KEPT.pop(old)]
+    return NUMBERS[text]
+
+
+keep.size = 0
+keep('')
+keep('\t')
+
+
+def source(text):
+    """Drawn text back to what it was drawn from"""
+    return ANSI.sub('', re.sub(r'\x1b\[9006;(\d+)m([^\x1b])',
+                               lambda m: KEPT.get(int(m[1]), m[2]), text))
+
+
+def tabs(text):
+    """Tabs as blanks, which copy as the tabs they were"""
+    if '\t' not in text:
+        return text
+    lines = []
+    for line in text.split('\n'):
+        out, used = '', 0
+        for i, part in enumerate(line.split('\t')):
+            if i:
+                n = 4 - used % 4
+                out += SOURCE % 1 + ' ' + (SOURCE % 0 + ' ') * (n - 1)
+                used += n
+            out += part
+            used += width(part)
+        lines.append(out)
+    return '\n'.join(lines)
+
+
+def flow(text):
+    """All on one line, and copied with the line breaks it has"""
+    return re.sub(r'\s+', lambda m: ' ' if m[0] == ' ' else SOURCE % keep(m[0]) + ' ',
+                  text.strip())
+
+
+def trim(text, limit):
+    """fit(), but its ellipsis copies as all that it hides"""
+    if width(text) <= limit:
+        return text
+    used = 0
+    for m in CELLS.finditer(text):
+        used += width(m[0])
+        if used > limit - 1:
+            break
+    return text[:m.start()] + SOURCE % keep(source(text[m.start():])) + '…' if limit > 0 else ''
+
+
+def chop(text, limit):
+    """Rows cut by width and not by words, for code"""
+    if width(text) <= limit:
+        return [text]
+    rows, row, used = [], '', 0
+    for token in CELLS.findall(text):
+        n = width(token)
+        if used and used + n > limit:
+            rows.append(row)
+            row, used = JOIN % 0, 0
+        row, used = row + token, used + n
+    return rows + [row]
+
+
+def clean(text, raw=False):
+    """Text from a model or a tool: no escape sequence reaches the terminal"""
+    text = str(text if text is not None else '').replace('\r\n', '\n')
+    text = text if raw else text.expandtabs(4)
+    return CONTROL.sub('', re.sub(r'\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|.)', '',
+                                  text))
+
+
+def cell(ch):
+    if ch < '\u0300':
+        return 1
+    if unicodedata.combining(ch) or ch in '\u200b\u200c\u200d\u2060\ufeff' or \
+            '\ufe00' <= ch <= '\ufe0f':
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in 'WF' else 1
+
+
+def width(text):
+    text = ANSI.sub('', text)
+    return len(text) if text.isascii() else sum(map(cell, text))
+
+
+def aside(text):
+    return ASIDE + text + ENDASIDE
+
+
+def fit(text, limit):
+    """Cut plain text to a width, with an ellipsis"""
+    if width(text) <= limit:
+        return text
+    out, used = [], 0
+    for ch in text:
+        used += cell(ch)
+        if used > limit - 1:
+            break
+        out.append(ch)
+    return ''.join(out) + '…' if limit > 0 else ''
+
+
+def clip(line, limit):
+    """A drawn row cut to the screen, its colours kept"""
+    if width(line) <= limit:
+        return line
+    out, used = [], 0
+    for token in re.findall(r'\x1b\[[0-9;]*m|[^\x1b]', line):
+        if token[0] != '\x1b':
+            used += cell(token)
+            if used > limit:
+                break
+        out.append(token)
+    return ''.join(out) + RESET + UNLINK * ('\x1b[900' in line)
+
+
+def wrap(text, limit):
+    """Lines of a text that may hold SGR codes, each closed and reopened"""
+    if '\n' in text:
+        return [row for part in text.split('\n') for row in wrap(part, limit)]
+    limit = max(limit, 4)
+    lines, line, used, style, gap = [], '', 0, '', ''
+    for token in WORDS.findall(text):
+        if token[-1] == 'm' and token[0] == '\x1b' and ANSI.fullmatch(token):
+            line += token
+            style = '' if token == RESET else style + token
+            continue
+        w = width(token)
+        if token[0] == ' ' or token[0] == '\x1b' and token[-1] == ' ':
+            if used + w <= limit:
+                line, used = line + token, used + w
+            else:
+                used, gap = limit, gap + source(token)
+            continue
+        if used and used + w > limit:
+            lines.append(line + (RESET if style else ''))
+            line, used, gap = JOIN % keep(gap) + style, 0, ''
+        if w > limit and token[0] == '\x1b':
+            # A short form keeps all it stands for in its first cell
+            token = ''.join(re.findall(r'\x1b\[9006;\d+m[^\x1b]', token)[:limit])
+            w = width(token)
+        while w > limit:
+            take, n = 0, 0
+            while take < len(token) and n + cell(token[take]) <= limit:
+                n += cell(token[take])
+                take += 1
+            take = max(take, 1)
+            lines.append(line + token[:take] + (RESET if style else ''))
+            token, line = token[take:], JOIN % 0 + style
+            w = width(token)
+        line, used = line + token, used + w
+    lines.append(line + (RESET if style else ''))
+    return lines
+
+
+def cut(text, limit):
+    """Rows to be selected and copied: nothing dropped, and none ends in a blank, which a
+    selection would lose"""
+    rows, text, join = [], ' '.join(text.splitlines()).strip(), ''
+    while width(text) > limit:
+        take = used = 0
+        while used + cell(text[take]) <= limit:
+            used += cell(text[take])
+            take += 1
+        while take > 1 and text[take - 1] == ' ':
+            take -= 1
+        take = max(take, 1)
+        rows.append(join + text[:take])
+        text, join = text[take:], JOIN % 0
+    return rows + [join + text]
+
+
+PATH = r'(?:~|(?<![\w/.:~-]))/[^\s`\'"()\[\]<>|;,]*[^\s`\'"()\[\]<>|;,.:]'
+MARKED = re.compile(r'(`[^`\n]+`|\[(?:[^\]\n]+)\]\([^()\s]+\))')
+
+
+def clickable(text, whole, colour):
+    return f'{CLICK % keep(whole)}{colour}{text}{RESET}{UNLINK}'
+
+
+def by_name(path):
+    """A long path as its last part, which copies as all of it. '' for a short one"""
+    if len(path) < 30 or path.count('/') < 3 or not re.fullmatch(PATH, path):
+        return ''
+    name = path.rstrip('/').rsplit('/', 1)[-1]
+    name = name if '.' in name else '…/' + name
+    return SOURCE % keep(path) + name[0] + ''.join(SOURCE % 0 + ch for ch in name[1:])
+
+
+def inline(text, base='', short=False):
+    """short: long paths by their file name, also outside links"""
+    def styled(on):
+        return lambda m: f'{on}{m[1]}{RESET}{base}'
+
+    def path(m):
+        name = by_name(m[0])
+        return clickable(name, m[0], BLUE) + base if name else m[0]
+    parts = MARKED.split(text)
+    for i, part in enumerate(parts):
+        if i % 2 and part[0] == '`':
+            code = part[1:-1]
+            name = short and by_name(code)
+            parts[i] = clickable(name, code, BLUE) + base if name else f'{PEACH}{code}{RESET}{base}'
+        elif i % 2:
+            label, target = part[1:-1].split('](', 1)
+            label = label.strip('`') or label
+            parts[i] = clickable(by_name(label) or label, target, BLUE) + base
+        else:
+            part = re.sub(r'\*\*(?=\S)(.+?)(?<=\S)\*\*', styled(BOLD), part)
+            part = re.sub(r'(?<![\w*])\*(?=[^\s*])([^*\n]+?)(?<=\S)\*(?![\w*])',
+                          styled(ITALIC), part)
+            parts[i] = re.sub(PATH, path, part) if short else part
+    return base + ''.join(parts) + (RESET if base else '')
+
+
+def markdown(text, limit, previous=None, short=False):
+    # Cache only complete lines of the most recent streaming message. A change
+    # in width, a rewritten prefix or a different message starts a fresh parse.
+    text = clean(text, raw=True).strip('\n')
+    out, fence, start = [], None, 0
+    if previous and previous['width'] == limit and text.startswith(previous['prefix']):
+        start = len(previous['prefix'])
+        out, fence = previous['rows'].copy(), previous['fence']
+    fence_label = previous.get('label', False) if previous and start else False
+    lines = text[start:].split('\n')
+    for i, line in enumerate(lines):
+        if previous is not None and i == len(lines) - 1:
+            previous.update(width=limit, prefix=text[:len(text) - len(line)],
+                            rows=out.copy(), fence=fence, label=fence_label)
+        mark = re.match(r'\s*(```+|~~~+)\s*(\S*)', line)
+        if mark and (fence is None or (mark[1].startswith(fence) and
+                                      not line.lstrip().lstrip(fence[0]).strip())):
+            fence = None if fence else mark[1]
+            if not fence and fence_label:
+                out.append(SKIP + RULE + '╰' + '─' * min(16, limit - 1) + RESET)
+            fence_label = bool(fence and mark[2])
+            if fence_label:
+                out.append(f'{SKIP}{RULE}╭─ {DIM}{fit(mark[2], limit - 3)}{RESET}')
+            continue
+        if fence:
+            # Code keeps its spaces, so it is cut by width and not by words
+            prefix = aside(RULE + '│ ' if fence_label else '  ') + TEAL
+            out += [prefix + row + RESET for row in chop(tabs(line), max(limit - 2, 4))]
+            continue
+        head = re.match(r'(#{1,6})\s+(.*)', line)
+        if head:
+            out += wrap(inline(tabs(head[2]), BOLD + BLUE, short), limit)
+            continue
+        if re.fullmatch(r'\s*([-*_])(\s*\1){2,}\s*', line):
+            out.append(SKIP + RULE + '─' * limit + RESET)
+            continue
+        item = re.match(r'(\s*)([-*+]|\d+[.)]|>)\s+(.*)', line)
+        if item:
+            lead = tabs(item[1]) + (SOURCE % keep(item[2]) + '•' if item[2] in '-*+' else '│' if item[2] == '>' else item[2]) + ' '
+            rows = wrap(inline(tabs(item[3]), DIM if item[2] == '>' else '', short),
+                        limit - width(lead))
+            again = tabs(item[1]) + '│ ' if item[2] == '>' else ' ' * width(lead)
+            first = aside(lead) if item[2] == '>' else lead
+            out += [(first if i == 0 else aside(again)) + row for i, row in enumerate(rows)]
+            continue
+        if '|' in line and line.strip().startswith('|'):
+            out += wrap(tabs(line), limit)
+            continue
+        out += wrap(inline(tabs(line), short=short), limit)
+    return out
+
+
+def epoch(text):
+    try:
+        return datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp()
+    except (AttributeError, ValueError):
+        return 0
+
+
+def fold(name):
+    """cc-roster's fold"""
+    return re.sub(r'\s+', '-', (name or '').strip().lower())
+
+
+def spell(seconds):
+    s = int(max(seconds, 0))
+    return f'{s}s' if s < 60 else f'{s // 60}m{s % 60:02}s' if s < 3600 else \
+        f'{s // 3600}h{s % 3600 // 60:02}m'
+
+
+def age(then):
+    s = int(max(time.time() - then, 0)) if then else 0
+    return '' if not then else 'now' if s < 60 else f'{s // 60}m' if s < 3600 else \
+        f'{s // 3600}h' if s < 86400 else f'{s // 86400}d'
+
+
+class Shell:
+    """Every thread T3 lists"""
+
+    def __init__(self):
+        self.threads, self.projects, self.loaded = {}, {}, False
+
+    def apply(self, value):
+        kind = value.get('kind')
+        if kind == 'snapshot':
+            s = value['snapshot']
+            projects = {p['id']: p for p in s['projects']}
+            # A later one with no threads is only the projects T3 has looked up again, not all
+            if s['threads'] or not self.loaded:
+                self.threads = {t['id']: t for t in s['threads']}
+                self.projects = projects
+            else:
+                self.projects.update(projects)
+            self.loaded = True
+        elif kind == 'thread.updated':
+            if value['location'] == 'active':
+                self.threads[value['thread']['id']] = value['thread']
+            else:
+                self.threads.pop(value['thread']['id'], None)
+        elif kind == 'thread.patched' and value['threadId'] in self.threads:
+            self.threads[value['threadId']].update(value['patch'])
+        elif kind == 'thread.removed' and value['location'] == 'active':
+            self.threads.pop(value['threadId'], None)
+        elif kind == 'project.updated':
+            self.projects[value['project']['id']] = value['project']
+        elif kind == 'project.removed':
+            self.projects.pop(value['projectId'], None)
+
+    def rows(self, words=''):
+        rows = [t for t in self.threads.values() if not t.get('deletedAt')
+                and (t.get('lineage') or {}).get('relationshipToParent') != 'subagent']
+        for word in words.lower().split():
+            word = word.removeprefix('@')
+            rows = [t for t in rows if word in ' '.join((
+                t['title'], fold(t['title']), self.project(t), t['id'], 't3:' + t['id'][-6:],
+                (t.get('modelSelection') or {}).get('model') or '',
+                shell_state(t))).lower()]
+        return sorted(rows, key=lambda t: t.get('updatedAt') or '', reverse=True)
+
+    def project(self, thread):
+        return self.projects.get(thread['projectId'], {}).get('title', '')
+
+    def find(self, want):
+        """Exact id first. A title and a suffix must not identify different threads.
+        `t3:` and `@` are how the screen shows a tail and a name"""
+        if want in self.threads:
+            return self.threads[want]
+        bare = re.sub(r'^(t3:|@)', '', want)
+        if bare in self.threads:
+            return self.threads[bare]
+        hits = [t for t in self.rows() if fold(clean(t['title'])) in (fold(want), fold(bare))
+                or (len(bare) >= 6 and t['id'].endswith(bare))]
+        if len(hits) == 1:
+            return hits[0]
+        raise ValueError(f'no T3 thread "{want}"' if not hits else
+                         f'"{want}" names {len(hits)} threads, use an id: '
+                         + ' '.join(t['id'] for t in hits))
+
+
+def shell_state(thread):
+    if thread.get('pendingRuntimeRequest'):
+        return 'asking'
+    status = thread.get('activityRunStatus') or thread.get('status') or 'idle'
+    return {'failed': 'errored', 'waiting': 'working', 'running': 'working', 'queued': 'working',
+            'preparing': 'working', 'starting': 'working'}.get(status, 'idle')
+
+
+class Thread:
+    """One thread: a snapshot, then whole entities replacing one another by id"""
+
+    def __init__(self, tid):
+        self.id = tid
+        self.thread = {'title': ''}
+        self.inherited = []
+        self.loaded, self.ended = False, None
+        self.sequence = -1
+        self.timeline = None
+        for name in COLLECTIONS.values():
+            setattr(self, name, {})
+
+    def apply(self, value):
+        kind = value.get('kind')
+        if kind == 'snapshot':
+            p = value['projection']
+            self.timeline = None
+            self.thread, self.sequence = p['thread'], value['snapshotSequence']
+            for name in COLLECTIONS.values():
+                setattr(self, name, {x['id']: x for x in p.get(name, [])})
+            # A fork shows its source's history without owning the items
+            self.inherited = [v['item'] for v in p.get('visibleTurnItems', [])
+                              if v.get('sourceThreadId') != self.id]
+            self.loaded, self.ended = True, None
+        elif kind == 'event':
+            if value['sequence'] <= self.sequence:
+                return
+            self.sequence = value['sequence']
+            event = value['event']
+            payload = event.get('payload') or {}
+            kind = event['type'].split('.')[0]
+            if kind in COLLECTIONS and 'id' in payload:
+                if kind == 'run':
+                    self.timeline = None
+                elif kind == 'turn-item' and self.timeline is not None:
+                    # Only replace the tail in place when it cannot move.
+                    old = self.timeline[-1] if self.timeline else {}
+                    if (old is self.turnItems.get(payload['id']) and
+                            old.get('ordinal') == payload.get('ordinal') and
+                            old.get('runId') == payload.get('runId')):
+                        self.timeline[-1] = payload
+                    else:
+                        self.timeline = None
+                getattr(self, COLLECTIONS[kind])[payload['id']] = payload
+            elif kind == 'thread':
+                if event['type'] == 'thread.deleted':
+                    self.ended = 'this thread was deleted'
+                elif payload.get('id', self.id) == self.id:
+                    self.thread = {**self.thread, **payload}
+        elif kind == 'ended':
+            self.ended = value.get('error') or 'T3 ended this thread'
+
+    def ordered(self):
+        return sorted(self.runs.values(), key=lambda r: r['ordinal'])
+
+    def active(self):
+        runs = [r for r in self.ordered() if r['status'] in ACTIVE]
+        return runs[-1] if runs else None
+
+    def compacting(self):
+        """Given to a compaction, a message would end it"""
+        said = self.messages.get((self.active() or {}).get('userMessageId')) or {}
+        return (said.get('text') or '').startswith('/compact')
+
+    def queued(self):
+        runs = [r for r in self.runs.values() if r['status'] == 'queued']
+        return sorted(runs, key=lambda r: r.get('queuePosition') or 0)
+
+    def pending(self):
+        """Open questions and approvals, oldest first, with the item that words each"""
+        asks = [r for r in self.runtimeRequests.values() if r['status'] == 'pending']
+        if not asks:
+            return []
+        items = {i['requestId']: i for i in self.turnItems.values() if i.get('requestId')}
+        return [(r, items.get(r['id'], {})) for r in sorted(asks, key=lambda r: r['createdAt'])]
+
+    def provider(self):
+        """The newest started run's. No event updates activeProviderThreadId, so it only counts
+        while no run says. One cancelled in the queue names a provider it never reached"""
+        started = [r for r in self.runs.values() if r.get('providerThreadId') and
+                   r['status'] not in ('queued', 'rolled_back') and
+                   (r.get('startedAt') or r['status'] in ACTIVE)]
+        newest = max(started, key=lambda r: r['ordinal'], default={})
+        key = newest.get('providerThreadId') or self.thread.get('activeProviderThreadId')
+        return self.providerThreads.get(key) or {}
+
+    def sid(self):
+        return (self.provider().get('nativeThreadRef') or {}).get('nativeId')
+
+    def driver(self):
+        return self.provider().get('driver') or 'claudeAgent'
+
+    def ran(self):
+        return max([epoch(r['completedAt']) for r in self.runs.values() if r.get('completedAt')],
+                   default=0)
+
+    def last_status(self):
+        active = self.active()
+        runs = [r for r in self.ordered() if r['status'] != 'rolled_back']
+        return active['status'] if active else runs[-1]['status'] if runs else 'idle'
+
+    def state(self):
+        if self.pending():
+            return 'asking'
+        if self.active():
+            return 'working'
+        if self.provider().get('pendingBackgroundTasks'):
+            return 'parked'
+        return 'errored' if self.last_status() == 'failed' else 'idle'
+
+    def may_have_written(self, ordinal):
+        """Did this turn edit a file or run a command, T3's own preparation aside?"""
+        runs = {r['id'] for r in self.runs.values() if r['ordinal'] == ordinal}
+        return any(i.get('runId') in runs and
+                   i['type'] in ('file_change', 'command_execution') and
+                   i.get('title') != 'Workspace ready' for i in self.turnItems.values())
+
+    def has_message(self, mid):
+        return mid in self.messages
+
+    def items(self):
+        if self.timeline is not None:
+            return self.timeline
+        gone = {r['id'] for r in self.runs.values() if r['status'] == 'rolled_back'}
+        waiting = {r['id'] for r in self.queued()}
+        own = [i for i in self.turnItems.values()
+               if i.get('runId') not in gone and i.get('runId') not in waiting]
+        self.timeline = self.inherited + sorted(own, key=lambda i: i['ordinal'])
+        return self.timeline
+
+
+def clock(item):
+    a, b = epoch(item.get('startedAt')), epoch(item.get('completedAt'))
+    return f' {spell(b - a)}' if a and b and b - a >= 2 else ''
+
+
+def body(text, limit, expanded, colour=DIM, keep=3, tail=False):
+    """A tool's output under it, cut unless asked for in full"""
+    lines = clean(text, raw=True).rstrip('\n').split('\n') if text else []
+    hidden = 0
+    if not expanded and len(lines) > keep:
+        hidden = len(lines) - keep
+        lines = lines[-keep:] if tail else lines[:keep]
+    out = []
+    for line in lines:
+        line = tabs(line)
+        for row in (wrap(line, limit - 4) if expanded else [trim(line, limit - 4)]):
+            out.append(f'{aside(f"  {RULE}│{RESET} ")}{colour}{row}{RESET}')
+    if hidden:
+        more = f'{"earlier: " if tail else ""}{hidden} more lines, ctrl-o'
+        out.append(f'{SKIP}  {RULE}│{RESET} {FAINT}{fit(more, limit - 4)}{RESET}')
+    return out
+
+
+HIDDEN = ('checkpoint', 'run_interrupt_request')
+TOOLS = {'command_execution': 'Bash', 'file_search': 'Search', 'web_search': 'Web search',
+         'file_change': 'Edit', 'subagent': 'Agent', 'compaction': 'Compacted',
+         'handoff': 'Provider handoff', 'fork': 'Fork', 'thread_created': 'Thread created'}
+
+
+ABOUT = ('description', 'file_path', 'path', 'query', 'pattern', 'url', 'skill')
+
+
+def mcp(item):
+    """(server, tool), or None. Claude has mcp__server__tool and Codex server.tool, and T3's
+    own title for either is the tool alone"""
+    name = item.get('toolName') or ''
+    if name.startswith('mcp__') and name.count('__') > 1:
+        return name[5:].split('__', 1)
+    key = (item.get('toolSource') or {}).get('key') or ''
+    server = key[4:] if key.startswith('mcp:') else ''
+    return [server, name[len(server) + 1:]] if server and name.startswith(server + '.') else None
+
+
+def tool_name(item):
+    if of := mcp(item):
+        return clean(f"{of[0]} - {of[1].replace('_', ' ')}")
+    # T3's title for Read has the path in it, which is said beside the name
+    named = item['type'] == 'dynamic_tool' and item.get('toolName')
+    return clean(TOOLS.get(item['type']) or named or item.get('title') or item.get('toolName')
+                 or item['type'].replace('_', ' '))
+
+
+def arguments(item):
+    """[(name, value as text)] of a tool that takes several"""
+    given = item.get('input') or item.get('arguments')
+    # What Claude asks is on screen already, to be answered
+    if item['type'] in TOOLS or item.get('toolName') == 'AskUserQuestion' or \
+            not isinstance(given, dict):
+        return []
+    if set(given) == {'summary', 'truncated'}:
+        # T3's own cut of a large one. ctrl-o fetches it all
+        return [('', clean(given['summary'], raw=True))]
+    return [(clean(k), clean(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False),
+                             raw=True)) for k, v in given.items()]
+
+
+def tool_words(item):
+    kind = item['type']
+    if kind == 'command_execution':
+        return talk.inside(item.get('input') or '')
+    if kind == 'file_change':
+        return (f"{item['fileName']} +{item.get('additions', 0)} -{item.get('deletions', 0)}")
+    if kind == 'file_search':
+        return item.get('pattern')
+    if kind == 'web_search':
+        return ', '.join(item.get('patterns') or [])
+    given = item.get('input') or item.get('arguments')
+    return (not isinstance(given, dict) and given) or item.get('message') or \
+        item.get('prompt') or ''
+
+
+def told(name, value):
+    return f'{name}: {value}' if name else value
+
+
+def gist(item, given):
+    """A tool's arguments on one line: what it is about where it has one such word, and else
+    all of them, the short ones first and each long one cut"""
+    about = next((v for k in ABOUT for name, v in given if name == k and v), None)
+    if about and not mcp(item):
+        return flow(about)
+    if len(given) == 1:
+        return flow(told(*given[0]))
+    return ', '.join(told(k, trim(flow(v), 40)) for k, v in
+                     sorted(given, key=lambda a: width(a[1]) > 40))
+
+
+def tool_output(item):
+    out = item.get('output', item.get('result', item.get('summary')))
+    if isinstance(out, (dict, list)):
+        out = json.dumps(out, ensure_ascii=False, indent=1)
+    return out
+
+
+def bullet(text, limit, lead, colour, previous=None):
+    rows = markdown(text, limit - 2, previous)
+    first, rest = aside(f'{colour}{lead}{RESET} '), aside('  ')
+    return [(first if i == 0 else rest) + row for i, row in enumerate(rows)]
+
+
+def user_block(text, limit, colour=BLUE):
+    rows = wrap(tabs(clean(text, raw=True)), limit - 4)
+    out = [f'{USER_BG}{colour}{aside("❯ " if i == 0 else "  ")}{TEXT}{r}'
+           f'{aside(" " * (limit - 2 - width(r)))}{RESET}' for i, r in enumerate(rows)]
+    return out
+
+
+def from_agent(message):
+    """T3 records whatever comes through this API as the user's, so for the fleet's own
+    messages only their first words tell"""
+    return message.get('createdBy') not in (None, 'user') or \
+        bool(talk.FROM.match(message.get('text') or ''))
+
+
+def message_out(item):
+    """(to whom, the text) when a command does nothing but send another agent a message"""
+    given = item.get('input')
+    if item['type'] == 'dynamic_tool' and item.get('toolName') == 'SendMessage' and \
+            isinstance(given, dict):
+        to, text = given.get('to') or given.get('recipient'), given.get('message')
+        return (to, text) if to and isinstance(to, str) and text and isinstance(text, str) else None
+    return talk.sent(given) if item['type'] == 'command_execution' else None
+
+
+def result_tells(item):
+    """A message that did not arrive is `completed` like any other, and T3 leaves a finished
+    tool's result out: it has to be fetched. A command says it with its exit code"""
+    return item['type'] == 'dynamic_tool' and item.get('status') == 'completed' and \
+        bool(message_out(item))
+
+
+def agent_name(name, colour, first=''):
+    """first: what to copy before the name instead of its @"""
+    lead = '' if ' ' in name else '@'
+    shown = SOURCE % keep(first + ('' if lead else name[0])) + (lead or name[0]) if first \
+        else lead or name[0]
+    return (f'{CLICK % keep(name)}{BOLD}{colour or TEXT}{shown}{name if lead else name[1:]}'
+            f'{RESET}{UNLINK}')
+
+
+def said(text, limit, expanded, colour=''):
+    rows = [aside('  ') + colour + r + RESET * bool(colour) for r in
+            markdown(text, limit - 2, short=True)] if text.strip() else []
+    if len(rows) > 6 and not expanded:
+        n = len(rows) - 6
+        rows[6:] = [f'{SKIP}  {FAINT}{fit(f"… {n} more line{"s" * (n > 1)}, ctrl-o", limit - 2)}{RESET}']
+    return rows
+
+
+def heard_block(item, limit, expanded, hue, more=''):
+    """No ❯ and no box, which are Jacob's. Copied, it is the text as it came"""
+    who, end, text, note, before = talk.heard(clean(item.get('text'), raw=True))
+    if who:
+        head = agent_name(who, hue(who), before + '[from ')
+    else:
+        head = aside(f'{BOLD}{TEXT}{"T3" if item.get("createdBy") == "system" else "an agent"}{RESET}')
+    if end:
+        head += f'{SOURCE % keep("] ")} {DIM}{end}{RESET}'
+    if item.get('queueLabel'):
+        head += f'{DIM} · {item["queueLabel"]}{RESET}'
+    rows = said(text + ('\n\n' + note if note and expanded else '') + more, limit, expanded)
+    if rows and who:
+        rows[0] = JOIN % keep(': ' if end else '] ') + rows[0]
+    return [clip(f'{aside(f"{MAUVE}←{RESET} ")}{head}', limit)] + rows
+
+
+def heard_line(message, word, limit, hue):
+    who, end, text, *_ = talk.heard(clean(message.get('text'), raw=True))
+    head = agent_name(who, hue(who)) if who else f'{BOLD}an agent{RESET}'
+    label = f'{aside(f"{MAUVE}←{RESET} ")}{head}{DIM}{" " * bool(end)}{end} · {word}{RESET}'
+    words = flow(text)
+    if not words:
+        return clip(label, limit)
+    if width(label) + 16 > limit:
+        label = f'{MAUVE}← {word}{RESET}'
+    room = limit - width(label) - 1
+    hint = ' ctrl-o' if width(words) > room and room >= 12 else ''
+    return clip(f'{label} {trim(words, room - len(hint))}{FAINT}{hint}{RESET}', limit)
+
+
+def sent_block(item, to, limit, hue):
+    name, text = to
+    failed = item.get('status') == 'failed' or item.get('outputIndicatesFailure') or item.get('exitCode')
+    word = {'running': ' sending…', 'pending': ' waiting', 'waiting': ' waiting',
+            'interrupted': ' stopped', 'cancelled': ' stopped'}.get(item.get('status'), '')
+    word = ' failed' if failed else word
+    why = ''
+    if not failed and not word:
+        lost, why = talk.lost(item.get('output'), item['type'] == 'dynamic_tool')
+        word = lost and ' ' + lost
+        failed = bool(lost)
+    head = f'{BOLD}{RED if failed else TEXT}pane {name}{RESET}' if name.isdigit() else \
+        agent_name(name, RED if failed else hue(name))
+    rows = said(text, limit, False)
+    if failed:
+        rows += body(why or tool_output(item), limit, False, RED)
+    return [clip(f'{aside(f"{RED if failed else MAUVE}→{RESET} ")}{head}'
+                 f'{aside((RED if failed else YELLOW) + word + RESET) if word else ""}', limit)] + rows
+
+
+def draw(item, limit, expanded, previous=None, accent=TEXT, hue=lambda name: ''):
+    """Lines for one item. A type this has never heard of still shows, by its name.
+    hue: an agent's colour by its name, '' while it is not known"""
+    kind, status = item['type'], item.get('status')
+    if kind in HIDDEN:
+        return []
+    if kind == 'user_message':
+        extra = len(item.get('attachments') or [])
+        extra = f'\n[{extra} attachment{"s" * (extra > 1)}, see T3]' if extra else ''
+        if from_agent(item):
+            return heard_block(item, limit, expanded, hue, extra)
+        return user_block(item.get('text', '') + extra, limit)
+    if kind == 'assistant_message':
+        if not item.get('text'):
+            return []
+        return bullet(item['text'], limit, '●', accent, previous)
+    if kind == 'reasoning':
+        text = clean(item.get('text')).strip()
+        if not text:
+            return []
+        if expanded:
+            return bullet(text, limit, '✻', FAINT)
+        return [f'{FAINT}{aside("✻ ")}{trim(text.splitlines()[0], limit - 2)}{RESET}']
+    if kind == 'proposed_plan':
+        return [f'{MAUVE}Plan{RESET}'] + [aside('  ') + r for r in markdown(item['markdown'], limit - 2)]
+    if kind == 'todo_list':
+        steps = item.get('steps') or []
+        done = sum(step.get('status') == 'completed' for step in steps)
+        out = [f'{DIM}Plan  {GREEN}{done}{DIM}/{len(steps)}{RESET}']
+        for step in item.get('steps') or []:
+            state = step.get('status', '')
+            mark = '✔' if state == 'completed' else '▸' if 'rogress' in state else '○'
+            text = ' '.join(clean(step.get('step') or step.get('text')
+                                  or step.get('title')).split())
+            colour = FAINT if mark == '✔' else TEXT
+            out.append(f'{colour}{aside(f"  {mark} ")}{trim(text, limit - 4)}{RESET}')
+        return out
+    if kind == 'user_input_request':
+        out = []
+        answers = (item.get('questionAnswer') or {}).get('answers') or {}
+        for q in item.get('questions') or []:
+            answer = answers.get(q['id'])
+            answer = ', '.join(map(str, answer)) if isinstance(answer, list) else answer
+            said = (f'{GREEN}{clean(answer)}' if answer is not None else f'{YELLOW}waiting'
+                    if status in ('waiting', 'pending', 'running') else f'{FAINT}{status}')
+            out += [aside(f'{YELLOW}?{RESET} ' if i == 0 else '  ') + r for i, r in
+                    enumerate(wrap(tabs(clean(q['question'], raw=True)), limit - 2))] + [f'{aside("  ")}{said}{RESET}']
+        return out
+    if kind == 'approval_request':
+        words = clean(item.get('prompt') or item.get('reason') or item.get('requestKind'), raw=True)
+        if expanded:
+            return [aside(f'{YELLOW}! {RESET}' if i == 0 else '  ') + row for i, row in
+                    enumerate(wrap(tabs(words), limit - 2))] + [f'{SKIP}  {DIM}{status}{RESET}']
+        return [f'{YELLOW}{aside("! Permission: ")}{trim(flow(words), limit - 24)}'
+                f'{aside(f" {DIM}{status}")}{RESET}']
+    if kind == 'run_interrupt_result':
+        return [f'{PEACH}■ Stopped{RESET}']
+    if kind == 'error':
+        words = clean((item.get('failure') or {}).get('message') or 'failed')
+        return [f'{RED}{aside("✗ " if i == 0 else "  ")}{r}{RESET}' for i, r in
+                enumerate(wrap(words, limit - 2))]
+    if kind == 'system_notice':
+        colour = {'error': RED, 'warning': YELLOW}.get(item.get('level'), DIM)
+        rows = [r for line in clean(item['message']).strip().split('\n')
+                for r in wrap(line, limit - 2)]
+        rows = rows if expanded or len(rows) <= 4 else rows[:3] + [SKIP + '… ctrl-o']
+        return [f'{colour}{aside("ℹ " if i == 0 else "  ")}{r}{RESET}' for i, r in enumerate(rows)]
+    to = not expanded and message_out(item)
+    if to:
+        return sent_block(item, to, limit, hue)
+    title = item.get('title')
+    # The question itself is an item of its own
+    if title in ('Workspace ready', 'AskUserQuestion') and status != 'failed':
+        return []
+    name = trim(tool_name(item), max(limit // 2, 8))
+    given = arguments(item)
+    words = '\n'.join(told(*a) for a in given) or clean(tool_words(item), raw=True).strip()
+    room = limit - width(name) - 10
+    line = gist(item, given) if given else flow(words)
+    about = ' '.join(clean(item.get('description')).split()) if kind == 'command_execution' else ''
+    about = '' if about == ' '.join(words.split()) else about
+    whole = expanded and bool(words) and bool(about or '\n' in words or width(words) > room)
+    failed = status in ('failed',) or item.get('outputIndicatesFailure') or item.get('exitCode')
+    running = status in ('running', 'pending', 'waiting')
+    mark, colour = ('✗', RED) if failed else ('◌', YELLOW) if running else \
+        ('■', PEACH) if status in ('interrupted', 'cancelled') else ('●', GREEN)
+    lead = aside(f'{colour}{mark}{RESET} ')
+    # The agent's own words for a command, and never without the command: they may not be true
+    own_row = bool(about) and not expanded and (failed or running)
+    if about and not own_row and not expanded:
+        about = trim(about, max(room - 2 - width(line), room * 3 // 5))
+        line = f'{about}{FAINT}  {trim(line, room - 2 - width(about))}'
+    elif about:
+        command, line = line, about
+    # The name is ours. A copied command has to run as it is
+    label = f'{BOLD}{name}{RESET} '
+    out = [f'{SKIP * whole}{lead}{aside(label) if words else label}'
+           f'{DIM}{trim(line, room)}'
+           f'{aside(FAINT + clock(item))}{RESET}']
+    if kind == 'file_change' and limit >= 38:
+        plus = clean(item.get('additions', 0))
+        minus = clean(item.get('deletions', 0))
+        name = trim(clean(item.get('fileName')), limit - 12 - width(plus + minus))
+        out = [f'{lead}{aside(f"{BOLD}Edit{RESET} ")}{name}'
+               + aside(f'  {GREEN}+{plus}{RESET} {RED}-{minus}{RESET}')]
+    if whole:
+        out += body(words, limit, True)
+    if own_row:
+        out.append(f'{aside(f"  {RULE}│{RESET} ")}{TEXT}{trim(command, limit - 4)}{RESET}')
+    diff = item.get('diffStr')
+    if diff and expanded:
+        for line in clean(diff, raw=True).splitlines():
+            tone = GREEN if line[:1] == '+' else RED if line[:1] == '-' else DIM
+            out.append(f'{aside(f"  {RULE}│{RESET} ")}{tone}{trim(tabs(line), limit - 4)}{RESET}')
+    elif not expanded and not failed and not running:
+        pass  # done, and one line is enough
+    elif item.get('outputOmitted'):
+        out.append(f'{SKIP}  {RULE}│{RESET} {FAINT}output, ctrl-o{RESET}')
+    else:
+        out += body(tool_output(item), limit, expanded, RED if failed else DIM, tail=running)
+    return out

@@ -14,8 +14,7 @@ local act = {
 	SwitchToWorkspace = function(t) return { switch = t.name } end,
 }
 local closed_ws = { list = function() return {} end }
-local function ws_mru_read() return {} end
-local function ws_touch() end
+local ws_touch
 local function workspace_dirs() return {} end
 local function read_git_snapshot() return {} end
 local function ws_git_refresh() end
@@ -24,6 +23,7 @@ local function fleet_jump(_, _, id)
 	focus.id, focus.tab, focus.ws = id, true, "detached"
 end
 local wezterm = {
+	home_dir = home,
 	mux = { all_windows = function() return windows end, get_pane = function(id) return panes[id] end },
 	action_callback = function(f) return f end,
 	format = function(items)
@@ -34,6 +34,10 @@ local wezterm = {
 		return s:gsub("⠀", " ")
 	end,
 }
+-- Keep the planted digest rows for the whole test, even on a slow WSL share.
+-- Crossing a second would reload the original rows over the simulated events.
+local now = os.time()
+local os = setmetatable({ time = function() return now end }, { __index = os })
 -- INSERT
 local function add(ws, ...)
 	local tabs = {}
@@ -54,10 +58,18 @@ local function add(ws, ...)
 		end
 	end
 end
-local window = { active_workspace = function() return "home" end,
-	perform_action = function(_, sel)
-		if sel.switch then focus.ws, focus.switched = sel.switch, true else events = sel end
-	end }
+-- The client workspace can lag the window that has focus on Windows.
+local function gui_window(name)
+	local mux = { get_workspace = function() return name end }
+	return {
+		active_workspace = function() return "default" end,
+		mux_window = function() return mux end,
+	}
+end
+local window = gui_window("home")
+window.perform_action = function(_, sel)
+	if sel.switch then focus.ws, focus.switched = sel.switch, true else events = sel end
+end
 local function pick(name, count, text, colour)
 	focus = { switched = false }
 	workspace_picker(window, {})
@@ -68,7 +80,7 @@ local function pick(name, count, text, colour)
 			assert(s:find(count, 1, true) and s:find(text, 1, true) and s:find(colour, 1, true), s)
 			events.action(window, {}, name)
 			assert(not focus.id and not focus.tab, "picker forced tab or pane focus " .. s)
-			if name == window:active_workspace() then
+			if name == window:mux_window():get_workspace() then
 				assert(not focus.ws, "left current window " .. s)
 			else
 				assert(focus.ws == name and focus.switched == (name == "detached"), "navigation " .. s)
@@ -84,6 +96,26 @@ add("__cc_spawn_aB12cD34e5", {[27]="sh"})
 add("batch", {[22]="bash"})
 add("managed", {[11]="✳ stale Claude title"})
 add("claude", {[12]="✳ Green"})
+-- Switch twice before a status tick can record either arrival.
+add("home")
+add("default")
+ws_touch("batch")
+workspace_picker(window, {})
+events.action(window, {}, "old")
+local other = gui_window("old")
+other.perform_action = window.perform_action
+workspace_picker(other, {})
+assert(events.choices[1].id == "home", "expected home first, got " .. events.choices[1].id)
+-- A delayed focus update from another window lands with the selector open.
+ws_touch("batch")
+events.action(other, {}, "home")
+workspace_picker(window, {})
+assert(events.choices[1].id == "old",
+	"expected old first on return, got " .. events.choices[1].id)
+assert(events.choices[#events.choices].id == "home", "current workspace must be last")
+-- A stale client name must not make the real default window unreachable.
+events.action(window, {}, "default")
+assert(focus.ws == "default", "ignored switch to the client workspace")
 pick("old", "1 chat ", "Codex · Analysis", "[unknown]?1")
 pick("batch", "1 chat ", "Codex exec · nightly", "[working]◐1")
 pick("managed", "1 chat ", "Codex · Check split focus  @blue", "[tint-")
@@ -94,7 +126,6 @@ pick("claude", "1 chat ", "Green", "[fresh]✓1")
 -- The same Codex hook writes the live record and the pane state. The
 -- background digest can lag a whole prompt, permission and completion.
 local reg = digest.rows["11"]
-local now = os.time()
 local function edge(state, at, sid)
 	local f = assert(io.open(pane_state_dir .. "/11", "w"))
 	f:write(state .. "\t" .. at .. "\t\t" .. (sid or reg.sid) .. "\n")

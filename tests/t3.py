@@ -2,6 +2,7 @@
 import json
 import os
 import socket
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -60,6 +61,9 @@ class T3(unittest.TestCase):
             d.mkdir(parents=True)
         for name in ('cc-t3', 'cc-account'):
             (self.bin/name).symlink_to(REPO/'bin'/name)
+        # Linux may have sqlite3 in ~/bin, outside the isolated HOME.
+        if shutil.which('sqlite3'):
+            (self.bin/'sqlite3').symlink_to(Path(shutil.which('sqlite3')).resolve())
         self.script('t3', FAKE_T3)
         self.script('cc-spawn', FAKE_SPAWN)
         self.script('wzcli', '#!/bin/bash\necho "[]"\n')
@@ -353,13 +357,98 @@ class T3(unittest.TestCase):
         self.t3_says('', rc=1, err='noise\nThe thread is locked.\n')
         self.assertIn('The thread is locked.', self.run_t3('send', 'a', 'x', '--wait', rc=1))
 
+    def chat_fixture(self):
+        self.thread(1, 'My Thread')
+        self.script('t3', f'''#!{sys.executable}
+import json, os, pathlib, sys
+h = pathlib.Path(os.environ['HOME'])
+p = h / 'server.json'
+messages = json.loads(p.read_text()) if p.exists() else []
+assert sys.argv[1] == 'thread' and sys.argv[3] == 'mcp:1'
+if sys.argv[2] == 'show':
+    print(json.dumps(dict(messages=messages)))
+else:
+    assert sys.argv[2:] == ['send','mcp:1','-','--wait','--json']
+    text = sys.stdin.read()
+    messages.extend([dict(role='user', text=text), dict(role='assistant', text='Echo '+text)])
+    p.write_text(json.dumps(messages))
+    if text == 'disconnect':
+        sys.exit(1)
+    print(json.dumps(dict(status="completed", reply="Echo "+text)))
+''')
+        return self.home/'server.json'
+
+    def test_chat_keeps_both_sides_in_t3(self):
+        p = self.chat_fixture()
+        body = '--force $(exit 1)\nsecond line'
+        out = self.run_t3('chat', sid(1), stdin=f'Hey\n/multi\n{body}\n/send\n/quit\n')
+        self.assertIn('Claude> Echo Hey', out)
+        self.assertEqual([m['text'] for m in json.loads(p.read_text())],
+                         ['Hey', 'Echo Hey', body, 'Echo '+body])
+        out = self.run_t3('chat', 'my-thread', stdin='/history\n/quit\n')
+        self.assertIn('You> Hey\nClaude> Echo Hey', out)
+        self.assertEqual(len(json.loads(p.read_text())), 4)
+
+    def test_chat_never_replays_uncertain_sends_or_partial_blocks(self):
+        p = self.chat_fixture()
+        out = self.run_t3('chat', sid(1), stdin='disconnect\n/history\n/multi\nunfinished')
+        self.assertIn('You> disconnect', out)
+        self.assertEqual(len(json.loads(p.read_text())), 2)
+
+    def test_chat_never_overlaps_a_native_writer(self):
+        p = self.chat_fixture()
+        self.register(1, 'cli')
+        self.run_t3('chat', sid(1), stdin='Hey\n', rc=3)
+        self.assertFalse(p.exists())
+
+    def test_chat_stops_on_invalid_history(self):
+        self.thread(1, 'a')
+        self.script('t3', '#!/bin/bash\necho "$2" >> "$HOME/calls"\necho bad-json\n')
+        self.assertIn('history', self.run_t3('chat', 'a', stdin='Hey\n', rc=1))
+        self.assertEqual((self.home/'calls').read_text(), 'show\n')
+
+    def test_chat_respects_holds_and_control_characters(self):
+        p = self.chat_fixture()
+        p.write_text(json.dumps([dict(role='assistant', text='hi\x1b]2;title\x07')]))
+        out = self.run_t3('chat', sid(1), stdin='/quit\n')
+        self.assertNotIn('\x1b', out)
+        self.assertNotIn('\x07', out)
+        hold = self.home/'.claude/fleet/hold'/sid(1)
+        hold.parent.mkdir(parents=True)
+        hold.touch()
+        self.run_t3('chat', sid(1), '--force', stdin='Hey\n', rc=1)
+        self.assertEqual(len(json.loads(p.read_text())), 1)
+
     # open
 
-    def test_open(self):
+    def test_open_defaults_to_native(self):
+        self.real_spawn(age=60)
+        self.assertEqual(self.run_t3('open', 'a', '--workspace', 'w'), '77\n')
+        cmd = (self.home/'wz.args').read_text()
+        self.assertIn('claude --', cmd)
+        self.assertIn('--resume ' + sid(1), cmd)
+        self.assertNotIn('cc-t3 chat', cmd)
+
+    def test_open_synced(self):
+        self.real_spawn(age=60)
+        self.assertEqual(self.run_t3('open', 'a', '--synced', '--workspace', 'w'), '77\n')
+        cmd = (self.home/'wz.args').read_text()
+        self.assertIn('cc-t3-ui mcp:1', cmd)
+        self.assertNotIn('claude --', cmd)
+        self.assertNotIn('--resume', cmd)
+
+    def test_open_synced_any_provider_cold_or_busy(self):
+        self.thread(1, 'Codex one', driver='codex', age=9000)
+        self.thread(2, 'Busy', 'running')
+        for name, thread in (('codex-one', 'mcp:1'), ('busy', 'mcp:2')):
+            self.run_t3('open', name, '--synced', '--tab')
+            self.assertEqual(self.sent('spawn'), ['--t3-ui', thread, '--cwd', str(self.repo), '--tab'])
+
+    def test_open_native(self):
         self.thread(1, 'My Thread', instance='mine', worktree=str(self.repo))
         (self.home/'registry.next').write_text(json.dumps(
             {'pid': os.getpid(), 'sessionId': sid(1), 'entrypoint': 'cli'}))
-        self.assertEqual(self.run_t3('open', 'my-thread', '--workspace', 'w', '--tab'), '77\n')
+        self.assertEqual(self.run_t3('open', 'my-thread', '--native', '--workspace', 'w', '--tab'), '77\n')
         self.assertEqual(self.sent('spawn'), [
             '--resume', sid(1), '--cache-checked', '--cwd', str(self.repo), '--workspace', 'w', '--tab',
             '--account', 'home', '--name', 'my-thread'])

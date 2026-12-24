@@ -35,6 +35,58 @@ class Loop(unittest.TestCase):
     def wakes(self):
         return self.f.log().count('Continue the authorised coordinator queue')
 
+    def test_brief_ledger(self):
+        f = self.f
+        state = read(self.path)
+        state['updates'] = ['Old update ' * 600, 'Last recorded pause']
+        state['decisions'] = {'scope': 'Confirm ownership?'}
+        state['steps'] = {'build': dict(state='blocked', text='Await approval')}
+        def task(status):
+            return dict(state=status, owner='worker', work='Inspect fixture',
+                        history=['Old reply ' * 500])
+        state['tasks'] = {f'task-{i}': task('progress') for i in range(600)}
+        state['tasks']['check'] = task('uncertain')
+        state['tasks']['closed'] = task('verified')
+        put(self.path, state)
+        before = self.path.read_bytes()
+
+        def prompt():
+            reply = json.loads(f.hook('UserPromptSubmit', prompt='Status?'))
+            return reply['hookSpecificOutput']['additionalContext']
+
+        baseline = prompt()
+        self.assertNotIn('Confirm ownership?', baseline)
+        put(f.record, dict(read(f.record), guidance='short'))
+        short = prompt()
+        self.assertIn('Confirm ownership?', short)
+        self.assertIn('Last recorded pause', short)
+        self.assertIn('Await approval', short)
+        self.assertIn('check', short)
+        self.assertNotIn('Old reply', short)
+        self.assertLessEqual(len(short), len(baseline))
+        brief = self.coord('status', '--brief')
+        self.assertIn(brief.strip(), short)
+        self.assertIn('progress (600)', brief)
+        self.assertIn('task-599 (worker)', brief)
+        self.assertIn('uncertain (1) check (worker)', brief)
+        self.assertIn('Updates (2) Last recorded pause [1 omitted]', brief)
+        self.assertIn('uncertain', brief)
+        self.assertIn('omitted', brief)
+        self.assertIn('cc-codex coord status', brief)
+        self.assertLessEqual(len(brief), 5000)
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertFalse(f.log())
+
+    def test_brief_never_splits_a_decision(self):
+        state = read(self.path)
+        state['decisions'] = {'large': 'Stop ' * 500, 'latest': 'Which scope?'}
+        state['tasks'] = {'orphan': dict(state='unexpected', owner='worker')}
+        put(self.path, state)
+        brief = self.coord('status', '--brief')
+        self.assertIn('Decisions pending (2) [latest] Which scope? [1 omitted]', brief)
+        self.assertNotIn('Stop ', brief)
+        self.assertIn('Unknown state (1) orphan (worker)', brief)
+
     def test_new_resolves_before_reservation(self):
         f = self.f
         self.coord('plan', 'audit', 'worker', 'inspect fixture')
@@ -130,8 +182,12 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.wakes(),2)
         f.hook('UserPromptSubmit',prompt='resuming')
         f.hook('Stop',last_assistant_message='waiting')
-        watcher = subprocess.Popen(['cc-codex','coord','watch','--wake','--interval','2'],
-            cwd=f.home,env={**f.env,'WEZTERM_PANE':'13'},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        report = f.home/'watch.log'
+        with report.open('w') as stream:
+            watcher = subprocess.Popen(
+                ['cc-codex', 'coord', 'watch', '--wake', '--interval', '2'],
+                cwd=f.home, env={**f.env, 'WEZTERM_PANE': '13'},
+                stdout=stream, stderr=subprocess.STDOUT)
         try:
             path = next((f.cc/'sessions').glob('*.json'))
             with (f.cc/'projects/test'/(f.claude+'.jsonl')).open('a') as out:
@@ -139,12 +195,15 @@ class Loop(unittest.TestCase):
                     dict(type='text',text='Inspect the test report') ])))+'\n')
             put(path, {**read(path),'statusUpdatedAt':self.task()['since'] + 1})
             for _ in range(100):
-                if self.wakes() == 3 and read(self.path)['wake']['state'] == 'sent':
+                # The watcher saves the ledger before flushing its report.
+                if (self.wakes() == 3 and read(self.path)['wake']['state'] == 'sent'
+                        and 'idle with fresh activity' in report.read_text()):
                     break
                 time.sleep(.1)
         finally:
             watcher.terminate()
-            output = watcher.communicate(timeout=5)[0]
+            watcher.wait(timeout=5)
+        output = report.read_text()
         self.assertEqual(self.wakes(),3,output)
         self.assertIn('idle with fresh activity', output)
         self.assertIn('Inspect the test report',self.coord('collect','audit','done'))

@@ -274,7 +274,7 @@ esac
         self.write(opens='echo "cc-t3: T3 is mid-turn on chatty" >&2; exit 4')
         self.drive([('T3 · chatty', b'G'), ('T3 thread, enter opens it', b'm'),
                     ('no pane to move', b'\r'), ('T3 is mid-turn on chatty', b'q')])
-        self.assertIn('open mcp:chatty --new-tab', (self.home/'calls').read_text())
+        self.assertIn('open mcp:chatty --synced --new-tab', (self.home/'calls').read_text())
         self.assertFalse((self.home/'actions').exists())
 
     def test_enter_opens_and_jumps(self):
@@ -283,7 +283,7 @@ esac
         self.write()
         self.drive([('T3 · second', b'G'), ('second · ', b'\r'), ('opening second', b''),
                     ('enter jump', b'')])
-        self.assertIn('open mcp:second --new-tab', (self.home/'calls').read_text())
+        self.assertIn('open mcp:second --synced --new-tab', (self.home/'calls').read_text())
         self.assertEqual((self.home/'actions').read_text(), 'activate-pane --pane-id 9\n')
 
 

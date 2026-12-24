@@ -75,6 +75,33 @@ class Send(unittest.TestCase):
         self.assertEqual(self.f.log().count('send-text'), 1)
         self.assertIn('not sent', err)
 
+    def test_idle_paste_uses_visible_rows_only(self):
+        f = self.f
+        mux = f.bin/'wzcli'
+        self.assertFalse(mux.is_symlink())
+        # The cursor is on row zero. An old empty prompt must never mask a draft.
+        put(mux, mux.read_text().replace('get-text) ', '''get-text)
+          [[ "$*" == *"--start-line 0 --end-line 39"* ]] || cat "$HOME/history"
+          ''', 1))
+        for old, current, allowed in [('❯ ', '❯ draft', False), ('output', '❯ ', True)]:
+            put(f.home/'history', old + '\n\n')
+            put(f.home/'composer', current + '\n')
+            proc = self.send('--idle', '--paste', 'green', 'hello')
+            out, err = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode == 0, allowed, err)
+            self.assertEqual(f.log().count('send-text'), int(allowed))
+
+    def test_idle_paste_requires_visible_cursor(self):
+        panes = self.f.home/'panes'
+        items = json.loads(panes.read_text())
+        for size in ({}, {'rows': 0}):
+            put(panes, [dict(item, size=size) for item in items])
+            proc = self.send('--idle', '--paste', 'green', 'hello')
+            _, err = proc.communicate(timeout=15)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('prompt not visible', err)
+            self.assertNotIn('send-text', self.f.log())
+
     def test_busy_receiver_queues_without_waiting(self):
         self.f.hook('UserPromptSubmit', prompt='working')
         start = time.monotonic()
@@ -137,6 +164,23 @@ class Send(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, err)
             self.assertIn('confirmed by Claude', out)
 
+    def test_a_name_typed_by_the_sender_is_not_there_twice(self):
+        for typed in ('[from blue] ', '[from blue] [from blue] '):
+            count = self.enters()
+            proc = self.send('green', typed + 'hello [from blue] there')
+            self.await_enter(count + 1)
+            proc.communicate(timeout=15)
+        self.assertEqual(self.f.log().count('[from blue] hello [from blue] there'), 2)
+        self.assertNotIn('[from blue] [from blue]', self.f.log())
+
+    def test_a_claim_to_be_another_agent_stays_in_sight(self):
+        for other in ('green', 'nobody'):
+            count = self.enters()
+            proc = self.send('green', f'[from {other}] hello')
+            self.await_enter(count + 1)
+            proc.communicate(timeout=15)
+            self.assertIn(f'[from blue] [from {other}] hello', self.f.log())
+
     def test_queue_is_distinct_from_read(self):
         f = self.f
         proc = self.send('--receipt', '--timeout', '3', 'green', 'check', wait='0')
@@ -150,6 +194,79 @@ class Send(unittest.TestCase):
         self.assertIn('not yet read', out)
         self.assertNotIn('confirmed', out)
         self.assertEqual(self.enters(), 1)
+
+    def test_a_long_paste_is_stored_wrapped_and_still_a_receipt(self):
+        f = self.f
+        text = '[from blue] first\nsecond'
+        wrapped = f'<pasted_content id="9bab">\n{text}\n</pasted_content id="9bab">'
+        for row, said in (
+                (dict(type='queue-operation', operation='enqueue', content=wrapped), 'not yet read'),
+                (dict(type='user', message=dict(content=f'\n\n{wrapped}\n')), 'confirmed'),
+                (dict(type='user', message=dict(content=f'his words {wrapped}')), 'confirmed'),
+                (dict(type='user', message=dict(content=wrapped.replace('second', 'other'))), None)):
+            count = self.enters()
+            proc = self.send('--receipt', 'green', 'first\nsecond')
+            self.await_enter(count + 1)
+            with (f.cc/'projects/test'/(f.claude+'.jsonl')).open('a') as stream:
+                print(json.dumps(dict(row, sessionId=f.claude)), file=stream)
+            out, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode == 0, bool(said), err)
+            self.assertIn(said or 'no receipt', out + err)
+
+    def test_never_into_a_half_written_prompt(self):
+        f = self.f
+        f.env['WZ_BOX_WAIT'] = '1'
+        put(f.home/'composer', '❯ how does t3cod\n')
+        for flags in ((), ('--receipt',), ('--paste',)):
+            out, err = self.send(*flags, 'green', 'hello').communicate(timeout=15)
+            self.assertIn('nothing sent: the prompt of green is not empty', err)
+        self.assertNotIn('send-text', f.log())
+        # Sent as soon as he has sent his
+        f.env['WZ_BOX_WAIT'] = '15'
+        proc = self.send('green', 'hello')
+        time.sleep(1.5)
+        self.assertNotIn('send-text', f.log())
+        put(f.home/'composer', '❯ \n')
+        self.await_enter()
+        out, err = proc.communicate(timeout=15)
+        self.assertIn('its prompt is empty again', out)
+        # Another Enter would send what he types next
+        self.assertEqual(self.enters(), 1)
+
+    def test_a_terminal_command_killed_under_load(self):
+        """Killed before or after its keys went in. Each goes in once"""
+        f = self.f
+        mux = f.bin/'wzcli'
+        plain = mux.read_text()
+        for step, landed in ((s, l) for s in ('paste', 'enter') for l in (False, True)):
+            with self.subTest(step=step, landed=landed):
+                for name in ('actions', 'composer', 'killed'):
+                    (f.home/name).unlink(missing_ok=True)
+                put(mux, plain.replace('#!/bin/bash\n', f'''#!/bin/bash
+if [[ $1 == send-text ]]; then
+    [[ $4 == --no-paste ]] && step=enter || step=paste
+    if [[ $step == {step} && ! -f $HOME/killed ]]; then
+        touch "$HOME/killed"; {'die=1' if landed else 'exit 124'}
+    fi
+    echo "$@" >>"$HOME/actions"
+    [[ $step == enter ]] && echo '❯ ' >"$HOME/composer" || echo '❯ [from blue] hello' >"$HOME/composer"
+    exit ${{die:+124}}
+fi
+''', 1))
+                out, err = self.send('green', 'hello').communicate(timeout=15)
+                self.assertIn('submitted to green', out, err)
+                self.assertEqual((self.enters(), f.log().count('send-text')), (1, 2))
+
+    def test_no_enter_into_a_dialog_that_just_opened(self):
+        f = self.f
+        reg = next((f.cc/'sessions').glob('*.json'))
+        put(f.home/'waiting', {**json.loads(reg.read_text()), 'status': 'waiting'})
+        mux = f.bin/'wzcli'
+        put(mux, mux.read_text().replace(
+            '#!/bin/bash\n', f'#!/bin/bash\n[[ $1 != send-text ]] || cp "$HOME/waiting" {reg}\n', 1))
+        out, err = self.send('green', 'hello').communicate(timeout=15)
+        self.assertIn('a dialog opened', err)
+        self.assertEqual(self.enters(), 0)
 
     def test_no_receipt_for_other_enqueue_or_wrong_thread(self):
         f = self.f
@@ -166,6 +283,21 @@ class Send(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn('no receipt', err)
         self.assertEqual(self.enters(), 1)
+
+    def test_capped_claude_receipt_keeps_composer_empty(self):
+        f = self.f
+        now = int(time.time())
+        put(f.cc/'accounts', 'personal ~/.claude - *\n')
+        put(f.cc/'account-limits', 'personal * 5h 100\n')
+        cache = f.cc/'cache/rate-limits'
+        put(cache, f'{now}\t100\t{now+600}\t36\t{now+700}\t-\n')
+        proc = self.send('--receipt', 'green', 'scheduled reminder')
+        out, err = proc.communicate(timeout=5)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('usage cap', err)
+        self.assertFalse(f.log())
+        put(cache, f'{now}\t100\t{now-1}\t36\t{now+700}\t-\n')
+        self.test_claude_confirmed_prompt_and_busy_attachment()
 
     def test_refusal_before_paste(self):
         self.f.hook('PermissionRequest', tool_name='Bash')

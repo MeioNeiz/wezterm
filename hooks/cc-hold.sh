@@ -154,7 +154,8 @@ prompt() {
 	sid=$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null)
 	# A scheduled prompt must not restart a reserved or transferred source.
 	if [[ $sid =~ $UUID && -f $HOME/.codex/fleet/transfers/$sid ]]; then
-		echo "Fleet handover recorded. Check cc-codex status and continue only in the accepted receiver." >&2
+		"$HOME/.claude/bin/cc-codex" transfer-reason "$sid" </dev/null >&2 2>/dev/null ||
+			echo "Source frozen. Check cc-codex status before continuing." >&2
 		exit 2
 	fi
 	held_sids || exit 0

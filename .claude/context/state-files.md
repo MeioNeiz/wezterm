@@ -16,7 +16,9 @@ machine, the repo's `account-limits` linked by setup.sh (a real file is moved as
 **`account-limits`** `<name|*> <folder|*> <5h|7d> <stop> [warn]`, stop a percentage or one
 a calendar day of the window (`11,23,47,65,90`); `<name|*> <folder|*> unlock <Mon..Sun>
 <HH:MM> [stop]` lifts the 7d ones there from then to the weekly reset, but for its own stop; 5h caps hold. `<name|*> <folder|*> fallback <account>` moves a session there
-at a cap. **`cache/limits/<acct>-<win>-<reset>-<level>`** marks a toast sent, once a
+at a cap. `<account> <folder> no-spawn` blocks cc-spawn native Claude launches
+there, including resumes and replacements. Running sessions keep their caps.
+**`cache/limits/<acct>-<win>-<reset>-<level>`** marks a toast sent, once a
 window; **`cache/limits/moving-<sid>`** a fallback switch started, honoured 15 min; both
 pruned after 8 days.
 
@@ -45,6 +47,14 @@ pruned after 8 days.
   **rewritten on every state event**: a second Claude started inside a pane runs its own
   SessionStart, takes the map and exits, leaving the resident session with no address
   (`wz last <name>` fails, cc-roster shows pane `-`). Each turn takes it back
+- **`fleet/t3-panes/<pane>.json`** the T3 thread a pane shows, by cc-t3-ui
+  (`fleet/t3_link.py`): thread, sid, driver, name, cwd, state, seen, and the UI's pid, start,
+  opened, at. Not in `wezterm-sessions`, whose readers resume natively. Rewritten every 20s,
+  counts only while that process runs in a terminal, removed on leaving. `cc-codex registry`
+  adds these rows, so cc-roster has them; `join()` there says whose state counts: the registry
+  while T3 has a live Claude, else the link, `unknown` once it is over 75s old or T3 is lost
+- **`fleet/t3-threads/<sid>.json`** thread, driver, name, cwd of each session cc-t3-ui has
+  shown, kept: `cc-spawn --resume` refuses those
 - **`~/.claude/wezterm-state/<pane>`** `state\tepoch\tdetail\tsid`, from five hooks:
   - `working` UserPromptSubmit; `done` and `parked` Stop, parked when a `background_tasks`
     entry is still running, or detail `cron` when `session_crons` has an entry (a /loop
@@ -109,10 +119,21 @@ pruned after 8 days.
   its figures changed since its own last render (a new response), else at most every 5s
   refreshes the epoch only if it agrees with the file: an idle pane re-renders its last
   response's, maybe another login's. Never merge on "later reset wins": another account's
-  window can reset later and sticks. One other writer: `cc-limits.sh failed`, when a turn
+  window can reset later and sticks. Two other writers. `cc-limits.sh failed`, when a turn
   dies on the usage limit, writes that window as 100 with the server's reset
   (`rate_limit_info.resetsAt`), the rest kept. A statusLine overwrites it only with a
-  newer response's figures, as it does any other.
+  newer response's figures, as it does any other. `fleet/t3_limits.py` for T3's Claude
+  agents, which have no statusLine: from the `rate_limit_event`s in T3's
+  `userdata/logs/provider/events.*.log`, account by provider instance, epoch the event's
+  own. Newest wins, not highest; a later reply only renews figures it agrees with. Run by
+  `acct_t3_limits` (cc-account): cc-limits.sh in a T3 agent, `cc-roster --digest`,
+  `cc-account limits`, cc-pace
+- **`cache/t3-limits`** epoch of that reading, then JSON: how far into each log (by inode)
+  and each T3 session's last figures. No message text. Lock: `t3-limits.lock`
+- **`cache/limits/blind-<acct>`** `first last told since file`, by cc-limits.sh `tool` in a
+  T3 agent whose account's file is over 10 min old after a reading: T3 gives no figure.
+  Told (one toast a window, `limits/<acct>-5h-<reset>-blind`) from 60s on. True only while
+  `file`'s epoch is still `since`. Stops nothing. Readers: cc-board, cc-account limits
   Right status: `5h N% HH:MM`, hidden once 10 minutes old or past its reset; `▲ out
   <when>` once a window is 10 points ahead of an even burn (not in its first tenth) or,
   from 75%, on any burn that runs out before the reset; red when that is under a quarter
@@ -124,7 +145,8 @@ pruned after 8 days.
   pane with a live session. Claude rows with a known absolute folder append
   `claude, cwd`. Windows matches the session map before using the folder.
   Older five-field rows fall back to the shell or workspace folder on Windows.
-  Codex rows append `codex, name, cwd`. `cc-roster --digest` writes it whole and renames it; wezterm.lua
+  Codex rows append `codex, name, cwd`. A pane showing a T3 thread appends
+  `t3, name, cwd, thread`, and is saved and restored as cc-t3-ui. `cc-roster --digest` writes it whole and renames it; wezterm.lua
   asks for one when it is over 5s old. It is how the registry reaches Lua, which cannot
   afford a jq over 38 files a second; the epoch is inside because Lua has no stat
 - **`cache/share-snap`** Windows only. `#<pid> <tick> <ticks>`, then per file
@@ -137,12 +159,19 @@ pruned after 8 days.
   `bin/cc-share-snap` (perl, one
   copy by flock on `share-snap.lock`) rewrites it every 0.5s for 30 min; wezterm.lua starts
   it and serves those paths from it while the counter moves, so up to ~1.5s stale
+- **`fleet/archived/<sid>.json`** is written atomically by the MeioSim retirement
+  timer before it closes a native Claude tab. Fields are sid, name, account, workspace,
+  pane, pid, cwd, saved and cold (epoch seconds), and reason. The original transcript
+  stays under projects. `cc-restore archived` filters out live sessions. A
+  `.opening-<sid>-<saved>` directory prevents duplicate restores for that generation.
+  A later archive gets a fresh saved timestamp. See docs/notes/agent-archive.md.
 - **`fleet/restore/<run>.tsv`** `#<saved epoch>`, then `sid, name, account, workspace, pane,
   cwd, cold_at, state, last reply` per roster session with a pane, `-` when absent. A run is
   one GUI process (wezterm.lua `GLOBAL.run_id`); every workspace save rewrites its run's
   file through `cc-restore --save`, handing it the pane -> workspace map. **`current`** the
   running run, written at gui-startup (`--mark`) and by each save, so the newest other run
-  is what the last shutdown left. Reader: `cc-restore`. Pruned after 8 days
+  is what the last shutdown left. Reader: `cc-restore`. Pruned after 8 days. account is
+  `t3=<thread>` for a pane showing one: opened in cc-t3-ui again, warm or cold
 - **`cache/pane-read`** `focus\t<pane|->\t<looking>`, then `pane, left_at, marked`: what
   Jacob has read. wezterm.lua writes it on focus moves (it lives in `wezterm.GLOBAL`, this is
   the mirror); cc-board and cc-toast read it. Unread: hook record done or parked with an

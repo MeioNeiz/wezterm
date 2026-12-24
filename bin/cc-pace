@@ -32,6 +32,7 @@ for a; do
 done
 
 acct_load
+acct_t3_limits
 acct_for "$dir"
 pool=$ACCT
 acct_fallback "$ACCT" "$dir"

@@ -1,0 +1,122 @@
+# The T3 window, agent mail and the launcher
+
+What the code does not show. Keys: `/help` in the window, why they are so: `t3-keys.md`. What
+T3 offers: `t3-parity.md`. `cc-t3` and native Claude beside T3: `t3.md`. Work and order:
+`t3-plan.md`. Each module's docstring says what it is for.
+
+## Try it without touching anything live
+
+    bin/cc-t3-ui --demo                sample threads, no T3, no login
+    python3 -B tests/t3_ui_demo.py     a real T3 of its own with a fake agent
+
+`bin/cc-t3-ui` alone talks to the running T3: what is sent there is a real message.
+
+## What Jacob decided
+
+- Answering works as in Claude Code, apart from this: a letter starts a message, esc needs two
+  presses, tab goes to the box, a form with a gap is not sent
+- Both Claude Code and Codex do it: so do we. They differ: `t3-keys.md` has the pick
+- New threads are full-access: "should run like one of these native chats"
+- No trial period: a thing goes live the moment it seems good enough, then it is improved
+- Agents move to T3 at checkpoints, never in a turn, with no wider permissions. The old one
+  closes only after the new one accepted by name
+- Work account: new agents may use it to 99% of the 5h window or 100% of the week, no overage
+
+## T3, where it surprises
+
+Its RPC is the web app's own and not promised to anyone: after an update check `VERIFIED` in
+t3_client.py, then this list.
+
+- **It records what comes through this API as the user's**, even when told `agent`. So a
+  message between agents says who it is from in its own first words
+- **`t3 thread send` on a waiting thread answers its question.** The window and cc-mail queue
+- No event updates `activeProviderThreadId`: the session id comes from `Thread.sid()`
+- A second list of projects names only some of them, and `subscribeShell` can send projects
+  with no threads. Neither means the rest are gone
+- Streaming text comes by paragraph. Tool output is in no event: `getTurnItem` fetches it
+- The real one refuses a change of mode during a turn, though the isolated one took it. The
+  window keeps the change until T3 takes it
+- A turn's checkpoint, and so its diff, comes about a second after the turn ends. The diff
+  counts the whole folder, other agents' edits too
+- It lets an idle Claude go after about 2 minutes and the registry file goes with it: that
+  thread is quiet, not closed
+- It cannot import a chat. A running agent gets in by `cc-handover --new --t3` only
+- An agent that T3's own tools start has the permission mode of the one that started it, so one
+  that asks makes others that ask. `cc-spawn` always gives full access
+
+## Sending
+
+- One command id for each send, repeated after a lost reply, so T3 takes it once. After a kill,
+  what T3 never took is back in the box, unsent
+- `t3_safety` refuses when a terminal has the session open, or it is held or handed over. That
+  check comes just before the send and is not atomic with it: a native resume in the same
+  instant slips through
+- A second window on a thread does not save its draft, and says so
+
+## Names
+
+- T3 writes the title from the first message, in about 4s. `titleSeed`, the first line cut at
+  50, stays when it fails. Its writer is T3's setting `textGenerationModelSelection`
+- A name is an address, which T3 does not know. So a title another agent has gets a number, and
+  a name given to cc-spawn is left alone
+
+## The launcher
+
+`~/.config/wezterm/t3-default` is the switch, one line with any of `claude`, `codex`, `handover`.
+A provider's word sends its new agents to T3; `handover` beside it sends handovers there too.
+No file is all native. It is Jacob's to change.
+`cc-spawn --t3` and `--native` override it for one agent.
+
+- **Order: empty thread, pane, prompt.** Nothing runs before the prompt, so a failure until then
+  may end in a native agent. After it never: unconfirmed means "may be running"
+- Native instead, with the reason: `--resume --fork --replace --ask --fleet-ui`, no T3 server, no
+  project for the folder, no signed-in provider for the account, a model or effort T3 does not
+  offer, `--worktree` in a repo with `.worktreeinclude`. A toast too when the switch had asked for T3, but not
+  for the flags: a restore of twenty would be twenty toasts
+- A folder below the project's root, or a worktree, is where the thread runs
+- The starter is told when the first turn ends. One watcher does that for all launches, from
+  notes in `~/.claude/fleet/t3-finish`; after a reboot the next launch starts it
+- **Typing `claude` or `codex`** in a WSL shell opens the /new box on what cc-spawn would pick;
+  a prompt with a space in it starts at once. `__t3_typed` in `~/.zshrc`, copied by hand to
+  the claude-config repo (`wsl/zshrc`). Any flag it does not know, or an agent's own shell: native.
+  Exit 3 from cc-t3-ui means nothing was started, so native is safe
+
+## cc-mail
+
+A message that waits until it is read, where `wz send` wants attention now.
+
+- To a native agent it is a file and nothing else: its pane is never typed in, and it hears of
+  it only by looking. `cc-mail hook` would say so at its next turn; it is registered nowhere,
+  which is Jacob's decision
+- To a T3 thread it is a queued turn. Held, on hold or cold: kept, exit 3, and nothing tries
+  again by itself (`cc-mail flush`, or `r` in the window's ctrl-n)
+- From one T3 thread to another an agent is refused, as T3 has its own tool. Jacob can, in the
+  window
+- It goes by session id, so a handover leaves unread mail with the old session
+- The store is `~/.claude/fleet/mail`, each file written once. **This PC is called `jmw` there**
+  (file `host`) and inboxes go by it: do not rename it
+
+### Between machines: built, parked
+
+`fleet/mail_relay.py`, the same code at both ends of any two-way stream:
+`cc-mail relay mac -- <command that reaches cc-mail relay pc over there>`. Tested with two homes
+and a pipe; never run between two machines, over ssh, on macOS or through sleep and wake.
+Nothing starts it. Before it runs Jacob has to agree to the files on the Mac, its name there and
+who starts it.
+
+- It does not authenticate the other end: that is the transport's work
+- `tests/mail_relay_faults.py` has one failure that is accepted: 3,000 unread messages cost
+  about 14% of a core, where the test asks for 5%
+
+## Measured, 23 Dec 2026
+
+A key to its echo in a pty, 6,000 items, PC under heavy load, median/p99: 0.3/8 ms, streaming or
+not. It was 37/47 before a key redrew only the box. WezTerm's own drawing is not in it. Again:
+`tests/t3_ui_perf.py`.
+
+## Not there
+
+- `mcp-elicitation` requests ("Allow the t3-code MCP server to run tool") can be answered in T3
+  itself only
+- A permission to change a file shows the file's name, not the change
+- Rollback, fork, archived threads, a subagent's own thread, history search across threads

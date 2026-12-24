@@ -5,11 +5,15 @@
 # what the last shutdown left. Panes of closed agents are not restored as empty shells;
 # this is the way back to them.
 #
+#   cc-restore archived               list archived workers outside the live roster
+#   cc-restore archived NAME_OR_SID [--dry-run] [--retry]
+#                                      warm: reopen silently, cold: named handover
 #   cc-restore [--run <id>]            the run before this one: per session warm (till
 #                                      HH:MM) or cold, account, workspace, folder, last reply
 #   cc-restore resume [<name|sid>...|--all] [--dry-run] [--retry] [--run <id>]
 #                                      warm: cc-spawn --resume, same account, its workspace;
-#                                      cold: cc-handover --new (never resumed). Skips one
+#                                      cold: cc-handover --new (never resumed); a T3
+#                                      thread: cc-t3-ui, warm or cold. Skips one
 #                                      that is live again, or whose name a live session has
 #   cc-restore --run <id> --save [<pane>=<workspace>...]   wezterm.lua, on every save
 #   cc-restore --run <id> --mark       wezterm.lua, at gui-startup: this run is current,
@@ -20,6 +24,13 @@
 
 set -u
 export PATH="$HOME/.claude/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+if [[ ${1:-} == archived ]]; then
+    shift
+    exec python3 -B -c 'import runpy, sys
+from pathlib import Path
+source = Path(sys.argv.pop(1)).resolve().parents[1] / "fleet/archived.py"
+runpy.run_path(str(source), run_name="__main__")' "$0" "$@"
+fi
 readonly BIN="$HOME/.claude/bin"
 readonly DIR="$HOME/.claude/fleet/restore"
 readonly CTX_DIR="$HOME/.claude/cache/context"
@@ -82,6 +93,13 @@ save() {
 	done
 	mkdir -p "$DIR" || exit 1
 	inventory=$("$BIN/cc-roster") || die "roster unavailable, keeping previous snapshot"
+	# account is `t3=<thread>` for a pane showing one: brought back in cc-t3-ui, never native
+	if [[ -d $HOME/.claude/fleet/t3-panes ]]; then
+		local thread
+		while IFS=$'\t' read -r thread sid _; do
+			[[ $sid =~ ^[0-9a-f-]{36}$ ]] && printf -v "t3_${sid//-/_}" '%s' "$thread"
+		done < <("$BIN/cc-codex" t3 panes 2>/dev/null)
+	fi
 	tmp="$DIR/.$run.$$"
 	{
 		printf '#%s\n' "$(date +%s)"
@@ -89,7 +107,11 @@ save() {
 			[[ $pane =~ ^[0-9]+$ && $sid =~ ^[0-9a-f-]{36}$ ]] || continue
 			k="ws_$pane"
 			rmdir "$DIR/.resuming-$sid" 2>/dev/null || true
-			if [[ -r $HOME/.codex/fleet/records/$sid.json ]]; then
+			k3="t3_${sid//-/_}"
+			if [[ -n ${!k3:-} ]]; then
+				account="t3=${!k3}"
+				reply=$(last_reply "$sid")
+			elif [[ -r $HOME/.codex/fleet/records/$sid.json ]]; then
 				account=codex
 				reply=$(jq -r '(.last // "-") | gsub("[\t\r\n]+";" ") | .[0:300]' "$HOME/.codex/fleet/records/$sid.json")
 			else
@@ -164,6 +186,8 @@ list() {
 		live=$(liveness "$sid" "$name")
 		if [[ -n $live ]]; then
 			warmth="($live)"
+		elif [[ $acct == t3=* ]]; then
+			warmth="T3 thread" acct=T3
 		elif ((now < cold)); then
 			warmth="warm till $(hhmm "$cold")"
 		else
@@ -211,6 +235,11 @@ resume() {
 		}
 		opts=()
 		[[ $ws != - ]] && opts+=(--workspace "$ws")
+		if [[ $acct == t3=* ]]; then
+			echo "$name: opening its T3 thread"
+			"$BIN/cc-spawn" $dry --t3-ui "${acct#t3=}" --cwd "$cwd" "${opts[@]}" </dev/null || failed=1
+			continue
+		fi
 		[[ $acct != - && $acct != default ]] && opts+=(--account "$acct")
 		if [[ $acct == codex ]]; then
 			[[ -f $HOME/.codex/fleet/records/$sid.json ]] || { echo "$name: missing Codex registration" >&2; failed=1; continue; }
@@ -248,14 +277,15 @@ resume() {
 }
 
 mark() {
-	local run=$1 prev sid name cold n=0 warm=0 now
+	local run=$1 prev sid name acct cold n=0 warm=0 now
 	mkdir -p "$DIR" && echo "$run" >"$DIR/.current.$$" && mv -f "$DIR/.current.$$" "$DIR/current"
 	prev=$(pick_run)
 	[[ -n $prev ]] || return 0
 	load_live
 	now=$(date +%s)
-	while IFS=$'\t' read -r sid name _ _ _ _ cold _; do
-		[[ $sid == \#* || -n $(liveness "$sid" "$name") ]] && continue
+	while IFS=$'\t' read -r sid name acct _ _ _ cold _; do
+		# the layout reopens a T3 pane itself
+		[[ $sid == \#* || $acct == t3=* || -n $(liveness "$sid" "$name") ]] && continue
 		((n++))
 		((now < cold)) && ((warm++))
 	done <"$DIR/$prev.tsv"

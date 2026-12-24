@@ -26,13 +26,20 @@ Neither copies the reply or tool arguments into the notification.
 ## Activation on this machine
 
 The linked fleet scripts, `~/.codex/AGENTS.md` and ten command hooks in
-`~/.codex/hooks.json` are installed. The default effort is high. The installation
+`~/.codex/hooks.json` are installed. New Codex tabs inherit
+`model_reasoning_effort` from `~/.codex/config.toml` (medium on this PC).
+Use `cc-spawn --codex --effort high` for a single override. The installation
 leaves Codex trust, approvals, permissions, login and model settings alone.
 
 Jacob has applied the WSL shell installer, trusted the ten hooks and installed
 the native TUI status line separately. No reload is required to read live
 fleet measurements. A new interactive tab can be waiting before its first
 prompt. Never register one by hand.
+
+The [WSL update timer](notes/codex-updates.md) checks hourly for stable
+Codex CLI releases. New launches pick up each update. Existing sessions
+keep their running version. To check it, run `codex --version` and
+`systemctl --user list-timers codex-update.timer`.
 
 Use `cc-codex status` for managed panes, exact tokens, window, sample age,
 source and transfers. `cc-peers`, `cc-fleet`, the board and the tab and

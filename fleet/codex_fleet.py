@@ -5,6 +5,7 @@ Only a foreground local CLI can claim a pane. Keep native rollouts read-only.
 import contextlib
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -236,8 +237,29 @@ def registrations(include_claude=False, strict=False):
                     print(f'cc-codex: skipped invalid registration {path}', file=sys.stderr)
 
 
+def displayed_status(r):
+    """Older hooks marked a refused post-transfer prompt busy without a Stop."""
+    status = r['status']
+    if status != 'busy' or r.get('promptAt') != r.get('statusUpdatedAt'):
+        return status
+    sid = r['sessionId']
+    with contextlib.suppress(OSError, KeyError, ValueError, TypeError):
+        entry = data(TRANSFERS / sid)
+        if (entry['state'] == 'accepted' and entry['source'] == sid
+                and entry['origins'][sid] == [r['pane'], str(r['lastAt'])]
+                and ID.fullmatch(entry['receiver']) and entry['receiver'] != sid
+                and type(entry['accepted']) is int
+                and r['lastAt'] // 1000 <= entry['accepted'] < r['promptAt'] // 1000):
+            return 'frozen'
+    return status
+
+
 def registry(include_claude):
-    for r in registrations(include_claude):
+    from t3_link import join
+    rows = registrations(include_claude)
+    for r in join(rows) if include_claude else rows:
+        if r.get('fleetPane') and not r.get('t3'):
+            r = dict(r, status=displayed_status(r))
         print(json.dumps(r))
 
 
@@ -357,6 +379,7 @@ def scan(r, observe=False):
         if observe:
             r.clear()
             r.update(sessionId=sid, lifecycle='unknown', requests=0, activity=0)
+        r.pop('seenNote', None)
         r.update(inode=st.st_ino, offset=0, turns=0, replies=[], prompts=[], lastNative=None)
         invalidate(r)
         r.update(window=None, turn=None, model=None)
@@ -387,6 +410,15 @@ def scan(r, observe=False):
                     r['activity'] = datetime.fromisoformat(row['timestamp'].replace('Z','+00:00')).timestamp()
                 except (KeyError, AttributeError, ValueError, TypeError):
                     pass
+            if (not observe and r.get('guidance') == 'short'
+                    and row['type'] == 'response_item' and p.get('role') == 'developer'):
+                # Only count a full worker note present in this session's rollout.
+                for block in p.get('content') or []:
+                    text = block.get('text') if isinstance(block, dict) else None
+                    if isinstance(text, str) and text.startswith(WORKER_SHORT):
+                        note = text.partition(NOTE_HEADER)[2]
+                        if note:
+                            r['seenNote'] = [note_id(note), r['turns']]
             if kind == 'item_completed':
                 item = p.get('item', {})
                 kind = {'UserMessage':'user_message', 'AgentMessage':'agent_message',
@@ -441,6 +473,7 @@ def scan(r, observe=False):
             elif not observe and kind == 'agent_message':
                 r['replies'] = (r['replies'] + [p.get('message', '')[-3000:]])[-6:]
             elif row['type'] == 'compacted' or kind == 'context_compacted':
+                r.pop('seenNote', None)
                 invalidate(r)
                 r['window'] = None
             r['offset'] = f.tell()
@@ -448,7 +481,19 @@ def scan(r, observe=False):
 
 # Arm b of the Claude-parity trial (docs/notes/ab/): Codex already leans cautious, so it
 # drops the repeated stop list and says only what the cautious path gets wrong
-GUIDANCE_ARMS = ('a', 'b')
+GUIDANCE_ARMS = ('a', 'b', 'short')
+# Isolate repetition from the existing trial. Keep full recovery instructions.
+WORKER_SHORT = (
+    'For authorised cc-spawn, --tab --from follows the pane. For another project '
+    'use --workspace auto --cwd TARGET and verify the workspace.\n'
+    'A status-only or plan-only request grants no work. Finish accepted work with '
+    'tests and review this turn. Answer progress briefly and continue. Follow Jacob’s '
+    'latest direction. Stop for pauses, missing decisions or permissions, holds and '
+    'ownership boundaries. Recheck scope before resuming. Accept handovers first. '
+    'Track multi-step work with cc-codex work open|done|blocked|paused "detail" '
+    'or project notes if unavailable.'
+)
+
 WORKER_B = ('Carry the request through to a finished, checked result in this turn. End the '
             'turn when it is done, or when only Jacob can unblock it: a decision, a login, '
             'an approval. Limits come from what Jacob said. A hold, scope or "no X" line '
@@ -456,6 +501,13 @@ WORKER_B = ('Carry the request through to a finished, checked result in this tur
             'his request before it stops you. When a step fails (a timeout, a lock, a '
             'read-only path), retry once or take another route, note it and carry on with '
             'the rest. Track multi-step work with cc-codex work open|done "outcome".')
+
+
+NOTE_HEADER = 'Saved thread note (background only)\n'
+
+
+def note_id(note):
+    return hashlib.sha256(note.encode()).hexdigest()
 
 
 def role_context(sid, cwd, arm=''):
@@ -643,16 +695,53 @@ def tell_asker(r):
     reply = label(r.get('last', ''), 400)
     kind = 'finished with a question' if r.get('last', '').rstrip().endswith('?') else 'finished'
     text = f"{kind}: {reply}" if reply else kind
-    sp.Popen([BIN / 'wz', 'send', r['askedBy'], text], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+    sp.Popen([BIN / 'wz', 'send', '--later', r['askedBy'], text], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
              stderr=sp.DEVNULL, start_new_session=True,
-             env={**os.environ, 'WEZTERM_PANE': r['pane'], 'CODEX_THREAD_ID': r['sessionId']})
+             # Nobody waits for this one, and Jacob may be writing there for a while
+             env={**os.environ, 'WEZTERM_PANE': r['pane'], 'CODEX_THREAD_ID': r['sessionId'],
+                  'WZ_BOX_WAIT': '900'})
     r['askedBy'] = ''
+
+
+def transfer_reason(path):
+    with contextlib.suppress(OSError, ValueError):
+        entry = data(path)
+        if isinstance(entry, dict) and entry.get('state') == 'accepted':
+            if entry.get('into') == 't3':
+                # The viewer may have moved. A retained coordinator can also
+                # have an empty newname, so prefer the matching thread record.
+                from t3_link import known
+                from t3_view import clean
+                sid = entry.get('receiver')
+                link = known(sid) if isinstance(sid, str) else None
+                name = entry.get('newname')
+                if link and link.get('thread') and link['thread'] == entry.get('thread'):
+                    name = link.get('name') or name
+                title = one(clean(name)) if isinstance(name, str) else ''
+                target = f'choose {title}' if title else 'find the receiving thread'
+                return (f'Handover accepted. In T3 press Ctrl-P and {target}. '
+                        'This source is frozen. Nothing was forwarded.')
+            pane = str(entry.get('pane', ''))
+            if pane.isdecimal():
+                return (f'Handover accepted by pane {pane}. This source is frozen. '
+                        'Send your message there. Nothing was forwarded.')
+    return 'Source frozen. Check cc-codex status before continuing.'
+
+
+def block_transferred_prompt(path):
+    print(json.dumps(dict(decision='block', reason=transfer_reason(path))))
 
 
 def hook(payload):
     event = payload.get('hook_event_name')
     sid = payload.get('session_id', '')
     pane = os.getenv('WEZTERM_PANE') or os.getenv('WEZTERM_REMOTE_PANE', '')
+    if os.getenv('T3CODE_THREAD_ID'):
+        # Of these T3's own state is the record: only the freeze of a handover is needed
+        if (event == 'UserPromptSubmit' and ID.fullmatch(sid) and not payload.get('agent_id')
+                and (TRANSFERS / sid).exists()):
+            block_transferred_prompt(TRANSFERS / sid)
+        return
     if (event not in EVENTS or not pane.isdigit() or not ID.fullmatch(sid) or
             payload.get('agent_id') or Path(os.getenv('CODEX_HOME', CDX)) != CDX):
         return
@@ -707,6 +796,9 @@ def hook(payload):
                 r['parent'] = parent
         elif not r or (pid, birth, pane) != (r['pid'], r['birth'], r['pane']) or not valid(r):
             return
+        # A rejected prompt never starts a turn. Preserve the source checkpoint.
+        if event == 'UserPromptSubmit' and (TRANSFERS / sid).exists():
+            return block_transferred_prompt(TRANSFERS / sid)
         if event != 'SessionEnd':
             r['statusUpdatedAt'] = now
         r['waitingFor'] = ''
@@ -752,6 +844,10 @@ def hook(payload):
                 r.update(recover=True, window=None)
                 r.pop('baseline', None)
 
+        if (event in ('SessionStart', 'PostCompact') or r.get('scanError')
+                or ('seenNote' in r and event == 'UserPromptSubmit' and (
+                    (CC/'fleet/hold'/sid).exists() or not (ROOT/'notes'/sid).exists()))):
+            r.pop('seenNote', None)
         msg = budget(r, event)
         continuation = ''
         if event in ('Interrupt','SessionEnd','SessionStart','UserPromptSubmit'):
@@ -807,14 +903,59 @@ def hook(payload):
             sp.Popen([BIN / 'cc-codex', 'title', sid], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
                      stderr=sp.DEVNULL, start_new_session=True)
     if event == 'UserPromptSubmit' and (TRANSFERS / sid).exists():
-        print(json.dumps(dict(decision='block', reason='Transfer recorded. Check cc-codex status before continuing.')))
+        block_transferred_prompt(TRANSFERS / sid)
     elif continuation:
         print(json.dumps(dict(decision='block', reason=continuation)))
     elif msg:
         print(json.dumps(dict(hookSpecificOutput=dict(hookEventName=event, additionalContext=msg))))
 
 
+def linked_guide_hint(cwd):
+    """Suggest only untracked guides in a verified parent checkout."""
+    if '/.claude/worktrees/' not in cwd:
+        return ''
+    deadline = time.monotonic() + 1
+
+    def git(directory, *args):
+        return sp.check_output(['git', '--no-optional-locks', *args], cwd=directory,
+                               stderr=sp.DEVNULL, text=True,
+                               timeout=max(0, deadline - time.monotonic())).splitlines()
+
+    try:
+        tree, common = map(Path, git(cwd, 'rev-parse', '--path-format=absolute',
+                                    '--show-toplevel', '--git-common-dir'))
+        main = common.parent
+        if (common.name != '.git' or not (tree/'.git').is_file()
+                or tree.parent != main/'.claude/worktrees'):
+            return ''
+        # A branch may deliberately omit a versioned guide. Never reinstate it.
+        here = Path(cwd).resolve()
+        local = [here, *here.parents][:len(here.relative_to(tree).parts) + 1]
+        names = {'AGENTS.md': 'AGENTS.override.md', 'CLAUDE.md': 'CLAUDE.local.md'}
+        guides = {name for name in names if (main/name).is_file()
+                  and not (main/name).is_symlink()}
+        if not guides:
+            return ''
+        tracked = set()
+        for directory in (main, tree):
+            tracked.update(git(directory, 'ls-files', '--cached', '--with-tree=HEAD',
+                               '--', *names, *names.values()))
+        for name, override in names.items():
+            if (name in tracked or override in tracked
+                    or any((d/name).exists() or (d/override).exists() for d in local)):
+                guides.discard(name)
+        if not guides:
+            return ''
+        revision, branch = git(main, 'rev-parse', 'HEAD', '--abbrev-ref', 'HEAD')
+        paths = json.dumps([str(main/name) for name in sorted(guides)])
+        return (f'Read-only untracked guides in {json.dumps(branch)} at {revision[:12]}: '
+                f'{paths}. Verify and work only in the assigned worktree.')
+    except (OSError, ValueError, sp.SubprocessError):
+        return ''
+
+
 def guidance(r, event):
+    short = False
     sid = r['sessionId']
     msg = []
     if event == 'SessionStart':
@@ -840,26 +981,45 @@ def guidance(r, event):
                    'For an authorised retry with read-only fleet storage, run cc-codex claim TOKEN '
                    'alone, then separately cc-codex receipt TOKEN. Stop unless the receipt succeeds.')
     else:
-        msg.append('For authorised delegation, --tab --from uses the specified pane’s workspace. '
-                   'For a different authorised project use cc-spawn --workspace auto --cwd TARGET '
-                   'and verify the workspace. --cwd alone does not select it.')
-        if budget_policy.role(r['cwd'], sid) == 'worker' and r.get('guidance') == 'b':
-            msg.append(WORKER_B)
-        elif budget_policy.role(r['cwd'], sid) == 'worker':
-            msg.append('A status-only or plan-only request grants no new work. When directed to act, '
-                       'carry accepted work through tests and review in this turn. During active work '
-                       'answer progress questions briefly and continue. Follow the latest user direction. '
-                       'Stop for explicit pauses, missing decisions or permissions, holds and ownership '
-                       'boundaries. Verify scope before resuming. Accept handovers before work. '
-                       'Track multi-step work with cc-codex work open "outcome and next check". '
-                       'Update with done "evidence", blocked "reason" or paused "reason". '
-                       'Use project notes if unavailable.')
+        worker = budget_policy.role(r['cwd'], sid) == 'worker'
+        if (worker and r.get('guidance') == 'short'
+                and event in ('SessionStart', 'PostCompact')):
+            hint = linked_guide_hint(r['cwd'])
+            if hint:
+                msg.append(hint)
+        if worker and event == 'UserPromptSubmit' and r.get('guidance') == 'short':
+            short = True
+            msg.append(WORKER_SHORT)
+        else:
+            msg.append('For authorised delegation, --tab --from uses the specified pane’s workspace. '
+                       'For a different authorised project use cc-spawn --workspace auto --cwd TARGET '
+                       'and verify the workspace. --cwd alone does not select it.')
+            if worker and r.get('guidance') == 'b':
+                msg.append(WORKER_B)
+            elif worker:
+                msg.append('A status-only or plan-only request grants no new work. When directed to act, '
+                           'carry accepted work through tests and review in this turn. During active work '
+                           'answer progress questions briefly and continue. Follow the latest user direction. '
+                           'Stop for explicit pauses, missing decisions or permissions, holds and ownership '
+                           'boundaries. Verify scope before resuming. Accept handovers before work. '
+                           'Track multi-step work with cc-codex work open "outcome and next check". '
+                           'Update with done "evidence", blocked "reason" or paused "reason". '
+                           'Use project notes if unavailable.')
         msg.append(role_context(sid, r['cwd'], r.get('guidance', '')))
     if r.get('work'):
         msg.append(work_summary(r))
-    note = read(ROOT / 'notes' / sid)[-3000:]
+    path = ROOT / 'notes' / sid
+    note = read(path)
     if note:
-        msg.append('Saved thread note (background only)\n' + note)
+        full = NOTE_HEADER + note[-3000:]
+        seen = r.get('seenNote')
+        if (short and len(note) <= 3000 and isinstance(seen, list) and len(seen) == 2
+                and isinstance(seen[1], int) and 0 <= r.get('turns', 0) - seen[1] < 15
+                and seen[0] == note_id(note)
+                and not re.search(r'\b(hold|held|paused?|blocked|stop)\b', note, re.I)):
+            pointer = f'Unchanged background note {seen[0][:10]} at {path}'
+            full = min(full, pointer, key=len)
+        msg.append(full)
     return '\n'.join(msg).strip()
 
 
@@ -876,7 +1036,11 @@ def empty_composer(pane, sid):
     y = item.get('cursor_y')
     check(item.get('cursor_x') == 2 and isinstance(y, int) and y >= 0,
           'cannot confirm empty prompt cursor')
-    screen = sp.check_output([BIN/'wzcli', 'get-text', '--pane-id', pane, '--escapes'],
+    # Unranged get-text can start in scrollback, which puts cursor_y on the wrong line.
+    rows = (item.get('size') or {}).get('rows')
+    check(isinstance(rows, int) and y < rows, 'prompt not visible')
+    screen = sp.check_output([BIN/'wzcli', 'get-text', '--pane-id', pane, '--escapes',
+                              '--start-line', '0', '--end-line', str(rows - 1)],
                              text=True, stdin=sp.DEVNULL).splitlines()
     check(y < len(screen), 'prompt not visible')
     # WezTerm resets the ASCII character set alongside SGR changes.
@@ -914,6 +1078,10 @@ def panes():
 
 
 def verify(pane, sid, mode):
+    if mode == 'empty':
+        row = verify(pane, sid, 'message')
+        empty_composer(pane, sid)
+        return row
     if mode in ('compose','submit'):
         row = verify(pane, sid, 'to')
         check(row[2] == 'idle', 'receiver no longer idle')
@@ -923,7 +1091,19 @@ def verify(pane, sid, mode):
     check(pane.isdigit() and ID.fullmatch(sid), 'invalid address')
     # Read identity and activity after a potentially slow mux lookup.
     check(pane in panes(), 'pane unavailable')
+    from t3_link import at_pane
+    link = at_pane(pane)
     row = row_for(pane)
+    if link:
+        # Keys would land in Jacob's draft, and an idle-tab timer (`close`) would archive it as
+        # native, which it can never be resumed as
+        check(row[0] == sid == link['sid'] and row[4] == pane, 'pane reused')
+        check(mode in ('identity', 'source', 'force'),
+              f'{row[1]} is a T3 thread, not typed into: wz send reaches it')
+        check(mode in ('identity', 'force') or row[2] in ('idle', 'errored'),
+              'session is not stopped')
+        check(mode == 'force' or not (CC/'fleet'/'hold'/sid).exists(), 'session on hold')
+        return row
     check(row[0] == sid and row[4] == pane and read(MAP / pane) == sid, 'pane reused')
     if (RECORDS / (sid + '.json')).exists():
         record = data(RECORDS / (sid + '.json'))
@@ -958,6 +1138,15 @@ def native(provider, sid, action, cache=''):
     check(ID.fullmatch(sid), 'invalid id')
     check(not (TRANSFERS/sid).exists(), 'already transferred or pending')
     check(not (CC/'fleet/hold'/sid).exists(), 'session on hold')
+    if action in ('resume', 'replace'):
+        from t3_link import known, showing, t3_wrote
+        link = showing(sid)
+        check(not link, f"open as a T3 thread in pane {(link or {}).get('pane')}: use it there")
+        # cc-t3 open is the way to take a thread out of T3, and Jacob's to ask for
+        link = None if cache or action == 'replace' else known(sid)
+        check(not link, f"T3 owns this conversation: cc-t3-ui {(link or {}).get('thread')}")
+        check(cache or action == 'replace' or not t3_wrote(sid),
+              'T3 owns this conversation: cc-t3 list has its thread, cc-t3-ui opens it')
     if action == 'resume' and sys.platform.startswith('linux'):
         # cc-t3 open, the one caller with the flag, has seen that T3 is not mid-turn
         offline(sid, spare_t3=bool(cache))
@@ -1020,7 +1209,8 @@ def brief(row, why):
 
 def claude_registration(result, name):
     """cc-spawn --print-sid returns pane, UUID and optionally the launch name."""
-    check(len(result) in (2, 3) and ID.fullmatch(result[1])
+    # A fourth field is its T3 thread
+    check(len(result) in (2, 3, 4) and ID.fullmatch(result[1])
           and (len(result) == 2 or name == 'auto' or result[2] == name),
           'check Claude registration')
     return result[1]
@@ -1234,6 +1424,8 @@ def transfer(rows, action, dest, to, where, anchor, ws, name, why, dry, account,
                 prepared = prepare(receiver[4], receiver[0], 'compose', 'receipt', prompt)
                 check(same_directory(prepared[0][5], cwd), 'different receiver worktree')
                 entry['delivery'] = 'uncertain'
+            else:
+                verify(receiver[4], receiver[0], 'compose')
         save()
         try:
             if mixed:
@@ -1439,7 +1631,11 @@ def verify_transfer(e, token, receiver):
     """Use the same live checks for inspection and acceptance."""
     check(e['state']=='pending', 'dispatch not confirmed')
     pane = e['pane']
-    if receiver is not None:
+    if e.get('thread'):
+        from t3_handover import acceptor
+        check(receiver is None, 'a T3 thread accepts for itself')
+        sid, pane = acceptor(e)
+    elif receiver is not None:
         sid = receiver['sessionId']
         pane = receiver['pane']
         check(receiver['status'] in ('busy','idle')
@@ -1453,16 +1649,16 @@ def verify_transfer(e, token, receiver):
         verify(pane, sid, 'successor')
     else:
         sid = os.getenv('CODEX_THREAD_ID' if e['provider']=='codex' else 'CLAUDE_CODE_SESSION_ID', '')
-    check(ID.fullmatch(sid) and sid not in e['sources'] and read(MAP/pane)==sid,
-          'wrong successor')
+    check(ID.fullmatch(sid) and sid not in e['sources']
+          and (e.get('thread') or read(MAP/pane)==sid), 'wrong successor')
     check(not e['receiver'] or e['receiver']==sid, 'different receiver')
     check(not (CC/'fleet/hold'/sid).exists() and not (TRANSFERS/sid).exists(),
           'receiver held or transferred')
-    if e.get('coordinator') and e['provider'] == 'claude':
+    if e.get('coordinator') and e['provider'] == 'claude' and not e.get('thread'):
         row = verify(pane, sid, 'actor')
         check(e['receiver'] == sid and same_directory(row[5], e['cwd'])
               and not (RECORDS/(sid+'.json')).exists(), 'wrong Claude leader receiver')
-    if e['provider']=='codex':
+    if e['provider']=='codex' and not e.get('thread'):
         r = data(RECORDS / (sid+'.json'))
         check(r and r['pane']==pane and (e['receiver'] or r['inherited']==token),
               'missing Codex launch registration')
@@ -1470,6 +1666,10 @@ def verify_transfer(e, token, receiver):
     check(same_directory(cwd, e['cwd']), 'wrong worktree')
     for source, (old, seen) in e['origins'].items():
         check(not (CC/'fleet/hold'/source).exists(), 'source held')
+        if e.get('threads', {}).get(source):
+            from t3_handover import unchanged
+            unchanged(source, seen)
+            continue
         rec = data(RECORDS/(source+'.json'))
         if rec:
             check(str(rec['statusUpdatedAt']) == seen, 'source activity after transfer')
@@ -1501,7 +1701,7 @@ def accept(token, cancel=False, receiver=None):
     check(ID.fullmatch(token), 'invalid transfer')
     with lock('transfer'):
         entries = [data(p) for p in TRANSFERS.glob('*') if ID.fullmatch(p.name)]
-        e = next((x for x in entries if x['token']==token), None)
+        e = next((x for x in entries if x.get('token')==token), None)
         check(e and e['state'] != 'accepted', 'unknown or accepted transfer')
         if cancel:
             check(not os.getenv('CODEX_THREAD_ID') and not os.getenv('CLAUDE_CODE_SESSION_ID'),
@@ -1511,7 +1711,7 @@ def accept(token, cancel=False, receiver=None):
             atomic(ROOT/'cancelled'/token, e)
             return
         sid, pane = verify_transfer(e, token, receiver)
-        check(os.getenv('WEZTERM_PANE') == pane, 'wrong successor')
+        check(e.get('thread') or os.getenv('WEZTERM_PANE') == pane, 'wrong successor')
         e.update(state='accepted', receiver=sid, pane=pane, accepted=int(time.time()))
         for key in e['sources']:
             atomic(TRANSFERS/key, e)
@@ -1522,6 +1722,10 @@ def accept(token, cancel=False, receiver=None):
                     print(e['accepted'],source,old,sid,pane,e['created'],sep='\t',file=f)
         if receiver is not None:
             return
+        if e.get('thread'):
+            from t3_handover import detached, heirs
+            heirs(e, sid)
+            detached('watch', token)
         print('Accepted. This session owns the remaining work.')
         if role := role_context(sid, e['cwd']):
             print(role)
@@ -1676,6 +1880,9 @@ def main(args):
                   'usage: cc-codex title UUID [--again]')
             from topics import name_thread
             name_thread(a[0], a[1:] == ['--again'])
+        elif op == 'transfer-reason':
+            check(len(a) == 1 and ID.fullmatch(a[0]), 'expected a session UUID')
+            print(transfer_reason(TRANSFERS / a[0]))
         elif op == 'hook':
             hook(json.load(sys.stdin))
         elif op == 'settings':
@@ -1709,6 +1916,12 @@ def main(args):
         elif op == 'picker':
             from picker import emit
             emit({tuple(line.rstrip().split('\t')) for line in sys.stdin} if '--registered' in a else None)
+        elif op == 'into-t3':
+            from t3_handover import main as into_t3
+            into_t3(a)
+        elif op == 't3':
+            from t3_link import main as t3
+            t3(*a)
         elif op == 'registry':
             registry('--all' in a)
         elif op in ('install','doctor'):
@@ -1754,6 +1967,8 @@ def main(args):
             for p in sorted((ROOT/'claude-stop').glob('*')):
                 if ID.fullmatch(p.name):
                     print(p.name, 'Claude handover requested, awaiting clean Stop')
+            for p in sorted((ROOT/'into-t3').glob('*.json')):
+                print(p.stem, 'waits for its turn to end, then goes to T3')
             for p in sorted(TRANSFERS.glob('*')):
                 if ID.fullmatch(p.name):
                     e = data(p)

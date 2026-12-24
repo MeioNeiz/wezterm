@@ -27,6 +27,7 @@
 #   source ~/.claude/bin/cc-account --lib
 #   acct_load; acct_for <dir>; acct_start <dir>; acct_current; acct_env <name>
 #   acct_suffix <name>; acct_limits <name> <dir>; acct_fallback <name> <dir>
+#   acct_t3_limits [now]; acct_blind <name>
 
 ACCT_FILE="$HOME/.claude/accounts"
 ACCT_OVR_FILE="$HOME/.claude/account-overrides"
@@ -327,6 +328,93 @@ acct_suffix() {
 	[[ ${!k:-$ACCT_HOME} == "$ACCT_HOME" || $1 == default ]] || ACCT_SUFFIX="-$1"
 }
 
+# Trusts folder $2 for account $1 before claude starts there, so it never asks (Jacob, 22 Dec
+# 2026). His own roots only: elsewhere a stranger's hooks could run unasked. Trusting a
+# parent does not cover a git repo inside it, so each repo root gets its key. Same lock
+# directory as Claude's own writes; best effort, a failure just means the question
+acct_trust() {
+	local k="acct_dir_$1" file
+	file=${!k:-$ACCT_HOME}/.claude.json
+	[[ ${file%/*} == "$ACCT_HOME" ]] && file=$HOME/.claude.json
+	case $2/ in
+	"$HOME"/personal/* | "$HOME"/Projects/* | "$HOME"/digitalfive/*) ;;
+	*) return 0 ;;
+	esac
+	python3 -B -I - "$file" "$2" <<'EOF' >/dev/null 2>&1 || true
+import json, os, subprocess, sys, tempfile, time
+file, d = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
+git = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True,
+    text=True)
+d = git.stdout.strip() or d
+home = os.path.realpath(os.path.expanduser("~"))
+if not any((d + "/").startswith(f"{home}/{r}/") for r in ("personal", "Projects", "digitalfive")):
+    sys.exit()
+trusted = lambda c: c.get("projects", {}).get(d, {}).get("hasTrustDialogAccepted") is True
+if trusted(json.load(open(file))):
+    sys.exit()
+lock, end = file + ".lock", time.time() + 3
+while True:
+    try:
+        os.mkdir(lock)
+        break
+    except FileExistsError:
+        if time.time() > end:
+            sys.exit(1)
+        time.sleep(0.05)
+try:
+    c = json.load(open(file))
+    c.setdefault("projects", {}).setdefault(d, {})["hasTrustDialogAccepted"] = True
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(file), prefix=".claude.json.trust")
+    with os.fdopen(fd, "w") as f:
+        json.dump(c, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, file)
+finally:
+    os.rmdir(lock)
+EOF
+}
+
+# Brings the rate-limits files up to date from T3's logs, as its agents have no status line
+# (fleet/t3_limits.py). At most every 5s unless $1 is `now`, and no fork while T3 is quiet
+# shellcheck disable=SC2119,SC2120
+acct_t3_limits() {
+	local base="${T3CODE_HOME:-$HOME/.t3}/userdata" stamp="$ACCT_HOME/cache/t3-limits"
+	local at=0 f new=false name k src homes=()
+	[[ -d $base/logs/provider ]] || return 0
+	if [[ -r $stamp ]]; then
+		read -r at <"$stamp"
+		[[ $at =~ ^[0-9]+$ ]] || at=0
+		[[ ${1-} == now ]] || (($(date +%s) - at >= 5)) || return 0
+	fi
+	for f in "$base"/logs/provider/events.*.log; do
+		[[ $f -nt $stamp ]] && { new=true; break; }
+	done
+	$new || return 0
+	acct_load
+	for name in $ACCT_NAMES; do
+		k="acct_dir_$name"
+		homes+=("$name=${!k}")
+	done
+	((${#homes[@]})) || homes=("default=$ACCT_HOME")
+	src=${BASH_SOURCE[0]}
+	src=$(readlink "$src" || echo "$src")
+	python3 -B -I "${src%/bin/*}/fleet/t3_limits.py" "$base" "$ACCT_HOME" "${homes[@]}" \
+		</dev/null >/dev/null 2>&1 || :
+}
+
+# BLIND_SINCE: when account $1's figures were last known, once cc-limits.sh has seen its T3
+# agents work without a fresh one; empty while they are known. "0" is never
+# shellcheck disable=SC2034
+acct_blind() {
+	local at=0 told=0 since=0
+	BLIND_SINCE=""
+	acct_suffix "$1"
+	read -r _ _ told since _ 2>/dev/null <"$ACCT_HOME/cache/limits/blind-$1" || return 0
+	[[ -r $ACCT_HOME/cache/rate-limits$ACCT_SUFFIX ]] &&
+		read -r at _ <"$ACCT_HOME/cache/rate-limits$ACCT_SUFFIX"
+	[[ $told == 1 && $at == "$since" ]] && BLIND_SINCE=$since
+	return 0
+}
+
 [[ ${1-} == --lib ]] && return 0
 
 set -u
@@ -360,7 +448,8 @@ readonly SWITCH_POLL=5
 # The session environment a plain shell would not have; as cc-spawn's CLEAN_ENV
 readonly CLEAN=(-u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SESSION_ID
 	-u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_MESSAGING_SOCKET
-	-u CLAUDE_CODE_MESSAGING_TOKEN -u CLAUDE_CODE_EXECPATH -u CLAUDE_PID -u AI_AGENT)
+	-u CLAUDE_CODE_MESSAGING_TOKEN -u CLAUDE_CODE_EXECPATH -u CLAUDE_PID -u AI_AGENT
+	-u T3CODE_THREAD_ID -u T3CODE_CLAUDE_CLI -u CODEX_SESSION_ID -u CLAUDE_CODE_TASK_LIST_ID)
 
 usage() {
 	cat <<'USAGE'
@@ -734,11 +823,35 @@ for)
 	acct_start "${1:-$PWD}" new
 	echo "$ACCT"
 	;;
+# Internal preflight for a verified native Claude process. A prompt refused
+# by the cap hook stays in the editor and blocks subsequent reminders.
+receipt-stop)
+	[[ ${1:-} =~ ^[0-9]+$ && ${2:-} == /* ]] || die "need PID and folder"
+	acct_load
+	acct_of_pid "$1"
+	acct_limits "$ACCT" "$2"
+	[[ -n $LIM_STOP ]] || exit 0
+	stop=$LIM_STOP
+	acct_fallback "$ACCT" "$2"
+	if [[ -n $ACCT_FALLBACK ]]; then
+		acct_limits "$ACCT_FALLBACK" "$2"
+		[[ -n $LIM_STOP ]] || exit 0
+	fi
+	printf '%s\n' "$stop"
+	;;
 of)
 	[[ -n ${1:-} ]] || die "of needs a session"
 	acct_load
 	row=$(cc-roster --row "$1") || die "no live session \"$1\""
 	[[ -f $HOME/.codex/fleet/records/${row%%$'\t'*}.json ]] && { echo codex; exit 0; }
+	sid=${row%%$'\t'*}
+	# The row's process is the UI there, on no account: T3 says which its agent logs in with
+	if "$HOME/.claude/bin/cc-codex" t3 known "$sid" >/dev/null 2>&1; then
+		ACCT=$(cc-t3 list 2>/dev/null | awk -F'\t' -v s="$sid" '$2 == s { print $5; exit }')
+		[[ -n $ACCT && $ACCT != - ]] || die "$1 runs in T3, which does not say on which account"
+		echo "$ACCT"
+		exit 0
+	fi
 	pid=$(printf '%s' "$row" | cut -f7)
 	acct_of_pid "$pid"
 	echo "$ACCT"
@@ -762,6 +875,7 @@ env)
 	fi
 	known "$name"
 	acct_env "$name"
+	acct_trust "$name" "$cwd"
 	printf '%s\n' "${ACCT_ENV[@]}"
 	;;
 use)
@@ -805,9 +919,10 @@ use)
 limits)
 	need_accounts
 	dir=$(cd "${1:-$PWD}" 2>/dev/null && pwd) || die "no folder ${1:-}"
+	acct_t3_limits
 	ACCT_NOW=$(date +%s)
 	for name in $ACCT_NAMES; do
-		acct_suffix "$name"
+		acct_blind "$name"
 		f="$ACCT_HOME/cache/rate-limits$ACCT_SUFFIX"
 		r5=- r7=- r5_at=0 r7_at=0
 		[[ -r $f ]] && IFS=$'\t' read -r _ r5 r5_at r7 r7_at _ <"$f"
@@ -820,6 +935,11 @@ limits)
 			printf ' | STOPPED: %s' "$LIM_STOP"
 		elif [[ -n $LIM_WARN ]]; then
 			printf ' | warning: %s' "$LIM_WARN"
+		fi
+		if [[ $BLIND_SINCE == 0 ]]; then
+			printf ' | not known: no figure from its T3 agents'
+		elif [[ -n $BLIND_SINCE ]]; then
+			printf ' | not known since %s: no figure from its T3 agents' "$(hhmm "$BLIND_SINCE")"
 		fi
 		echo
 	done
@@ -877,6 +997,9 @@ switch)
 		exit 0
 	fi
 	[[ $pane =~ ^[0-9]+$ ]] || die "$name has no pane to resume in"
+	! "$HOME/.claude/bin/cc-codex" t3 showing "$sid" >/dev/null 2>&1 ||
+		die "$name is a T3 thread: its account is its T3 provider's, and a resume here would" \
+			"be a second writer"
 	if [[ $to == codex || -f $HOME/.codex/fleet/records/$sid.json ]]; then
 		[[ -z $until ]] && ! $force || die "provider transfers do not use overrides"
 		spawn=(cc-handover "$sid" --new --tab --why "Provider switch. $follow")

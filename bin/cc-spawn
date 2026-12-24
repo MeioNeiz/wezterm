@@ -16,6 +16,9 @@ readonly CLEAN_ENV=(env -u CODEX_THREAD_ID -u CC_CODEX_NAME -u CC_FLEET_TRANSFER
 	-u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_MESSAGING_SOCKET
 	-u CLAUDE_CODE_MESSAGING_TOKEN -u CLAUDE_CODE_EXECPATH
 	-u CLAUDE_PID -u CLAUDE_EFFORT -u AI_AGENT -u CC_SPAWN_PROMPT
+	-u T3CODE_THREAD_ID -u T3CODE_CLAUDE_CLI -u CODEX_SESSION_ID
+	-u CLAUDE_CODE_TASK_LIST_ID -u CLAUDE_AGENT_SDK_VERSION
+	-u CLAUDE_CODE_SDK_READS_SESSION_STATE
 	TERM_PROGRAM=kitty FORCE_HYPERLINK=1)
 # A tab's Claude panes side by side: at most MAX_ACROSS, none under MIN_COLS. Both, since a
 # floor alone cannot say three on the big monitor (429: 106 each at four) and two on the
@@ -52,15 +55,22 @@ cc-spawn - start a Claude session in a new pane, with a task
   --shell            a plain shell rather than Claude, for a pane to watch things in
   --interactive      allow a fresh tab without an opening prompt
   --ask              request permission prompts explicitly
+  --t3               as a T3 Code thread shown in cc-t3-ui, in full access. The default for
+                     the providers named in ~/.config/wezterm/t3-default, one line:
+                     claude, codex or both. What T3 cannot do (no server, no project for
+                     the folder, no provider on the account; --resume, --fork, --replace,
+                     --ask, --fleet-ui) starts native and says why
+  --native           in its own terminal UI, whatever that file says
   --managed          no effect, accepted for older commands: --codex already gives it
   --fleet-ui         use the WezTerm Fleet footer for this Codex launch
-  --effort <level>   low | medium | high | xhigh | max (default: settings, xhigh). Pick it
+  --effort <level>   low | medium | high | xhigh | max (default: provider settings). Pick it
                      from the brief: low for a lookup, a verifier or a standby, the
                      default for real work. Effort is per session, so this is the only
                      moment it can be chosen
   --codex            same as --account codex or --model codex. Optional prompt,
-                     --name sets the fleet address. Local TUI, high by default,
-                     --effort max overrides. --resume and --fork use Codex IDs.
+                     --name sets the fleet address. The local TUI uses Codex's
+                     configured effort unless --effort is given. --resume and
+                     --fork use Codex IDs.
   --model <model>    opus, sonnet, fable or a full id (default: settings)
   --account <name>   the claude.ai account it runs on (default: the one --cwd's folder
                      gets in ~/.claude/accounts; cc-account)
@@ -76,10 +86,14 @@ cc-spawn - start a Claude session in a new pane, with a task
   --cache-checked    with a Claude --resume: skip the cold check here. Only for a caller
                      that did its own (cc-t3 open: T3's turns never reach the record this
                      one reads). A cold session still needs Jacob's --force there
+  --t3-ui <thread>   an existing T3 thread in cc-t3-ui. T3 stays its only writer, so no
+                     resume, account or cold check. cc-t3 open --synced finds the thread
   --replace <pane>   start in that pane's place: split from it, close it, and start once
                      the claude in it has exited. How cc-account switch moves a session
   --print-sid        print the new session's id after the pane id, then its name if it
-                     has one, tab-separated
+                     has one, tab-separated. In T3 its thread id is a fourth field, and
+                     the session id is - when none came in 20s: it runs all the same.
+                     Codex in a terminal has only the pane
   --name <name>      the session's name (claude --name), required for a fresh session:
                      <repo>-<topic>, e.g. meiolol-crawler. Jacob knows sessions by name
                      only. Refused when a live session holds it: Claude would let
@@ -100,6 +114,8 @@ working here and mostly fine; it stops being fine when two of them edit at once,
 then nothing in the tree says which dirty file belongs to whom.
 USAGE
 }
+
+readonly ARGS=("$@")
 
 die() {
 	echo "cc-spawn: $*" >&2
@@ -147,7 +163,10 @@ repo_workspace() {
 # agent lands between the spawner and the full tab of the first three
 room_for() {
 	local ttys
-	ttys=$(ps -axo tty=,comm= | awk '$2 ~ /(^|\/)(claude|codex)$/ { print $1 }' | tr '\n' ' ')
+	ttys=$({
+		ps -axo tty=,comm= | awk '$2 ~ /(^|\/)(claude|codex)$/ { print $1 }'
+		ps -axo tty=,command= | awk '$2 ~ /python/ && /\/t3_ui\.py( |$)/ { print $1 }'
+	} | tr '\n' ' ')
 	wzcli list --format json 2>/dev/null | jq -r --arg side "$1" --arg p "$2" --arg w "$3" \
 		--arg ttys "$ttys" --arg board "$BOARD_TITLE" --argjson min "$MIN_COLS" \
 		--argjson max "$MAX_ACROSS" '
@@ -205,20 +224,30 @@ model=""
 fork=""
 resume=""
 cache_checked=""
+t3_ui=""
+ui=""
 replace=""
 account=""
 codex=false
 fleet_ui=false
 transfer=""
+access=""
 print_sid=false
 name=""
 workspace=""
 squeeze=false
 new_tab=false
+# T3 gives its agents no pane variable: theirs is the one that shows their thread
+if [[ -z ${WEZTERM_PANE:-} && -n ${T3CODE_THREAD_ID:-} ]]; then
+	WEZTERM_PANE=$("$HOME/.claude/bin/cc-codex" t3 me 2>/dev/null | cut -f4)
+	[[ $WEZTERM_PANE != - ]] || WEZTERM_PANE=""
+fi
+t3_agent=${T3CODE_THREAD_ID:-}
 while (($#)); do
 	case $1 in
 	--cwd) shift; cwd=${1:-}; [[ -n $cwd ]] || die "--cwd needs a directory" ;;
-	--from) shift; from=${1:-}; [[ -n $from ]] || die "--from needs a pane" ;;
+	# From a T3 agent the usual --from "$WEZTERM_PANE" is empty, and its own pane is the default
+	--from) shift; from=${1:-}; [[ -n $from$t3_agent ]] || die "--from needs a pane" ;;
 	--right | --left | --top | --bottom) where=$1 ;;
 	--down) where="--bottom" ;;
 	--up) where="--top" ;;
@@ -230,10 +259,13 @@ while (($#)); do
 	--shell) shell=true ;;
 	--interactive) interactive=true ;;
 	--ask) ask=true ;;
+	# Never back to --t3: a launch T3 refused is started again with --native in front
+	--t3 | --native) [[ $ui == native ]] || ui=${1#--} ;;
 	--managed) managed=true ;;
 	--fleet-ui) fleet_ui=true ;;
 	--effort) shift; effort=${1:-}; [[ -n $effort ]] || die "--effort needs a level" ;;
 	--codex) codex=true ;;
+	--access) shift; access=${1:-} ;; # T3's runtime mode, from t3_handover.py
 	--transfer-id) shift; transfer=${1:-}; [[ $transfer =~ ^[a-f0-9-]{36}$ ]] || die "invalid transfer" ;;
 	--model)
 		shift
@@ -249,6 +281,8 @@ while (($#)); do
 	--fork) shift; fork=${1:-}; [[ -n $fork ]] || die "--fork needs a session id" ;;
 	--resume) shift; resume=${1:-}; [[ -n $resume ]] || die "--resume needs a session id" ;;
 	--cache-checked) cache_checked=cache-checked ;;
+	--t3-ui) shift; t3_ui=${1:-}
+		[[ $t3_ui =~ ^[a-zA-Z0-9:_-]+$ ]] || die "--t3-ui needs a thread id" ;;
 	--replace) shift; replace=${1:-}; [[ -n $replace ]] || die "--replace needs a pane" ;;
 	--account)
 		shift
@@ -275,8 +309,8 @@ if $managed && ! $codex; then die "--managed requires --codex"; fi
 if $fleet_ui && ! $codex; then die "--fleet-ui requires --codex"; fi
 if $codex; then
 	[[ -z $account ]] || die "cannot combine Codex with a Claude account"
-	if $shell || $print_sid || [[ -n $replace$wtname ]]; then
-		die "Codex cannot use --shell, named --worktree, --print-sid or --replace"
+	if $shell || [[ -n $replace$wtname ]]; then
+		die "Codex cannot use --shell, named --worktree or --replace"
 	fi
 fi
 
@@ -284,7 +318,7 @@ case $effort in
 "" | low | medium | high | xhigh | max) ;;
 *) die "--effort is low, medium, high, xhigh or max, not \"$effort\"" ;;
 esac
-$codex || $shell || $interactive || [[ -n $fork$resume ]] || (($#)) ||
+$codex || $shell || $interactive || [[ -n $fork$resume$t3_ui ]] || (($#)) ||
 	die "need a prompt (or --interactive or --shell)"
 [[ -n $fork && -n $resume ]] && die "--fork or --resume, not both"
 [[ -n $resume ]] && $shell && die "--resume needs a Claude session, not --shell"
@@ -297,10 +331,14 @@ $worktree && $shell && die "--worktree needs a Claude session, not --shell"
 [[ -z $fork || $fork =~ ^[0-9a-f-]{36}$ ]] ||
 	die "--fork needs a full session id, not \"$fork\""
 
+if [[ -n $t3_ui ]]; then
+	[[ -z $resume$replace$fork$transfer$name$model$effort$account && $# == 0 ]] &&
+		! $codex && ! $shell && ! $worktree && ! $print_sid ||
+		die "--t3-ui opens a thread as it is: only --cwd and placement go with it"
+fi
 provider=claude
 if $codex; then
 	provider=codex
-	[[ -z $effort ]] && effort=high
 	[[ -z $resume$fork ]] || ! $worktree || die "use the existing worktree for resume or fork"
 fi
 if [[ -n $resume$fork ]]; then
@@ -321,6 +359,12 @@ if [[ -n $from ]]; then
 	[[ -n $pane && $pane != "-" ]] || die "no pane for \"$from\""
 else
 	pane=${WEZTERM_PANE:-}
+	if [[ -n $t3_agent ]]; then
+		# Its pane's folder is the UI's, not the thread's
+		cwd=${cwd:-$PWD}
+		# Closed, perhaps in mid-turn: the workspace its repository is open in
+		[[ -n $pane || -n $workspace ]] || { workspace=auto; where="window"; }
+	fi
 fi
 
 if $codex && [[ -z $cwd && -n $resume$fork && -r $HOME/.codex/fleet/records/$resume$fork.json ]]; then
@@ -375,12 +419,23 @@ fi
 # CLAUDE_CONFIG_DIR, which is the other account's whenever the folders differ
 acct_env_args=()
 acct_load
-if ! $codex && [[ -n $ACCT_NAMES ]]; then
+if ! $codex && [[ -z $t3_ui && -n $ACCT_NAMES ]]; then
 	if [[ -z $account ]]; then
 		fresh=new
 		[[ -n $fork$resume ]] && fresh=""
 		acct_start "$cwd" $fresh
 		account=$ACCT
+	fi
+	# A launch hold applies even to an explicit archive restore or switch.
+	# Check before opening a pane, especially before --replace can close one.
+	if ! $shell && [[ -r $ACCT_LIM_FILE ]]; then
+		launch_dir=$(cd -P -- "$cwd" && pwd -P) || die "cannot resolve $cwd"
+		while read -r rule_account rule_dir rule_kind _; do
+			[[ $rule_kind == no-spawn ]] || continue
+			if acct_covers "$rule_account" "$rule_dir" "$account" "$launch_dir"; then
+				die "new $account sessions paused here by account-limits"
+			fi
+		done <"$ACCT_LIM_FILE"
 	fi
 	acct_env "$account" || die "no account \"$account\" in $ACCT_FILE"
 	acct_env_args=("${ACCT_ENV[@]}")
@@ -393,12 +448,12 @@ sid=""
 if [[ -n $resume ]]; then
 	sid=$resume
 else
-	$codex || $shell || sid=$(uuidgen | tr 'A-F' 'a-f')
+	$codex || $shell || [[ -n $t3_ui ]] || sid=$(uuidgen | tr 'A-F' 'a-f')
 fi
 
 # A fresh session is named for its topic: Jacob sees names, never panes, and meiolol-57
 # says nothing. A resume or fork keeps its own
-if [[ -z $name && -z $resume && -z $fork ]] && ! $shell && ! $codex; then
+if [[ -z $name && -z $resume && -z $fork && -z $t3_ui ]] && ! $shell && ! $codex; then
 	base=${cwd%/}
 	base=${base##*/}
 	die "--name is required: <repo>-<topic>, e.g. ${base:-meiolol}-crawler or" \
@@ -439,7 +494,9 @@ if ! $shell && [[ $OSTYPE == linux* && -x $HOME/.claude/bin/wezterm ]]; then
 	wsl_agent=true  # setup.sh installs the Windows bridge only on WSL
 fi
 
-if $codex; then
+if [[ -n $t3_ui ]]; then
+	cmd=(env -u CLAUDE_CONFIG_DIR "${CLEAN_ENV[@]:1}" "$HOME/.claude/bin/cc-t3-ui" "$t3_ui")
+elif $codex; then
 	cmd=(env -u CLAUDE_CONFIG_DIR "${CLEAN_ENV[@]:1}")
 	cmd+=("CC_CODEX_NAME=$name" "CC_FLEET_TRANSFER=$transfer")
 	# the spawner hears when the task's turn ends, as notify_when_idle tells a Claude peer
@@ -476,9 +533,13 @@ else
 	else
 		cmd=("${CLEAN_ENV[@]}")
 	fi
+	# A resume on the other account stops at a dialog no agent may answer. MeioSim only
+	# (Jacob, 22 Dec 2026): the whole conversation goes to that account
+	[[ -n $resume && $cwd == "$HOME/Projects/MeioSimEngine"* ]] &&
+		cmd+=(CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1)
 	# cc-context-nag: the first prompt is this one, not Jacob typing
 	[[ -n $prompt ]] && cmd+=(CC_SPAWN_PROMPT=1)
-	[[ -n $transfer ]] && print_sid=true
+	[[ -n $transfer && $ui != t3 ]] && print_sid=true
 	# A title alert rebuilds every Windows tab bar. Publish the fleet name
 	# once and let the existing registry and hooks report activity.
 	pane_title=$name
@@ -595,12 +656,98 @@ if $fill; then
 	fi
 fi
 
+# An empty thread first, then its pane, then the prompt: until t3_spawn.py is given that,
+# nothing runs, so every failure up to there can still end in a native agent or in none.
+# It takes the thread back by itself when fd 8 closes without a prompt
+t3_start() { # sets got to its first answer
+	local fifo
+	fifo=$(mktemp -d) && mkfifo "$fifo/in" "$fifo/out" || return 1
+	PATH="$HOME/.claude/bin:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" \
+		python3 -B "$@" <"$fifo/in" >"$fifo/out" 2>/dev/null &
+	exec 8>"$fifo/in" 9<"$fifo/out"
+	rm -rf "$fifo"
+	IFS= read -r got <&9
+}
+# Said to Jacob as well when he expects T3: an agent's stderr is not on his screen
+t3_native() {
+	# A handover has reserved its source for a T3 thread: it is told, and decides
+	[[ -z $transfer ]] || { echo "cc-spawn: $1" >&2; exit 3; }
+	echo "cc-spawn: native, not T3: $1" >&2
+	$dry || $asked_native || [[ -z $switch ]] || "$HOME/.claude/bin/wz" notify --quiet -- \
+		"${name:-A new agent} is native, not T3" "$1" </dev/null >/dev/null 2>&1
+}
+t3_thread=""
+t3_model=""
+switch=""
+asked_native=false
+if ! $shell && [[ -z $t3_ui ]]; then
+	[[ -z $ui && -z $transfer && -r $HOME/.config/wezterm/t3-default ]] &&
+		switch=$(tr 'A-Z,\r\n' 'a-z   ' <"$HOME/.config/wezterm/t3-default")
+	for word in $switch; do
+		[[ $word == claude || $word == codex || $word == handover ]] ||
+			echo "cc-spawn: ~/.config/wezterm/t3-default says \"$word\", only claude, codex and handover are known" >&2
+	done
+	[[ " $switch " == *" $provider "* ]] && ui=t3
+else
+	ui=native
+fi
+if [[ $ui == t3 ]]; then
+	why=""
+	$fleet_ui && why="--fleet-ui"
+	$ask && why="--ask"
+	[[ -n $fork ]] && why="--fork"
+	[[ -n $resume ]] && why="--resume"
+	[[ -n $replace ]] && why="--replace"
+	if [[ -n $why ]]; then
+		why="$why cannot run in T3 yet"
+		asked_native=true # a restore of twenty would be twenty toasts
+	else
+		self=${BASH_SOURCE[0]}
+		while [[ -L $self ]]; do
+			link=$(readlink "$self")
+			[[ $link == /* ]] || link="$(dirname "$self")/$link"
+			self=$link
+		done
+		t3_dir=$(cd "$(dirname "$self")/../fleet" && pwd)
+		home=""
+		[[ -n $account ]] && { home="acct_dir_$account"; home=${!home:-}; }
+		t3_args=(--provider "$provider" --cwd "$cwd" --home "$home" --name "$name"
+			--model "$model" --effort "$effort")
+		$worktree && t3_args+=("--worktree=$wtname")
+		[[ -n $access ]] && t3_args+=(--access "$access")
+		$print_sid && t3_args+=(--sid)
+		does=launch
+		$dry && does=check
+		got=""
+		t3_start "$t3_dir/t3_spawn.py" "$does" "${t3_args[@]}"
+		case $got in
+		0*)
+			IFS=$'\x1f' read -r _ t3_thread cwd t3_name t3_model t3_effort <<<"$got"
+			[[ $t3_name != *[[:cntrl:]]* ]] || die "invalid pane title"
+			cmd=(env -u CLAUDE_CONFIG_DIR "${CLEAN_ENV[@]:1}")
+			[[ -n ${T3CODE_HOME:-} ]] && cmd+=("T3CODE_HOME=$T3CODE_HOME")
+			cmd+=(sh -c 'printf "\033]2;%s\007" "$0"; exec "$@"' "$t3_name"
+				"$HOME/.claude/bin/cc-t3-ui" --pick "$t3_thread")
+			;;
+		4*) die "${got#*$'\x1f'}" ;;
+		*) why=${got#*$'\x1f'}; why=${why:-t3_spawn.py failed} ;;
+		esac
+		[[ -z $why ]] || exec 8>&- 9<&-
+	fi
+	[[ -n $why ]] && t3_native "$why"
+fi
+
 if $dry; then
 	at=""
 	case $where in --*) at=" of pane $host" ;; tab) at=" beside the tab of pane $anchor" ;; esac
 	printf 'would spawn %s%s%s in %s%s\n' "$where" "$at" \
 		"${window_ws:+ in workspace $window_ws}" "$cwd" "${replace:+, closing pane $pane}"
-	if $codex; then
+	if [[ -n $t3_ui ]]; then
+		printf '  cc-t3-ui %s\n' "$t3_ui"
+	elif [[ -n $t3_thread ]]; then
+		printf '  T3 thread, %s%s, full-access, titled %s, in cc-t3-ui <prompt, %s chars>\n' \
+			"$t3_model" "${t3_effort:+ $t3_effort}" "$t3_name" "${#prompt}"
+	elif $codex; then
 		mode=""
 		[[ -f $HOME/.config/wezterm/codex-full-access ]] && mode=" --yolo"
 		$ask && mode=" --sandbox workspace-write --ask-for-approval on-request"
@@ -626,6 +773,8 @@ if $dry; then
 	fi
 	exit 0
 fi
+
+$codex || $shell || [[ -n $t3_thread || -z $account ]] || acct_trust "$account" "$cwd"
 
 # On Windows, spawn into an existing window selects the new tab. Moving a pane
 # into that window appends a tab without selecting it, even if the user changed
@@ -801,11 +950,32 @@ else
 fi
 
 [[ $? == 0 && $new =~ ^[0-9]+$ ]] || die "wezterm would not open a pane"
+if [[ -n $t3_thread ]]; then
+	got=""
+	printf '%s' "$prompt" | jq -Rs . >&8
+	exec 8>&-
+	if [[ -n $prompt ]]; then IFS= read -r got <&9; else got=0; fi
+	exec 9<&-
+	case $got in
+	0*) ;;
+	3*)
+		# T3 has nothing of it, so this is the one point where another agent may start
+		wzcli kill-pane --pane-id "$new" >/dev/null 2>&1
+		t3_native "${got##*$'\x1f'}"
+		exec "$BASH" "${BASH_SOURCE[0]}" --native "${ARGS[@]}"
+		;;
+	*) $print_sid || [[ -n $transfer ]] && printf '%s\t-\t%s\t%s\n' "$new" "$t3_name" "$t3_thread"
+		die "T3 has not confirmed the prompt, so $t3_name may be running: look in its pane" \
+		"before retrying${got:+ (${got##*$'\x1f'})}" ;;
+	esac
+fi
 if $wsl_agent && [[ $where == tab || $where == window ]]; then
 	title=Claude
 	$codex && title=Codex
+	[[ -n $t3_ui ]] && title=T3
+	# A background Windows toast can retain the handover stderr pipe and block acceptance.
 	"$HOME/.claude/bin/wz" notify --quiet --pane "$new" --rank 0.1 -- \
-		"$title${name:+ · $name}" "New tab${window_ws:+ in $window_ws}" </dev/null >/dev/null
+		"$title${name:+ · $name}" "New tab${window_ws:+ in $window_ws}" </dev/null >/dev/null 2>&1
 elif [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
 	# Foreground tabs can use the GUI's MoveTab to sit beside their caller.
 	actions="$HOME/.claude/fleet/actions.d"
@@ -814,7 +984,11 @@ elif [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
 	printf 'tabbeside\t%s\t%s\n' "$new" "$anchor" >"$tmp" &&
 		mv -f "$tmp" "$actions/$(date +%s)-$$-$RANDOM" || rm -f "$tmp"
 fi
-if $print_sid && [[ -n $sid ]]; then
+if [[ -n $t3_thread ]] && { $print_sid || [[ -n $transfer ]]; }; then
+	sid=${got#0}
+	sid=${sid#$'\x1f'}
+	printf '%s\t%s\t%s\t%s\n' "$new" "${sid:--}" "$t3_name" "$t3_thread"
+elif $print_sid && [[ -n $sid ]]; then
 	printf '%s\t%s%s\n' "$new" "$sid" "${name:+$'\t'$name}"
 else
 	printf '%s\n' "$new"

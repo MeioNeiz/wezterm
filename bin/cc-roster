@@ -14,6 +14,7 @@ readonly REGISTRY="$HOME/.claude/sessions"
 readonly US=$'\x1f'
 readonly PANE_MAP="$HOME/.claude/wezterm-sessions"
 readonly PANE_STATE="$HOME/.claude/wezterm-state"
+readonly T3_PANES="$HOME/.claude/fleet/t3-panes"
 readonly DIGEST="$HOME/.claude/cache/fleet-digest"
 # Nothing else ever deletes these. Per-session caches go a week after their session.
 readonly REAP_STAMP="$HOME/.claude/cache/reap-stamp"
@@ -33,6 +34,7 @@ cc-roster - live Claude and Codex sessions, their state and their pane, without 
 
   cc-roster            sid, name, status, detail, pane, cwd, pid, seen, started
   cc-roster --provider <target>  claude or codex
+  cc-roster --t3 <target>    the T3 thread its pane shows (cc-t3-ui); exit 1 for any other
   cc-roster --pane <target>  just the pane id holding <target>
   cc-roster --sid <target>   just the session id of <target>
   cc-roster --row <target>   the whole row for <target>
@@ -50,6 +52,7 @@ execution", and an address that has since been renamed still lands.
   <pane>  <sid>  <status>  <waitingFor>  <seen_ms>
 
 Claude rows with a known folder append claude and cwd. Codex appends codex, name and cwd.
+A pane showing a T3 thread appends t3, name, cwd and thread, whichever provider it is.
 The hook states are left out: wezterm.lua reads those per pane already.
 USAGE
 }
@@ -61,7 +64,16 @@ case ${1:-} in
 --provider)
 	id=$("$0" --sid "${2:-}") || exit 1
 	[[ -n $id ]] || exit 1
-	if [[ -f $HOME/.codex/fleet/records/$id.json ]]; then echo codex; else echo claude; fi
+	if [[ -d $T3_PANES ]] && IFS=$'\t' read -r _ _ driver _ \
+		< <("$HOME/.claude/bin/cc-codex" t3 showing "$id" 2>/dev/null); then
+		if [[ $driver == codex ]]; then echo codex; else echo claude; fi
+	elif [[ -f $HOME/.codex/fleet/records/$id.json ]]; then echo codex; else echo claude; fi
+	exit 0 ;;
+--t3)
+	id=$("$0" --sid "${2:-}") || exit 1
+	[[ -n $id && -d $T3_PANES ]] || exit 1
+	link=$("$HOME/.claude/bin/cc-codex" t3 showing "$id" 2>/dev/null) || exit 1
+	printf '%s\n' "${link%%$'\t'*}"
 	exit 0 ;;
 --pane | --sid | --row | --name)
 	mode=${1#--}
@@ -166,8 +178,9 @@ fi
 # nothing downstream shows an address with a space in it.
 codex_rows=""
 files=("$REGISTRY"/*.json)
-if $host_procs && [[ -d $HOME/.codex/fleet/live ]]; then
+if $host_procs && [[ -d $HOME/.codex/fleet/live || -d $T3_PANES ]]; then
 	# Isolate malformed records and keep the validated pane with its native UUID.
+	# fleet/t3_link.py adds the panes that show a T3 thread.
 	codex_rows=$("$HOME/.claude/bin/cc-codex" registry --all) || exit 1
 	files=()
 fi
@@ -181,7 +194,8 @@ registry=$(jq -r '
 	    ((.statusUpdatedAt // .updatedAt // 0) | tostring),
 	    ((.startedAt // 0) | tostring),
 	    ([ (.formerNames // [])[]
-	       | select(.sessionId == $r.sessionId) | .name | key ] | join("\u001f")), (.fleetPane // "") ]
+	       | select(.sessionId == $r.sessionId) | .name | key ] | join("\u001f")), (.fleetPane // ""), (.t3 // ""),
+	    (if .t3only then "1" else "" end) ]
 	| @tsv' ${files[@]+"${files[@]}"} <(printf '%s\n' "$codex_rows") 2>/dev/null)
 
 if [[ -z $registry && $mode != digest ]]; then
@@ -278,8 +292,10 @@ BEGIN {
 	sid = $1; name = $2; status = $3; detail = $4; cwd = $5; pid = $6
 	seen = $7; started = $8; former = $9
 	if (!(pid + 0 in alive)) next
+	# A second pane on one thread, or no session yet: only readers by pane want those
+	if ($12 != "" && digest_mode != "digest") next
 	pn = $10 != "" ? $10 : ((sid in pane) ? pane[sid] : "-")
-	if (pn != "-" && (pn in hook_state) && (hook_sid[pn] == "" || hook_sid[pn] == sid)) {
+	if (pn != "-" && $11 == "" && (pn in hook_state) && (hook_sid[pn] == "" || hook_sid[pn] == sid)) {
 		hs = hook_state[pn]
 		newer = (hook_at[pn] + 1) * 1000 > seen
 		quiet = (status == "idle" || status == "shell")
@@ -293,7 +309,7 @@ BEGIN {
 			if (hook_detail[pn] ~ /^resumes /) detail = hook_detail[pn]
 		}
 	}
-	if (digest_mode == "digest") print sid, name, status, detail, pn, cwd, pid, seen, started, former, $3, $4
+	if (digest_mode == "digest") print sid, name, status, detail, pn, cwd, pid, seen, started, former, $3, $4, $11, $12
 	else if (aliases) print sid, name, status, detail, pn, cwd, pid, seen, started, former
 	else print sid, name, status, detail, pn, cwd, pid, seen, started
 }' "$work/registry" | sort -t$'\t' -k9,9n |
@@ -306,14 +322,15 @@ BEGIN {
 		# Written whole then renamed, so the one-second Lua reader never sees half a file.
 		mkdir -p "${DIGEST%/*}" 2>/dev/null
 		cat >"$work/live"
-		cut -f1-10 "$work/live" >"$snapshot.$$" && mv -f "$snapshot.$$" "$snapshot"
+		awk -F'\t' '$14 == ""' "$work/live" | cut -f1-10 >"$snapshot.$$" && mv -f "$snapshot.$$" "$snapshot"
 		{
 			printf '#%s\n' "$(date +%s)"
 			awk -F'\t' -v OFS='\t' 'FILENAME == ARGV[1] { c[$1]=1; next }
+				$13 != "" { print $5,$1,$11,$12,$8,"t3",$2,$6,$13; next }
 				$5 != "-" { if ($1 in c) print $5,$1,$11,$12,$8,"codex",$2,$6
 					else if (substr($6,1,1)=="/") print $5,$1,$11,$12,$8,"claude",$6
 					else print $5,$1,$11,$12,$8 }' \
-				<(printf '%s\n' "$codex_rows" | jq -r 'select(.fleetPane) | .sessionId') "$work/live"
+				<(printf '%s\n' "$codex_rows" | jq -r 'select(.fleetPane and (.t3 | not)) | .sessionId') "$work/live"
 			# Display hints only. Never enter the roster, session map or restore list.
 			if $host_procs && [[ -x $HOME/.claude/bin/cc-codex ]]; then
 				"$HOME/.claude/bin/cc-codex" picker --registered < <(awk -F'\t' '{print $5 "\t" $1}' "$work/live") || :
@@ -378,5 +395,10 @@ reap() {
 	return 0
 }
 
-[[ $mode == digest ]] && reap
+if [[ $mode == digest ]]; then
+	reap
+	# T3's agents have no status line to write their limits
+	[[ -r $HOME/.claude/bin/cc-account ]] &&
+		(source "$HOME/.claude/bin/cc-account" --lib && acct_t3_limits)
+fi
 exit "$rc"

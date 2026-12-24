@@ -286,6 +286,8 @@ Two things that are not obvious and cost a while to find:
   script exists to prevent. It announces itself as one line of warning in a pane nobody
   is watching. `cc-spawn` clears the environment, and is why every launcher goes through
   it rather than calling `wezterm cli spawn -- claude` directly.
+- `cc-spawn --t3` / `--native`: a new agent in T3 or in its own terminal UI. Which is the
+  default, and what stays native: "The launcher" in `docs/notes/t3-ui.md`
 - **a bare word in a cc-spawn argument list ends the options.** Its parser breaks on the
   first non-flag so that a prompt needs no `--`, which means anything after that word is
   prompt. cc-handover held `--tab` and `--window` as the bare words `tab` and `window` and
@@ -416,6 +418,20 @@ loop held open for the whole grace taking its successor's messages (meiolol-meio
 gave the name up hands it over when it closes. A source with no pane runs outside wezterm
 and nothing types into it, so its successor keeps `-next`.
 
+**Into T3** (`--new --t3`, or `handover` beside the provider in
+`~/.config/wezterm/t3-default`; `fleet/t3_handover.py`): from a native session or a T3
+thread, Claude or Codex, to either. T3 cannot be typed into, so this way is another one: the
+source is reserved (`~/.codex/fleet/transfers`) once its turn is over, the new thread starts
+as `NAME-next` and has the work from its `cc-codex accept` on. Then the source closes (a T3
+thread is renamed `NAME-old` and archived, which T3 can undo) and the thread is retitled
+`NAME`. Until the accept the source has the work, and a launch that is refused, or a new
+thread that stops without accepting (archived), gives it back with a toast. `--keep` closes
+it ten minutes after the last typing. A ledger's leader and a native Codex stay open, frozen,
+and the new one keeps `NAME-next`. Access is the source's: T3 asks where the source did.
+`cc-codex status` lists the open ones, the log is `~/.codex/fleet/into-t3.log`. From the
+switch, T3 not running means the native way; with `--t3` it means no. Our watchers there
+start through `t3_spawn.outlive`: T3 kills whatever a Claude session of its own started.
+
 A name is never moved onto one a third live session already holds: two successors of one
 source both took `smart-numbers-2f` (2026-11-23), the second given it before spawning, the
 first by ccx once the source had closed. cc-handover checks the roster first and, when
@@ -523,6 +539,13 @@ fork keeps the stop rule: it reads its context warm only on its own account.
 - `cc-account login <name>` signs a folder in from a plain shell (`! cc-account login
   personal`); `cc-account status` says who is signed in where
 
+**`wz send` to a T3 thread** is read in the turn it is on, at the next step (`deliveryIntent:
+auto`; T3 moves a command running over 3s to the background), as in a terminal session. Queued
+as a turn of its own, two such waited 7 and 8 minutes on 24 Dec. `--later` still does that, for
+what can wait, and the fleet's own notices use it. Whoever started the thread hears of the end
+of the turn either way. During a question, a compaction or a handover it is the next turn
+regardless, and so is a /command. wz says which it was.
+
 **Moving a running session**: `cc-account switch [T] [--to <name>]` queues it in
 `fleet/switch/<sid>`, and once its turn has ended with nothing but servers left in its
 background, `cc-spawn --replace <pane> --resume <sid>`: a pane split from the old one whose
@@ -602,14 +625,19 @@ folder's nearest cap `week 19/23%`), red with `STOPPED` at a cap. Rate limits ar
 
 ## cc-t3: T3 Code threads
 
-A T3 thread is a normal Claude session that T3 drives: `cc-t3 open` resumes it in a pane,
-and T3 carries on once that pane closes. `cc-t3 --help` has the commands and exit codes,
-`docs/notes/t3.md` what was measured.
+Press Enter on a T3 thread in the board or run `cc-t3 open <name> --new-tab` to
+resume in native Claude Code. Native turns stay in Claude's local transcript.
+T3 does not display them. Use `/exit` before switching back to T3. The guard blocks
+T3 sends while native Claude holds the session.
 
-- **One side at a time.** Both open and both talking splits the transcript for good.
-  `cc-t3 send` and `hooks/cc-t3-guard.sh` refuse while a terminal holds the session,
-  `cc-t3 open` while T3 is mid-turn
-- T3's history never shows turns made in a pane, though its Claude knows them
+- For shared history with the Windows UI, use `cc-t3 open <name> --synced --new-tab`
+  or `cc-t3 chat <name>` in the current shell. This simple chat prints each reply
+  when it finishes.
+- `/history` refreshes the last 12 messages, including turns from the UI. After a
+  connection error, check it before resending. The chat never retries a send.
+- `/multi` starts a multiline message. Finish with `/send` or discard with `/cancel`.
+  Use `/quit` to close the chat.
+- See `cc-t3 --help` for exit codes and `docs/notes/t3.md` for verification.
 - The work login needs that provider's homePath empty, any other its own config folder
 - `t3_db` in cc-t3 is the only reader of T3's private database: the place to look when a
   T3 update breaks something

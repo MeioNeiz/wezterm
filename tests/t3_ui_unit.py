@@ -1,0 +1,4126 @@
+"""The T3 UI's parts without a server: python3 -B tests/t3_ui_unit.py"""
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO/'fleet'))
+import t3_client  # noqa: E402
+import t3_link  # noqa: E402
+import t3_safety  # noqa: E402
+import t3_setup  # noqa: E402
+import t3_ui  # noqa: E402
+import t3_vim  # noqa: E402
+from t3_demo import demo_id, sample_id  # noqa: E402
+from t3_input import Editor, Keys  # noqa: E402
+from t3_select import CHOSEN, invert  # noqa: E402
+from t3_setup import title_of  # noqa: E402
+from t3_view import ANSI, SOURCE, Shell, Thread, clean, cut, draw, fit, markdown, width, wrap  # noqa: E402
+
+# Not whoever runs this: their editorMode would turn typing into commands
+t3_vim.SETTINGS = Path(os.devnull)
+SID = '00000001-0000-4000-8000-000000000000'
+
+
+class Input(unittest.TestCase):
+    def test_keys_however_the_bytes_are_split(self):
+        data = ('hé日\r\x1b\r\n\x1b[A\x1b[1;5D\x1b[5~\x1b[<64;3;4M\x1b[13;2u\x1b[99;5u\x03'
+                '\x1b[200~a\r\nb\x1b[Ac\x1b[201~z').encode()
+        want = [('key', 'enter'), ('key', 'm-enter'), ('key', 'c-j'), ('key', 'up'),
+                ('key', 'c-left'), ('key', 'pgup'), ('wheel', -1), ('key', 's-enter'),
+                ('key', 'c-c'), ('key', 'c-c'), ('paste', 'a\nb\x1b[Ac')]
+        for size in (1, 2, 3, 7, len(data)):
+            keys, got = Keys(), []
+            for i in range(0, len(data), size):
+                got += keys.feed(data[i:i + size])
+            text = ''.join(v for k, v in got if k == 'text')
+            self.assertEqual(text, 'hé日z')
+            self.assertEqual([g for g in got if g[0] != 'text'], want)
+
+    def test_a_lone_escape_waits_for_silence(self):
+        keys = Keys()
+        self.assertEqual(keys.feed(b'\x1b'), [])
+        self.assertEqual(keys.flush(), [('key', 'esc')])
+        keys.feed(b'\x1b[200~half')
+        self.assertEqual(keys.flush(), [])
+
+    def test_invalid_bytes_do_not_stall(self):
+        self.assertEqual(Keys().feed(b'\xff\xfeok'), [('text', 'ok')])
+
+    def test_editing(self):
+        e = Editor('one two\nthree')
+        e.key('home')
+        e.insert('\x1b[31mx')
+        self.assertEqual(e.text, 'one two\n[31mxthree')
+        e.set('one two')
+        e.key('c-w')
+        self.assertEqual(e.text, 'one ')
+        e.key('c-y')
+        self.assertEqual(e.text, 'one two')
+
+    def test_rows_cover_the_text_and_the_cursor_moves_through_them(self):
+        e = Editor('日本語日本語 word word word\n\nlast ' + 'x' * 30)
+        for limit in (7, 10, 33):
+            rows = e.layout(limit)
+            for a, b in rows:
+                self.assertLessEqual(width(e.text[a:b].rstrip()), limit)
+            self.assertEqual(''.join(e.text[a:b] for a, b in rows), e.text.replace('\n', ''))
+            e.at, seen = 0, [0]
+            while e.vertical(1, limit):
+                seen.append(e.row(e.layout(limit)))
+            self.assertEqual(seen, list(range(len(rows))))
+
+
+class View(unittest.TestCase):
+    def item(self, kind, **more):
+        return {'id': kind, 'type': kind, 'status': 'completed', 'startedAt': None,
+                'completedAt': None, 'ordinal': 1, 'title': None, **more}
+
+    def test_nothing_is_wider_than_the_screen(self):
+        text = ('# Head **x**\n- item `code` ' + 'word ' * 40 + '\n> quote 日本語' * 9 +
+                '\n```py\n' + 'x' * 200 + '\n```\n| a | ' + 'b' * 90 + ' |\n---')
+        items = [self.item('assistant_message', text=text), self.item('user_message', text=text),
+                 self.item('reasoning', text=text), self.item('todo_list', steps=[{'step': text}]),
+                 self.item('command_execution', input=text, output=text),
+                 self.item('file_change', fileName='f' * 99, diffStr='+a\n-' + 'b' * 99),
+                 self.item('error', failure={'message': text}),
+                 self.item('system_notice', message=text),
+                 self.item('something_new', title='New', message=text)]
+        for limit in (24, 80):
+            for expanded in (False, True):
+                for item in items:
+                    rows = draw(item, limit, expanded)
+                    self.assertTrue(rows, item['type'])
+                    for row in rows:
+                        self.assertLessEqual(width(row), limit, (item['type'], row))
+                        self.assertNotIn('\n', row)
+
+    def test_control_sequences_never_get_through(self):
+        nasty = 'a\x1b]2;title\x07b\x1b[2Jc\x9bd\u202ee\rf\x1bPq\x1b\\g'
+        self.assertNotRegex(clean(nasty), '[\x00-\x08\x0b-\x1f\x7f-\x9f\u202e]')
+        for kind, key in (('assistant_message', 'text'), ('user_message', 'text'),
+                          ('command_execution', 'output'), ('something_new', 'title')):
+            for row in draw(self.item(kind, **{'input': '', key: nasty}), 80, True):
+                self.assertNotRegex(re.sub(r'\x1b\[[0-9;]*m', '', row), '[\x00-\x1f\x7f-\x9f]')
+
+    def test_markdown_keeps_what_was_said(self):
+        plain = re.sub(r'\x1b\[[0-9;]*m', '', '\n'.join(markdown(
+            'a * b * c and snake_case_name **bold** `x**y**`\n```\n  keep  this\n```', 80)))
+        self.assertEqual(plain, 'a * b * c and snake_case_name bold x**y**\n    keep  this')
+
+    def test_streaming_markdown_reuses_only_stable_lines(self):
+        cache = {}
+        for w, text in [(28, 'one\n```sh\n  ok'), (28, 'one\n```sh\n  ok\nnext'),
+                        (28, 'one\n```sh\n  ok\nnext\n```\n**done**'),
+                        (28, 'one\nreplacement'), (14, 'one\nreplacement')]:
+            self.assertEqual(markdown(text, w, cache), markdown(text, w))
+
+    def test_wrap_and_fit(self):
+        self.assertEqual([ANSI.sub('', r) for r in wrap('aa bb cc', 5)], ['aa bb', 'cc'])
+        self.assertEqual([ANSI.sub('', r) for r in wrap('x' * 12, 5)], ['xxxxx', 'xxxxx', 'xx'])
+        self.assertEqual(fit('日本語', 5), '日本…')
+
+    def test_a_second_list_leaving_a_project_out(self):
+        one, two, new = ({'id': i, 'title': i} for i in ('one', 'two', 'new'))
+        s = Shell()
+
+        def snapshot(projects, threads):
+            s.apply({'kind': 'snapshot', 'snapshot': {'projects': projects, 'threads': threads}})
+        snapshot([one, two], [{'id': 't'}])
+        snapshot([{**one, 'title': 'changed'}], [])
+        self.assertEqual([p['title'] for p in s.projects.values()], ['changed', 'two'])
+        self.assertEqual(list(s.threads), ['t'])
+        s.apply({'kind': 'project.removed', 'projectId': 'two'})
+        self.assertEqual(list(s.projects), ['one'])
+        # A whole one, as after a lost connection
+        snapshot([new], [{'id': 't'}])
+        self.assertEqual(list(s.projects), ['new'])
+
+    def test_projects_alone_do_not_empty_the_list(self):
+        s, thread = Shell(), {'id': 't', 'title': 'A b', 'projectId': 'p', 'updatedAt': 'x'}
+
+        def snap(threads):
+            return {'kind': 'snapshot', 'snapshot': {'projects': [], 'threads': threads}}
+        s.apply(snap([thread]))
+        s.apply(snap([]))
+        self.assertEqual(s.find('a-B'), thread)
+        s.apply({'kind': 'thread.updated', 'location': 'active', 'thread': {**thread, 'id': 'u'}})
+        self.assertRaisesRegex(ValueError, 'names 2', s.find, 'a b')
+        s.apply({'kind': 'thread.removed', 'location': 'active', 'threadId': 'u'})
+        self.assertEqual(len(s.rows()), 1)
+
+    def test_old_events_change_nothing(self):
+        t = Thread('t')
+        empty = {k: [] for k in ('runs', 'turnItems', 'runtimeRequests', 'messages',
+                                 'providerThreads')}
+        t.apply({'kind': 'snapshot', 'snapshotSequence': 5,
+                 'projection': {'thread': {'id': 't', 'title': 'x'}, **empty}})
+        run = {'id': 'r', 'ordinal': 1, 'status': 'running'}
+        t.apply({'kind': 'event', 'sequence': 5, 'event': {'type': 'run.updated', 'payload': run}})
+        self.assertEqual(t.state(), 'idle')
+        t.apply({'kind': 'event', 'sequence': 6, 'event': {'type': 'run.updated', 'payload': run}})
+        self.assertEqual(t.state(), 'working')
+
+
+class Find(unittest.TestCase):
+    def setUp(self):
+        self.shell = Shell()
+        self.ids = [f'thread:project:{n}:{end}' for n, end in
+                    ((1, 'aa-6dd0f1'), (2, 'bb-77aa01'), (3, 'cc-77aa01'), (4, 'dd-123456'))]
+        for tid, title in zip(self.ids, ('Gear search', 'Rings', 'Belts', '6dd0f1')):
+            self.shell.threads[tid] = dict(id=tid, title=title, projectId='p')
+
+    def one(self, want, n):
+        self.assertEqual(self.shell.find(want)['id'], self.ids[n], want)
+
+    def refused(self, want, *ns):
+        with self.assertRaises(ValueError) as caught:
+            self.shell.find(want)
+        for n in ns:
+            self.assertIn(self.ids[n], str(caught.exception))
+        self.assertTrue(ns or 'no T3 thread' in str(caught.exception))
+
+    def test_what_the_header_shows_can_be_typed(self):
+        for want in ('Gear search', 'gear-search', '@gear-search', self.ids[0], 't3:' + self.ids[0]):
+            self.one(want, 0)
+        self.one('t3:123456', 3)
+
+    def test_a_tail_is_six_or_more(self):
+        self.one('aa-6dd0f1', 0)
+        self.refused('d0f1')
+        self.refused('t3:23456')
+        self.refused('')
+
+    def test_more_than_one_is_refused_with_full_ids(self):
+        self.refused('77aa01', 1, 2)
+        self.refused('t3:77aa01', 1, 2)
+        # One thread's title is another's tail
+        self.refused('6dd0f1', 0, 3)
+        self.shell.threads[self.ids[1]]['title'] = 'gear  SEARCH'
+        self.refused('@gear-search', 0, 1)
+        self.one(self.ids[0], 0)
+
+    def test_the_list_filters_by_what_it_shows(self):
+        for words in ('t3:6dd0f1', '@gear-search', 'gear t3:6dd'):
+            self.assertEqual([t['id'] for t in self.shell.rows(words)], [self.ids[0]], words)
+
+    def test_idle_threads_stay_in_the_list_the_recent_first(self):
+        s = Shell()
+        s.apply({'kind': 'snapshot', 'snapshot': {'projects': [], 'threads': [
+            {'id': str(n), 'title': f'n{n}', 'projectId': 'p',
+             'updatedAt': f'2026-12-{n:02}T00:00:00Z'} for n in range(1, 25)]}})
+        self.assertEqual([t['id'] for t in s.rows()], [str(n) for n in range(24, 0, -1)])
+        self.assertEqual([t['id'] for t in s.rows('n3')], ['3'])
+
+
+class Provider(unittest.TestCase):
+    def thread(self, *runs, active=None):
+        t = Thread('t')
+        t.thread['activeProviderThreadId'] = active
+        t.providerThreads = {p: dict(id=p, driver=d, nativeThreadRef=dict(nativeId=p + '-sid'))
+                             for p, d in (('a', 'claudeAgent'), ('b', 'codex'))}
+        for n, (status, provider, *started) in enumerate(runs, 1):
+            t.apply(dict(kind='event', sequence=n, event=dict(type='run.updated', payload=dict(
+                id=n, ordinal=n, status=status, providerThreadId=provider,
+                startedAt='2026-12-24T00:00:00Z' if started != [None] else None))))
+        return t.sid(), t.provider().get('driver')
+
+    def test_which_session_a_thread_is_in(self):
+        a, b, none = ('a-sid', 'claudeAgent'), ('b-sid', 'codex'), (None, None)
+        done = ('completed', 'a')
+        for want, active, *runs in (
+                (none, None),
+                (a, 'a'),
+                (a, None, ('starting', 'a', None)),
+                (b, 'a', done, ('running', 'b')),
+                (a, 'b', done, ('completed', 'b'), done),
+                (a, 'a', done, ('queued', 'b', None)),
+                (a, 'a', done, ('cancelled', 'b', None)),
+                (b, 'a', done, ('interrupted', 'b')),
+                (a, 'b', done, ('rolled_back', 'b')),
+                (b, 'b', ('queued', 'a', None)),
+                (a, None, done, ('failed', None)),
+                # Its session is not known yet, and the last one is not it
+                (none, 'a', done, ('preparing', 'new', None))):
+            self.assertEqual(self.thread(*runs, active=active), want, (active, runs))
+
+
+class Safety(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        for d in ('.claude/sessions', '.claude/fleet/hold', '.codex/fleet/transfers',
+                  '.codex/fleet/live', '.claude/cache/context'):
+            (self.home/d).mkdir(parents=True)
+
+    def refused(self, **more):
+        args = dict(sid=SID, driver='claudeAgent', state='completed', ran=time.time(),
+                    home=self.home)
+        try:
+            t3_safety.check(**{**args, **more})
+        except t3_safety.Refused as error:
+            return error.kind
+
+    def register(self, path, **more):
+        (self.home/path).write_text(json.dumps({'sessionId': SID, 'pid': os.getpid(), **more}))
+
+    def test_open_elsewhere(self):
+        self.assertIsNone(self.refused())
+        self.register('.claude/sessions/1.json', entrypoint='t3-code')
+        self.assertIsNone(self.refused())
+        self.register('.claude/sessions/2.json', entrypoint='cli')
+        self.assertEqual(self.refused(allow_cold=True), 'held')
+        self.register('.claude/sessions/2.json', entrypoint='cli', pid=2**22 + 5)
+        (self.home/'.claude/sessions/3.json').write_text('{"half')
+        self.assertIsNone(self.refused())
+        self.register('.codex/fleet/live/7.json')
+        self.assertEqual(self.refused(driver='codex'), 'held')
+
+    def test_a_resume_that_has_not_registered_yet(self):
+        rows = [['4242', 'pts/1', f'claude --x --resume {SID}']]
+        real, t3_safety.processes = t3_safety.processes, lambda: rows
+        self.addCleanup(setattr, t3_safety, 'processes', real)
+        self.assertEqual(self.refused(), 'held')
+        (self.home/'.claude/sessions/4242.json').write_text('{"sessionId": "another"}')
+        self.assertIsNone(self.refused())
+        (self.home/'.claude/sessions/4242.json').unlink()
+        for tty, command in (('?', rows[0][2]), ('pts/1', f'vim resume {SID}')):
+            rows[0][1:] = [tty, command]
+            self.assertIsNone(self.refused())
+
+    def test_holds_transfers_and_cold(self):
+        old = time.time() - 4000
+        self.assertEqual(self.refused(ran=old), 'cold')
+        self.assertIsNone(self.refused(ran=old, allow_cold=True))
+        self.assertIsNone(self.refused(ran=old, state='waiting'))
+        self.assertIsNone(self.refused(ran=old, driver='codex'))
+        (self.home/'.claude/cache/context'/SID).write_text(f'1\t2\t3\t{int(time.time()) + 60}\tx')
+        self.assertIsNone(self.refused(ran=old))
+        (self.home/'.codex/fleet/transfers'/SID).touch()
+        self.assertEqual(self.refused(), 'transfer')
+        (self.home/'.claude/fleet/hold'/SID).touch()
+        self.assertEqual(self.refused(allow_cold=True), 'hold')
+
+
+class Composer(unittest.TestCase):
+    def setUp(self):
+        app = self.app = t3_ui.App(Mock())
+        self.addCleanup(os.close, app.wake_r)
+        self.addCleanup(os.close, app.wake_w)
+        app.thread, app.drafts, app.link = Mock(loaded=True, ended=False), Mock(), True
+        app.thread.active.return_value = None
+        app.thread.queued.return_value = []
+        app.guard = Mock(return_value=Mock())
+        app.editor.set('hello')
+
+    def refused(self):
+        self.app.submit()
+        _, done = self.app.jobs.get_nowait()
+        done(t3_safety.Refused('cold', 'expired'))
+        self.app.client.command.assert_not_called()
+        self.assertEqual(self.app.editor.text, 'hello')
+        self.assertIn('Enter again', self.app.footer(80))
+
+    def test_cold_confirmation_disappears_at_send(self):
+        self.refused()
+        self.app.submit()
+        self.assertNotIn('Enter again', self.app.footer(80))
+        self.assertIn('Sending', self.app.footer(80))
+        run, done = self.app.jobs.get_nowait()
+        done(run())
+        self.app.client.command.assert_called_once()
+        self.assertNotIn('Enter again', self.app.footer(80))
+        self.assertNotIn('Sending', self.app.footer(80))
+
+    def test_changed_draft_cannot_confirm(self):
+        self.refused()
+        self.app.editor.set('different')
+        self.assertNotIn('Enter again', self.app.footer(80))
+        self.app.submit()
+        self.app.guard.assert_called_with(False)
+
+    def test_late_cold_inspection_cannot_cover_a_reply(self):
+        self.app.inspect()
+        _, done = self.app.jobs.get_nowait()
+        done(t3_safety.Refused('cold', 'expired'))
+        self.assertNotIn('expired', self.app.footer(80))
+
+
+class Sample(unittest.TestCase):
+    def app(self, tid='claude'):
+        from t3_demo import Demo
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app = t3_ui.App(Demo(), demo_id(tid), mail=True)
+        app.cache_root = tmp.name
+        app.demo = app.link = True
+        app.size = (35, 120)
+        app.guard = lambda *a: lambda: None
+        self.addCleanup(os.close, app.wake_r)
+        self.addCleanup(os.close, app.wake_w)
+        self.addCleanup(app.leave)
+        app.client.subscribe('shell', '', {})
+        self.process(app)
+        return app
+
+    def process(self, app):
+        while not app.events.empty():
+            _, name, event = app.events.get()
+            app.on_t3(name, event)
+
+    def plain(self, app, h=35, w=120):
+        app.size = (h, w)
+        return [ANSI.sub('', row) for row in app.frame(h, w)]
+
+
+class Ids(Sample):
+    T3 = 't3:' + sample_id('claude')[-6:]
+    SESSION = 'claude:' + sample_id('session/claude')[-6:]
+
+    def head(self, app, w):
+        row = self.plain(app, 35, w)[0]
+        self.assertLessEqual(width(row), w)
+        return row
+
+    def test_what_goes_first_when_it_is_narrow(self):
+        app = self.app()
+        order = ['@gear-search', 'personal', '17%', 'Opus 5.6', 'MeioSim']
+        for w, shown in ((30, 1), (40, 2), (54, 3), (66, 4), (80, 5), (120, 5)):
+            row = self.head(app, w)
+            self.assertEqual([x in row for x in order], [i < shown for i in range(5)], (w, row))
+            self.assertIn('● idle', row)
+            self.assertNotIn(self.T3, row)
+            self.assertNotIn(self.SESSION, row)
+        for w in range(12, 121):
+            row = self.head(app, w)
+            seen = [x in row for x in order]
+            self.assertEqual(seen, sorted(seen, reverse=True), row)
+
+    def test_the_account_and_when_it_is_not_the_folders(self):
+        app = self.app()
+        known, folder = app.accounts, app.folder('meio')
+        for home, want in ((('work', 'work', ''), 'personal, not work'),
+                           (('personal', 'work', str(int(time.time()) + 60)), 'personal till '),
+                           (('personal', 'personal', ''), 'personal ')):
+            known.folders = {folder: home}
+            row = self.head(app, 120)
+            self.assertIn('@gear-search  ' + ' ' * (want != 'personal ') + want, row)
+            self.assertEqual(t3_ui.ODD in app.frame(35, 120)[0], want != 'personal ')
+            self.assertIn('personal', self.head(app, 40))
+        known.homes = dict(personal='/x')
+        self.assertNotIn('personal', self.head(app, 120))
+        known.names = {}
+        self.assertNotIn('personal', self.head(app, 120))
+        self.assertIn('  codex ', self.head(self.app('codex'), 40))
+
+    def test_the_name_has_its_sessions_colour(self):
+        from unittest.mock import patch
+        app = self.app()
+        app.demo = False
+        app.jobs = queue.Queue()
+        sid, blue, pink = app.thread.sid(), '\x1b[38;2;1;2;3m', '\x1b[38;2;4;5;6m'
+
+        def name():
+            return app.frame(35, 120)[0].split('@gear')[0]
+        with patch.object(t3_ui, 'identity_colour', side_effect=[blue, pink, '']) as asked, \
+                patch.object(t3_ui, 'pins', return_value=[1, 1]) as pins:
+            def answer():
+                run, done = app.jobs.get_nowait()
+                done(run())
+            self.assertIn(t3_ui.TEXT, name())
+            self.assertEqual(asked.call_count, 0)
+            answer()
+            for _ in range(5):
+                self.assertIn(blue, name())
+            self.assertTrue(app.jobs.empty())
+            pins.return_value = [1, 2]
+            self.assertIn(blue, name())
+            answer()
+            self.assertIn(pink, name())
+            asked.assert_called_with(sid)
+            pins.return_value = [2, 2]
+            name()
+            answer()
+            self.assertIn(t3_ui.TEXT, name())
+            app.thread.providerThreads = {}
+            self.assertIn(t3_ui.TEXT, name())
+            self.assertTrue(app.jobs.empty())
+
+    def test_a_mode_is_shown_only_when_it_is_not_full_access(self):
+        app = self.app()
+        self.assertNotIn('full-access', '\n'.join(self.plain(app)))
+        app.thread.thread['runtimeMode'] = 'approval-required'
+        self.assertIn('approval-required  ● idle', self.head(app, 120))
+
+    def test_a_long_name_is_cut(self):
+        app = self.app()
+        app.thread.thread['title'] = 'A very long title about gear\nand rings'
+        row = self.head(app, 40)
+        self.assertNotIn('t3:', row)
+        self.assertRegex(row, r'@a-very-long.*…  personal +● idle')
+        self.assertIn('@a-very-long-title-about-gear-and-rings  personal', self.head(app, 80))
+
+    def test_no_title_still_has_an_address(self):
+        app = self.app()
+        app.thread.thread['title'] = ''
+        row = self.head(app, 60)
+        self.assertIn(self.T3, row)
+        self.assertNotIn('@', row)
+
+    def test_no_session_yet(self):
+        app = self.app()
+        for provider in ({}, dict(id='p', driver='codex')):
+            app.thread.providerThreads = {'p': provider}
+            row = self.head(app, 120)
+            self.assertNotRegex(row, 't3:|claude:|codex:|None')
+            app.identify()
+            panel = '\n'.join(self.plain(app))
+            self.assertIn('Session ID\nno session yet', panel)
+            self.assertNotIn('Provider', panel)
+            app.identity = None
+
+    def test_a_handoff_changes_the_session(self):
+        app = self.app()
+        app.identify()
+        self.assertIn('Provider\nclaude\n', '\n'.join(self.plain(app)))
+        new = dict(id='q', driver='codex', nativeThreadRef=dict(nativeId='019b-new-c0dec5'))
+        for seq, (kind, payload) in enumerate((
+                ('provider-thread.updated', new),
+                ('run.updated', dict(id='later', ordinal=2, status='completed', requestedAt='',
+                                     startedAt='x', providerThreadId='q'))), 1):
+            app.on_t3('thread ' + app.thread.id, dict(kind='event', sequence=seq, event=dict(
+                type=kind, payload=payload)))
+        panel = '\n'.join(self.plain(app))
+        self.assertIn('Provider\ncodex\nSession ID\n019b-new-c0dec5', panel)
+        app.key('key', 'esc')
+
+    def test_the_panel_can_be_copied(self):
+        app = self.app()
+        app.shell.projects['meio']['workspaceRoot'] = '/demo/A folder with  spaces/' + 'x' * 50
+        app.identify()
+        whole = [app.thread.id, sample_id('session/claude'), '@gear-search', self.T3,
+                 app.shell.projects['meio']['workspaceRoot']]
+        for w in (24, 40, 80):
+            rows = self.plain(app, 40, w)
+            for row in rows:
+                self.assertEqual(row, row.rstrip())
+                self.assertNotRegex(row, '[│─…]')
+                self.assertLessEqual(width(row), w)
+            for value in whole:
+                self.assertIn(value, ''.join(rows))
+        self.assertIn(app.thread.id, self.plain(app, 40, 100))
+
+    def test_cut_loses_nothing(self):
+        for text in ('a b  c ddd', '日本語 日本語', '/x y/' * 9):
+            for limit in range(4, 12):
+                rows = cut(text, limit)
+                rows = [ANSI.sub('', row) for row in rows]
+                self.assertEqual(''.join(rows), text)
+                self.assertTrue(all(width(r) <= limit and r == r.rstrip() for r in rows), rows)
+
+    def test_a_small_panel_scrolls(self):
+        app = self.app()
+        app.identify()
+        self.assertNotIn('/demo/MeioSim', '\n'.join(self.plain(app, 8, 40)))
+        for _ in range(9):
+            app.key('key', 'pgdn')
+            rows = self.plain(app, 8, 40)
+        self.assertIn('Terminal', '\n'.join(rows))
+
+    def test_two_threads_of_one_title(self):
+        app = self.app()
+        other = 't3:' + sample_id('second')[-6:]
+        for width_ in (60, 120):
+            app.picker = True
+            text = '\n'.join(self.plain(app, 35, width_))
+            self.assertIn(self.T3, text)
+            self.assertIn(other, text)
+        app.picker = False
+        with self.assertRaisesRegex(ValueError, 'names 2'):
+            app.shell.find('@gear-search')
+        app.open(app.shell.find(other)['id'])
+        self.process(app)
+        self.assertEqual(app.thread.id, demo_id('second'))
+        self.assertIn('@gear-search  codex', self.head(app, 120))
+
+    def test_id_keeps_no_draft(self):
+        app = self.app()
+        app.editor.set('/id')
+        app.submit()
+        self.assertIsNotNone(app.identity)
+        self.assertEqual(app.editor.text, '')
+
+
+class Pointer(Sample):
+    T3, SESSION = demo_id('claude'), sample_id('session/claude')
+
+    def paint(self, app, h=35, w=120):
+        from unittest.mock import patch
+        self.sent = []
+        with patch.object(t3_ui.os, 'get_terminal_size', return_value=(w, h)), \
+                patch.object(t3_ui.sys, 'stdout'), \
+                patch.object(t3_ui.os, 'write', side_effect=lambda fd, d: self.sent.append(d) or
+                             len(d)):
+            app.screen = []
+            app.paint()
+        self.assertNotIn(b'\x1b[900', b''.join(self.sent))
+        return [ANSI.sub('', row) for row in app.screen]
+
+    def click(self, app, x, y):
+        app.pressed = None
+        return self.mouse(app, ('press', (x, y)), ('release', (x, y)))
+
+    def mouse(self, app, *moves):
+        """What reached the clipboard"""
+        import base64
+        from unittest.mock import patch
+        sent = []
+        with patch.object(t3_ui.sys, 'stdout'), patch.object(
+                t3_ui.os, 'write', side_effect=lambda fd, d: sent.append(d)):
+            for kind, at in moves:
+                app.key(kind, at)
+        got = re.findall(rb'\x1b\]52;c;([^\x1b]*)\x1b\\', b''.join(sent))
+        self.assertLessEqual(len(got), 1)
+        return base64.b64decode(got[0]).decode() if got else None
+
+
+class Click(Pointer):
+    def check(self, app, rows, y, wanted):
+        """Every cell of a row: `wanted` is [(text on screen, what it copies)] in order"""
+        expected, at = [None] * 200, 0
+        for text, value in wanted:
+            start = rows[y].index(text, at)
+            at = start + len(text)
+            for x in range(width(rows[y][:start]), width(rows[y][:at])):
+                expected[x] = value
+        for x in range(width(rows[y]) + 2):
+            self.assertEqual(self.click(app, x, y), expected[x], (x, rows[y]))
+
+    def test_the_top_line_at_every_width(self):
+        app = self.app()
+        name, t3, session = (('@gear-search', 'gear-search'), ('t3:' + self.T3[-6:], self.T3),
+                             ('claude:' + self.SESSION[-6:], self.SESSION))
+        for w in (30, 40, 60, 80, 100, 120):
+            rows = self.paint(app, 35, w)
+            self.check(app, rows, 0, [name])
+            self.assertNotIn(t3[0], rows[0])
+            self.assertNotIn(session[0], rows[0])
+
+    def test_wide_characters_and_a_cut_name(self):
+        app = self.app()
+        for title in ('日本語 の 指輪', '指輪' * 30):
+            app.thread.thread['title'] = title
+            full = title.replace(' ', '-')
+            for w in (40, 60, 120):
+                rows = self.paint(app, 35, w)
+                shown = re.search(r'@\S+', rows[0])[0]
+                self.check(app, rows, 0, [(shown, full)])
+
+    def test_codex_and_the_note(self):
+        app = self.app('codex')
+        rows = self.paint(app)
+        app.editor.set('a draft')
+        self.assertTrue(self.click(app, rows[0].index('@review'), 0))
+        self.assertIn('copied name', app.footer(80))
+        self.assertIn('copied name', self.paint(app)[-1])
+        app.copied = app.copied[0], time.time() - 1
+        self.assertNotIn('copied', app.footer(80))
+        self.assertEqual(app.editor.text, 'a draft')
+
+    def test_each_row_of_the_panel(self):
+        app = self.app()
+        app.identify()
+        for w in (40, 120):
+            rows = self.paint(app, 40, w)
+            values = {'Agent': 'gear-search', 'Message address': 't3:' + self.T3[-6:],
+                      'T3 thread ID': self.T3, 'Provider': 'claude', 'Session ID': self.SESSION,
+                      'Project': 'MeioSim', 'Folder': '/demo/MeioSim', 'Terminal': None}
+            value = None
+            for y, row in enumerate(rows):
+                if row in values:
+                    value = values[row]
+                    self.assertIsNone(self.click(app, 0, y))
+                elif row and y and not row.startswith(('Click', 'copied')):
+                    self.assertEqual(self.click(app, 0, y), value, row)
+                    self.assertIsNone(self.click(app, width(row), y))
+            self.assertIsNotNone(app.identity)
+        self.assertIn('copied folder', self.paint(app, 40, 120))
+
+    def test_messages_and_the_thread_list(self):
+        app = self.app()
+        app.history = app.client.ledger(dict(id=self.T3))
+        app.show_mail = True
+        rows = self.paint(app)
+        mac = app.history[0]['to']['id']
+        y = next(i for i, r in enumerate(rows) if 'claude:' in r)
+        self.check(app, rows, y, [('claude:' + mac[-6:], mac)])
+        self.assertIn('copied claude id', self.paint(app)[0])
+        app.show_mail = False
+        for opened in ('c-p', 'c-x'):
+            app.copied = '', 0
+            app.key('key', opened)
+            rows = self.paint(app, 35, 130)
+            other = demo_id('second')
+            short = 't3:' + other[-6:]
+            y = next((i for i, r in enumerate(rows) if short in r), None)
+            if opened == 'c-p' or y is not None:
+                x = rows[y].index(short)
+                self.assertEqual(self.click(app, x, y), other)
+                self.assertIsNone(self.click(app, x - 1, y))
+                self.assertIsNone(self.click(app, 5, y))
+            self.assertEqual(app.thread.id, self.T3)
+            app.key('key', 'esc')
+
+    def test_what_lies_under_a_list_is_not_there(self):
+        app = self.app()
+        self.paint(app)
+        app.key('key', 'c-p')
+        self.paint(app)
+        self.assertNotIn(0, app.hits)
+
+    def test_a_click_never_answers_sends_or_moves(self):
+        for state in ('plain', 'focus', 'typed', 'addressing', 'recipient', 'help', 'review'):
+            app = self.app('permission' if state == 'focus' else 'claude')
+            if state == 'focus':
+                app.key('key', 'tab')
+            if state in ('typed', 'recipient'):
+                app.editor.set('words')
+            if state == 'recipient':
+                app.recipient = dict(name='x', target='t3:x', on='t3', mid='m', host=None)
+            if state == 'addressing':
+                app.key('text', '@')
+            app.help = state == 'help'
+            if state == 'review':
+                app.changes()
+            jobs = app.jobs.qsize(), app.mail_jobs.qsize()
+            rows = self.paint(app)
+            before = (app.editor.text, repr(app.focus), app.thread.id, app.recipient, app.help,
+                      app.review, app.top, app.follow)
+            for y in range(35):
+                for x in range(0, 120, 7):
+                    self.click(app, x, y)
+            self.assertEqual((app.editor.text, repr(app.focus), app.thread.id, app.recipient,
+                              app.help, app.review, app.top, app.follow), before, state)
+            self.assertEqual((app.jobs.qsize(), app.mail_jobs.qsize()), jobs, state)
+            self.assertTrue(rows)
+
+    def test_the_wheel_still_scrolls(self):
+        app = self.app()
+        self.paint(app, 14, 80)
+        app.key('wheel', -1)
+        self.assertFalse(app.follow)
+        app.identify()
+        self.paint(app, 8, 60)
+        app.key('wheel', 1)
+        self.paint(app, 8, 60)
+        self.assertEqual(app.id_scroll, 3)
+
+    def test_the_panel_can_be_frozen_to_drag(self):
+        app = self.app()
+        app.identify()
+        self.paint(app)
+        self.assertTrue(app.mouse)
+        app.key('key', 'm-c')
+        rows = self.paint(app)
+        self.assertFalse(app.mouse)
+        self.assertIn(self.SESSION, rows)
+        self.assertIsNone(self.click(app, 0, rows.index(self.SESSION)))
+        app.key('key', 'esc')
+        self.assertIsNotNone(app.identity)
+
+
+class Selecting(Pointer):
+    LONG = 'result = compute(alpha,  beta, "指輪の設定", [1, 2, 3])  # ' + 'keep  these  blanks ' * 4 + 'end'
+    CODE = ['\tif ready:', '\t\t' + LONG, '', '    four  blanks\tand a tab']
+    PROSE = 'A paragraph of words that has to wrap on both of the widths this is drawn at, ' \
+        'and then goes on for some more of them'
+
+    def show(self, app, *items, h=60, w=110):
+        app.thread.turnItems = {
+            f'i{n}': {'id': f'i{n}', 'ordinal': n, 'runId': 'run', 'status': 'completed', **item}
+            for n, item in enumerate(items)}
+        app.thread.timeline = None
+        return self.paint(app, h, w)
+
+    def spot(self, rows, words, last=False):
+        """The cell of the first or the last character of some words"""
+        y = next(y for y, row in enumerate(rows) if y and words in row)
+        at = rows[y].index(words)
+        return width(rows[y][:at + (len(words) if last else 1)]) - 1, y
+
+    def drag(self, app, a, b):
+        app.pressed = None
+        got = self.mouse(app, ('press', a), ('drag', b), ('release', b))
+        self.assertEqual(app.copied_note(),
+                         f'copied {len(got)} character' + 's' * (len(got) != 1) if got else '')
+        return got
+
+    def everything(self, app):
+        """Drag over all of the text"""
+        rows = app.body['rows']
+        return self.drag(app, (0, 1), (app.size[1] - 1, len(rows)))
+
+    def both(self, *items, expanded=False):
+        for w in (50, 110):
+            app = self.app()
+            app.expanded = expanded
+            rows = self.show(app, *items, w=w)
+            yield app, rows, w
+
+    def message(self, text):
+        return dict(type='assistant_message', text=text)
+
+    def test_code_is_copied_as_it_was_written(self):
+        code = '\n'.join(self.CODE)
+        for fence in ('```py', '```'):
+            for app, rows, w in self.both(self.message(f'Here:\n\n{fence}\n{code}\n```\n\nDone.')):
+                self.assertEqual(self.everything(app), f'Here:\n\n{code}\n\nDone.')
+
+    def test_a_tab_is_a_tab_wherever_it_is(self):
+        code = '\tone\n\t\ttwo'
+        for app, _, w in self.both(dict(type='user_message', text=code)):
+            self.assertEqual(self.everything(app), code)
+        for app, _, w in self.both(self.message('- a\n\t- b\tc')):
+            self.assertEqual(self.everything(app), '- a\n\t- b\tc')
+
+    def test_prose_joins_and_keeps_its_own_breaks(self):
+        text = f'{self.PROSE}\nsecond  line\n\n{self.PROSE}'
+        for app, rows, w in self.both(self.message(text)):
+            self.assertEqual(self.everything(app), text)
+        for app, rows, w in self.both(dict(type='user_message', text=text)):
+            self.assertEqual(self.everything(app), text)
+
+    def test_marks_that_are_not_seen_are_not_copied(self):
+        text = '# Title\n\nSome **bold** and `code  here` and *slant*.\n\n> ' + self.PROSE
+        want = f'Title\n\nSome bold and code  here and slant.\n\n{self.PROSE}'
+        for app, rows, w in self.both(self.message(text)):
+            self.assertEqual(self.everything(app), want)
+
+    def test_a_nested_list(self):
+        text = f'- first\n  - {self.PROSE}\n    - third\n* star\n1. one\n   2) two'
+        for app, rows, w in self.both(self.message(text)):
+            self.assertIn('•', '\n'.join(rows))
+            self.assertEqual(self.everything(app), text)
+
+    def test_a_table(self):
+        text = '| name | value |\n|---|---|\n| 指輪 | 12 |\n| long | ' + 'word ' * 20 + '|'
+        for app, rows, w in self.both(self.message(text)):
+            self.assertEqual(self.everything(app), text)
+
+    COMMAND = "find . -name '*.py'  -print0 | xargs -0 grep -n 'a  b' " + '--include=x ' * 12 + '| head'
+
+    def tool(self, command, output=''):
+        return dict(type='command_execution', input=command, output=output,
+                    startedAt='2026-12-24T00:00:00Z', completedAt='2026-12-24T00:00:09Z')
+
+    def test_a_long_command_is_whole(self):
+        for app, rows, w in self.both(self.tool(self.COMMAND)):
+            self.assertIn('…', rows[1])
+            self.assertEqual(self.everything(app), self.COMMAND)
+            # Short of the cut, only what is under the mouse
+            end = self.spot(rows, '*.py', True)
+            self.assertEqual(self.drag(app, self.spot(rows, 'find'), end), "find . -name '*.py")
+
+    def test_a_command_of_several_lines(self):
+        command = 'cd x &&\n\tmake  all\n' + 'echo ' + 'y' * 150
+        for expanded in (False, True):
+            for app, rows, w in self.both(self.tool(command), expanded=expanded):
+                self.assertEqual(self.everything(app), command)
+
+    def test_output_under_a_command(self):
+        output = 'a\tb\n  ' + 'path/' * 40 + 'end\nlast'
+        for expanded in (False, True):
+            for app, rows, w in self.both(self.tool('ls', output), expanded=expanded):
+                self.assertEqual(self.everything(app), 'ls\n' + output if expanded else 'ls')
+
+    def test_wide_characters_and_the_middle_of_lines(self):
+        text = '最初の行 指輪の設定を変える\nplain middle line\n最後の行です、はい'
+        for app, rows, w in self.both(self.message(text)):
+            a, b = self.spot(rows, '指輪'), self.spot(rows, '行です', True)
+            want = '指輪の設定を変える\nplain middle line\n最後の行です'
+            self.assertEqual(self.drag(app, a, b), want)
+            self.assertEqual(self.drag(app, b, a), want, 'dragged upwards')
+            # Either half of a wide character is that character
+            self.assertEqual(self.drag(app, a, (a[0] + 1, a[1])), '指輪')
+
+    def test_over_several_messages(self):
+        for app, rows, w in self.both(dict(type='user_message', text='ask me'),
+                                      self.message('I answer'), self.tool('ls', 'out')):
+            self.assertEqual(self.everything(app), 'ask me\n\nI answer\n\nls')
+
+    def test_what_runs_in_the_background(self):
+        app = self.app()
+        t = app.thread
+        for n in (0, 1, 2):
+            jobs = [dict(kind='command', command='sleep 9', description='Run the\ntests'),
+                    dict(kind='command', command='make all')][:n]
+            t.providerThreads = {k: dict(p, pendingBackgroundTasks=jobs)
+                                 for k, p in t.providerThreads.items()}
+            rows = [ANSI.sub('', r) for r in app.below(60) if 'background' in ANSI.sub('', r)]
+            self.assertEqual(rows, [[], ['◌ In the background: Run the tests'],
+                                    ['◌ 2 in the background: Run the tests · make all']][n])
+            self.assertTrue(all(width(r) <= 24 for r in app.background_rows(24)))
+        app.expanded = True
+        self.assertEqual(len(app.background_rows(60)), 2)
+
+    def test_a_tool_is_one_line_once_it_is_done(self):
+        def rows(expanded=False, **kw):
+            item = dict(self.tool('ls -la | head', 'one\ntwo'), **kw)
+            return [re.sub(r' \d+s$', '', ANSI.sub('', r).rstrip())
+                    for r in draw(item, 80, expanded)]
+
+        self.assertEqual(rows(status='completed'), ['● Bash ls -la | head'])
+        self.assertEqual(rows(status='completed', outputOmitted=True), ['● Bash ls -la | head'])
+        said = dict(description='List the files')
+        self.assertEqual(rows(status='completed', **said), ['● Bash List the files  ls -la | head'])
+        # Its own words alone would hide what runs, or what went wrong
+        self.assertEqual(rows(status='failed', **said),
+                         ['✗ Bash List the files', '  │ ls -la | head', '  │ one', '  │ two'])
+        self.assertEqual(rows(status='running', **said),
+                         ['◌ Bash List the files', '  │ ls -la | head', '  │ one', '  │ two'])
+        self.assertEqual(rows(status='completed', description='ls -la | head'),
+                         ['● Bash ls -la | head'])
+        self.assertEqual(rows(True, status='completed', **said),
+                         ['● Bash List the files', '  │ ls -la | head', '  │ one', '  │ two'])
+
+    def test_tools_by_what_they_are_about(self):
+        def row(tool, given):
+            return ANSI.sub('', draw(dict(type='dynamic_tool', toolName=tool, input=given,
+                                          status='completed'), 80, False)[0]).rstrip()
+        self.assertEqual(row('Read', {'offset': 3, 'file_path': '/a/b.py'}), '● Read /a/b.py')
+        self.assertEqual(row('mcp__t3-code__t3_thread_update', {'title': 'x'}),
+                         '● t3-code - t3 thread update title: x')
+        self.assertEqual(row('SendMessage', {'to': 'bob', 'summary': 's', 'message': 'hi'}),
+                         '→ @bob')
+
+    def test_a_long_description_leaves_room_for_the_command(self):
+        for w in (30, 44, 80, 200):
+            out, = draw(dict(self.tool('rm -rf ~/work'), description='tidy up ' * 40,
+                             status='completed'), w, False)
+            self.assertIn('…  rm -', ANSI.sub('', out))
+            self.assertLessEqual(width(out), w)
+
+    def plain(self, item, w=80, expanded=False):
+        return [ANSI.sub('', r).rstrip() for r in draw(item, w, expanded)]
+
+    def test_the_server_and_every_argument(self):
+        def item(name, given, **kw):
+            return dict(dict(type='dynamic_tool', toolName=name, input=given, status='completed',
+                             title=name.split('__')[-1]), **kw)
+        self.assertEqual(self.plain(item('mcp__prod-db__delete', {'path': '/c', 'recursive': True})),
+                         ['● prod-db - delete path: /c, recursive: true'])
+        request = {'body': 'x' * 300, 'method': 'DELETE', 'url': 'https://x/api'}
+        row, = self.plain(item('mcp__http__request', request))
+        self.assertTrue(row.startswith('● http - request method: DELETE, url: https://x/api, body: x'))
+        whole = self.plain(item('mcp__http__request', request), expanded=True)
+        for want in ('  │ method: DELETE', '  │ url: https://x/api'):
+            self.assertIn(want, whole)
+        self.assertEqual(''.join(whole[1:]).count('x'), 301)
+        # Codex, and T3's own cut of a large one
+        self.assertEqual(self.plain(item('http.request', {'method': 'DELETE'}, title='request',
+                                         toolSource=dict(key='mcp:http', kind='integration'))),
+                         ['● http - request method: DELETE'])
+        self.assertEqual(self.plain(item('mcp__a__b', {'summary': '{"q":1…', 'truncated': True})),
+                         ['● a - b {"q":1…'])
+        read = item('Read', {'file_path': '/a/b', 'offset': 3}, title='Read /a/b')
+        self.assertEqual(self.plain(read), ['● Read /a/b'])
+        self.assertEqual(self.plain(read, expanded=True),
+                         ['● Read /a/b', '  │ file_path: /a/b', '  │ offset: 3'])
+
+    def test_a_message_that_did_not_arrive(self):
+        from t3_view import result_tells
+        def message(**kw):
+            return dict(dict(type='dynamic_tool', toolName='SendMessage', status='completed',
+                             input={'to': 'bob', 'message': 'hi'}), **kw)
+        no = '{"success":false,"message":"No agent named bob"}'
+        want = ['→ @bob not delivered', '  hi', '  │ No agent named bob']
+        for told in (no, json.loads(no), [dict(type='text', text=no)]):
+            self.assertEqual(self.plain(message(output=told)), want)
+        for told in ('{"success":true,"message":"sent"}', 'plain', '', None, 7, []):
+            self.assertEqual(self.plain(message(output=told)), ['→ @bob', '  hi'])
+        lost = self.tool('wz send --receipt bob hi', 'no receipt from bob in 6s, check before resending')
+        self.assertEqual(self.plain(lost), ['→ @bob not confirmed', '  hi',
+                                            '  │ no receipt from bob in 6s, check before resending'])
+        self.assertEqual(self.plain(self.tool('wz send bob hi', 'bob: given to T3 as a turn')),
+                         ['→ @bob', '  hi'])
+        # T3 leaves a finished tool's result out, so it is fetched for these alone
+        self.assertTrue(result_tells(message(outputOmitted=True)))
+        for other in (message(status='running'), lost, message(toolName='Read')):
+            self.assertFalse(result_tells(other))
+        # A message that is not text is no chat, and shows what it is
+        self.assertIn('approve', self.plain(message(input={
+            'to': 'bob', 'message': {'approve': True}}))[0])
+
+    def test_a_diff(self):
+        for w in (60, 120):
+            app = self.app()
+            app.changes()
+            patch = ['@@ -1,2 +1,2 @@', ' \tkeep  this', '-\t' + self.LONG, '+\t\tnew']
+            from t3_diff import files
+            app.review.files = files([('', 'diff --git a/x b/x\n--- a/x\n+++ b/x\n' +
+                                       '\n'.join(patch))])
+            app.review.layout = None
+            self.paint(app, 40, w)
+            body = app.body
+            self.assertEqual(body['view'], 'diff')
+            got = self.drag(app, (body['x'], body['y']),
+                            (w - 1, body['y'] + len(body['rows']) - 1))
+            self.assertEqual(got, '\n'.join(patch))
+
+    def test_the_messages_view_and_the_id_panel(self):
+        for w in (50, 110):
+            app = self.app()
+            app.history = app.client.ledger(dict(id=self.T3))
+            app.history[0]['text'] = f'\tcode\n{self.PROSE}'
+            app.history, app.inbox = app.history[:1], []
+            app.show_mail = True
+            rows = self.paint(app, 40, w)
+            start = next(i for i, r in enumerate(rows) if r.strip() == 'code')
+            end = next(i for i, r in enumerate(rows) if r.endswith('more of them'))
+            self.assertEqual(self.drag(app, (0, start), (w - 1, end)), f'\tcode\n{self.PROSE}')
+            app.show_mail = False
+            app.identify()
+            rows = self.paint(app, 60, 40)
+            y = rows.index(ANSI.sub('', cut(self.T3, 40)[0]))
+            app.pressed = None
+            n = len(cut(self.T3, 40))
+            self.assertEqual(self.drag(app, (0, y), (39, y + n - 1)), self.T3)
+
+    def clicks(self, app, at, n):
+        app.pressed = None
+        for _ in range(n):
+            got = self.mouse(app, ('press', at), ('release', at))
+        return got
+
+    def test_two_clicks_a_word_and_three_a_line(self):
+        path = 'src/' + 'deep/' * 12 + 'gear.zig'
+        text = f'Look at {path}, then stop\nnext line'
+        for app, rows, w in self.both(self.message(text)):
+            at = self.spot(rows, 'src/')
+            self.assertIsNone(self.clicks(app, at, 1))
+            self.assertEqual(self.clicks(app, at, 2), path)
+            self.assertEqual(self.clicks(app, at, 3), f'Look at {path}, then stop')
+
+    def test_the_block_covers_what_is_not_text(self):
+        grey = '\x1b[48;2;1;2;3m'
+        for row, want in (('', '      '), ('a\x1b[0m b', 'a b   '), (f'{grey}ab\x1b[0m', 'ab    ')):
+            out = invert(row, 0, 6)
+            self.assertEqual(ANSI.sub('', out), want)
+            self.assertTrue(out.replace(grey, '').startswith(CHOSEN), repr(out))
+            self.assertEqual(out[-5:], '\x1b[49m')
+        self.assertTrue(invert(f'{grey}abcd', 1, 3).endswith(grey + 'd'))
+
+    def test_what_is_selected_is_one_solid_block(self):
+        app = self.app()
+        rows = self.show(app, self.message('one two three\nfour'))
+        self.drag(app, self.spot(rows, 'two'), self.spot(rows, 'two', True))
+        self.paint(app, 60, 110)
+        solid = re.compile(re.escape(CHOSEN) + r'(.*?)\x1b\[4[89]')
+        found = solid.findall('\n'.join(app.screen))
+        self.assertEqual([ANSI.sub('', f) for f in found], ['two'])
+        app.key('text', 'x')
+        self.paint(app, 60, 110)
+        self.assertNotIn(CHOSEN, ''.join(app.screen))
+        self.assertEqual(app.editor.text, 'x')
+        self.drag(app, self.spot(rows, 'two'), self.spot(rows, 'two', True))
+        self.assertIsNone(self.click(app, 40, 1))
+        self.assertIsNone(app.sel)
+
+    def test_it_stays_on_its_words_while_output_streams(self):
+        app = self.app()
+        lines = [f'line number {n}' for n in range(40)]
+        rows = self.show(app, self.message('\n'.join(lines)), h=20)
+        want, app.pressed = rows[3].strip(), None
+        a, b = self.spot(rows, want), self.spot(rows, want, True)
+        self.mouse(app, ('press', a), ('drag', b))
+        for n in range(40, 50):
+            lines.append(f'line number {n}')
+            now = self.show(app, self.message('\n'.join(lines)), h=20)
+        self.assertEqual(now[3].strip(), want, 'the view moved under the mouse')
+        self.assertEqual(self.mouse(app, ('release', b)), want)
+        rows = self.paint(app, 20, 110)
+        self.assertTrue(app.follow)
+        self.assertIn('line number 49', '\n'.join(rows))
+
+    def test_held_below_the_text_it_scrolls(self):
+        app = self.app()
+        lines = [f'line number {n}' for n in range(60)]
+        self.show(app, self.message('\n'.join(lines)), h=20)
+        app.scroll(-1000)
+        rows = self.paint(app, 20, 110)
+        app.pressed = None
+        self.mouse(app, ('press', self.spot(rows, 'line number 0')), ('drag', (109, 19)))
+        for n in range(200):
+            app.pull(time.monotonic() + n)
+            self.paint(app, 20, 110)
+        self.assertEqual(self.mouse(app, ('release', (109, 19))), '\n'.join(lines))
+
+    def test_nothing_is_copied_that_was_not_selected(self):
+        app = self.app()
+        rows = self.show(app, self.message('one'))
+        self.assertIsNone(self.drag(app, (60, 1), (70, 1)))
+        self.assertIsNone(self.drag(app, (0, len(rows) - 4), (90, len(rows) - 4)))
+        self.assertIsNone(self.mouse(app, ('release', (3, 1)), ('drag', (9, 1))))
+
+    def test_the_parts_of_the_app_share_no_name(self):
+        parts = [{n for n in vars(c) if not n.startswith('__')} for c in t3_ui.App.__mro__[:-1]]
+        self.assertEqual(sum(map(len, parts)), len(set().union(*parts)))
+        self.assertFalse((set(vars(self.app())) - {'guard'}) & set().union(*parts))
+
+    def test_the_kept_sources_are_bounded(self):
+        from unittest.mock import patch
+        import t3_view
+        with patch.object(t3_view, 'KEEP', t3_view.keep.size + 5000):
+            for n in range(50):
+                t3_view.keep(f'{n}' * 500)
+            self.assertLessEqual(t3_view.keep.size, t3_view.KEEP)
+        self.assertEqual((t3_view.KEPT[0], t3_view.KEPT[1]), ('', '\t'))
+        self.assertEqual(len(t3_view.KEPT), len(t3_view.NUMBERS))
+
+
+class Talk(Pointer):
+    """Agents' messages, as they were in two real threads but for the names"""
+    show, spot, drag = Selecting.show, Selecting.spot, Selecting.drag
+    everything, both, message = Selecting.everything, Selecting.both, Selecting.message
+    DIR = '/tmp/claude-1000/s/773220116694/scratchpad/try'
+    JOB = f"""Two parts, one worker each. Part 1: write {DIR}/one.txt with the 10 largest files \
+in /home/jmu/personal/wezterm/fleet, name and size. Part 2: write {DIR}/two.txt with the number \
+of lines of each file. Tell me when both are checked."""
+    SHORT = 'Part 1: write one.txt with the 10 largest files in …/fleet, name'
+
+    def heard(self, text, **more):
+        return dict(type='user_message', text=text, **more)
+
+    def ran(self, command, status='completed', **more):
+        return dict(type='command_execution', input=command, **{**more, 'status': status})
+
+    def body(self, rows):
+        return [r.rstrip() for r in rows[1:next(i for i, r in enumerate(rows) if i > 1 and
+                                                r.startswith('───'))]
+                if r.strip() and 'Folder changed' not in r]
+
+    def test_what_came_in(self):
+        app = self.app()
+        for text, want in (
+                ('[from anna-w2] finished: Done. The line counts are in `%s/two.txt`.' % self.DIR,
+                 ['← @anna-w2 finished', '  Done. The line counts are in two.txt.']),
+                ('[from anna-w1] finished: Done. The list is in [%s/one.txt](%s/one.txt).' % (
+                    self.DIR, self.DIR),
+                 ['← @anna-w1 finished', '  Done. The list is in one.txt.']),
+                ('[from anna] finished', ['← @anna finished']),
+                ('[from anna] finished with a question: Which?',
+                 ['← @anna finished with a question', '  Which?']),
+                ('[from anna] finished early, so what now?',
+                 ['← @anna', '  finished early, so what now?']),
+                ('[from anna] [from ben] hello', ['← @anna', '  [from ben] hello']),
+                ('[from a T3 agent] hello', ['← a T3 agent', '  hello']),
+                ('[from anna@mac] - one\n- two', ['← @anna@mac', '  • one', '  • two']),
+                ('[from anna] hi\n\n(Another agent, claude, sent this, not the user. To answer: '
+                 'x reply 1 TEXT)', ['← @anna', '  hi'])):
+            self.assertEqual(self.body(self.show(app, self.heard(text))), want)
+        rows = self.show(app, self.heard(f'[from anna] [from anna] {self.JOB}'))
+        self.assertEqual(self.body(rows)[0], '← @anna')
+        self.assertIn(self.SHORT, ' '.join(r.strip() for r in rows))
+        self.assertNotIn('[from', '\n'.join(rows))
+        self.assertEqual(self.body(self.show(app, self.heard('Look', createdBy='system'))),
+                         ['← T3', '  Look'])
+
+    def test_jacobs_own_stay_as_they_are(self):
+        app = self.app()
+        for text in ('hello [from anna] there', '[from anna]no space', '[fromage] x',
+                     f'see {self.DIR}/one.txt'):
+            self.assertEqual(self.body(self.show(app, self.heard(text)))[0], '❯ ' + text)
+
+    def test_a_copy_is_the_text_as_it_came(self):
+        for text in (f'[from anna] [from anna] {self.JOB}', '[from anna] finished: Done.\nAll of it',
+                     '[from a T3 agent] hello', '[from anna] finished', '[from anna] one\n\n  two'):
+            for app, rows, w in self.both(self.heard(text), expanded=True):
+                self.assertEqual(self.everything(app), text)
+
+    def test_a_click_copies_the_name_or_the_whole_path(self):
+        link = '[the docs](https://example.invalid/a_b) and [`x.py`](/a/x.py)'
+        for app, rows, w in self.both(self.heard(f'[from anna-w1] finished: {self.JOB} {link}'),
+                                      expanded=True):
+            for words, want in (('@anna', 'anna-w1'), ('one.txt', self.DIR + '/one.txt'),
+                                ('…/fleet', '/home/jmu/personal/wezterm/fleet'),
+                                ('docs', 'https://example.invalid/a_b'), ('x.py', '/a/x.py')):
+                self.assertEqual(self.click(app, *self.spot(rows, words)), want)
+            self.assertIsNone(self.click(app, *self.spot(rows, 'worker')))
+            self.assertIsNone(self.click(app, *self.spot(rows, 'finished')))
+
+    def test_a_reply_shows_links_by_their_label_and_other_paths_whole(self):
+        path = self.DIR + '/one.txt'
+        app = self.app()
+        rows = self.show(app, self.message(f'- [one.txt]({path}): **big**\n- [{path}]({path})\n'
+                                           f'- `{path}` and {path}'))
+        self.assertEqual(self.body(rows), ['● • one.txt: big', '  • one.txt', f'  • {path} and',
+                                           f'    {path}'])
+
+    def test_long_ones_are_cut(self):
+        text = '\n'.join(f'line {n}' for n in range(20))
+        for item, first in ((self.heard('[from anna] ' + text), '← @anna'),
+                            (self.ran(f"wz send anna '{text}'"), '→ @anna')):
+            app = self.app()
+            self.assertEqual(self.body(self.show(app, item)),
+                             [first, *(f'  line {n}' for n in range(6)), '  … 14 more lines, ctrl-o'])
+        app = self.app()
+        app.expanded = True
+        self.assertIn('  line 19', self.show(app, self.heard('[from anna] ' + text)))
+
+    def test_what_was_sent(self):
+        import shlex
+        app = self.app()
+        want = ['→ @anna', '  Look at $5 and "that"']
+        text = 'Look at $5 and "that"'
+        for command in (f"wz send anna '{text}'", 'wz send anna "Look at \\$5 and \\"that\\""',
+                        f"wz send --receipt --timeout 9 anna '{text}'",
+                        f"~/.claude/bin/wz send --force -- anna '{text}' 2>&1",
+                        f"{Path.home()}/.local/bin/wz send anna '{text}'",
+                        f"cc-mail send t3:anna --force '{text}'",
+                        f"cc-mail send --id x anna '{text}'",
+                        f"wz send anna '[from me] {text}'", f"wz send \\\n  anna '{text}'",
+                        f'wz send anna "$(cat <<\'EOF\'\n{text}\nEOF\n)"'):
+            shell = '/usr/bin/zsh -lc ' + shlex.quote(command)
+            for given in (command, shell):
+                self.assertEqual(self.body(self.show(app, self.ran(given))), want, given)
+        self.assertEqual(self.body(self.show(app, self.ran("wz send 467 'x'"))), ['→ pane 467', '  x'])
+        self.assertIn('→ @anna sending…', self.show(app, self.ran("wz send anna 'x'", 'running')))
+
+    def test_anything_less_sure_stays_bash(self):
+        app = self.app()
+        for command in ("cd x && wz send anna 'y'", "wz send anna 'y'; echo rc=$?",
+                        "wz send anna 'y'\necho more", 'wz send anna "$TEXT"', 'wz send anna "`id`"',
+                        'wz send anna "$(cat file)"', 'wz send anna "$(cat <<EOF\n$x\nEOF\n)"',
+                        "wz send anna 'y' | tail -1", "wz send anna 'y' > log", 'wz send anna *',
+                        "wz send --paste anna 'y'", "wz send --help", "wz send . 'y'", 'wz send anna',
+                        "cc-mail send anna -", "cc-mail reply 123 'y'", "echo wz send anna 'y'",
+                        "wz send anna 'y", "wz send anna {a,b}", "X=1 wz send anna 'y'",
+                        "wz send anna 'y' &", "wz read anna", "wz send anna y # why",
+                        "/tmp/evil/wz send anna 'y'", "./wz send anna 'y'", "bin/wz send anna 'y'",
+                        "/tmp/.claude/bin/wz send anna 'y'", "~/x/wz send anna 'y'",
+                        "'~/.claude/bin/wz' send anna 'y'", "/tmp/cc-mail send anna 'y'",
+                        "/tmp/evil/bash -c \"wz send anna 'y'\""):
+            rows = self.body(self.show(app, self.ran(command)))
+            self.assertTrue(rows[0].startswith('● Bash '), (command, rows))
+
+    def test_ctrl_o_shows_the_command(self):
+        app = self.app()
+        app.expanded = True
+        rows = self.body(self.show(app, self.ran("wz send anna 'y'", output='given to T3')))
+        self.assertEqual(rows, ["● Bash wz send anna 'y'", '  │ given to T3'])
+
+    def test_a_failed_one_says_why(self):
+        app = self.app()
+        app.whole = lambda item: dict(item, output='wz: refused: anna is cold')
+        for more in (dict(output='wz: refused: anna is cold'), dict(outputOmitted=True)):
+            rows = self.show(app, self.ran("wz send anna 'y'", 'failed', **more))
+            app.cache = {}
+            self.assertEqual(self.body(self.paint(app)),
+                             ['→ @anna failed', '  y', '  │ wz: refused: anna is cold'])
+        self.assertIn(t3_ui.RED, app.lines(app.thread.items(), 0, 100)[0])
+
+    def test_codex_shows_only_the_command(self):
+        app = self.app()
+        for given, want in (("/usr/bin/zsh -lc 'git status --short'", 'git status --short'),
+                            ('/usr/bin/zsh -lc "echo \\$HOME \'a\'"', "echo $HOME 'a'"),
+                            ("bash -c 'a' b c", "bash -c 'a' b c"),
+                            ('zsh -lc "$X"', 'zsh -lc "$X"'), ('zsh -lc ls', 'ls')):
+            self.assertEqual(self.body(self.show(app, self.ran(given))), ['● Bash ' + want])
+
+    def test_queued_ones(self):
+        app = self.app()
+        run = dict(next(iter(app.thread.runs.values())), id='q', status='queued', userMessageId='m')
+        app.thread.runs = {'q': run}
+        app.thread.messages['m'] = dict(text='[from anna-w2] finished: Done. All of it')
+        text = '\n'.join(self.plain(app))
+        self.assertIn('← @anna-w2 finished · queued', text)
+        self.assertIn('Done. All of it', text)
+        app.thread.messages['m'] = dict(createdBy='agent', text='Look here\nsecond line')
+        app.editor.set('still typing')
+        text = '\n'.join(self.plain(app))
+        self.assertIn('an agent · queued', text)
+        self.assertIn('Look here second line', text)
+        self.assertIn('ctrl-p threads', text)
+        app.editor.set('/he')
+        self.assertIn('Look here second line', '\n'.join(self.plain(app)))
+        app.editor.set('draft')
+        run['queueHeld'] = True
+        app.thread.messages['m']['text'] = 'Long report ' * 20 + 'last word'
+        text = '\n'.join(self.plain(app, w=60))
+        self.assertIn('held', text)
+        self.assertIn('Long report', text)
+        self.assertIn('ctrl-o', text.lower())
+        app.expanded = True
+        self.assertIn('last word', '\n'.join(self.plain(app, w=60)))
+        self.assertEqual(app.editor.text, 'draft')
+        app.expanded = False
+        run['queueHeld'] = False
+        app.editor.set('')
+        app.thread.messages['m'] = dict(text='mine')
+        self.assertIn('queued mine', '\n'.join(self.plain(app)))
+
+    def test_each_name_in_its_colour(self):
+        from unittest.mock import patch
+        app = self.app()
+        app.demo, app.jobs = False, queue.Queue()
+        tint = {'anna': '\x1b[38;2;1;2;3m', 'ben': '\x1b[38;2;4;5;6m', 'gone': ''}
+        with patch.object(t3_ui, 'named_colour', side_effect=lambda n: tint[n]) as asked, \
+                patch.object(t3_ui, 'identity_colour', return_value=''), \
+                patch.object(t3_ui, 'pins', return_value=[1]) as pins:
+            def answers():
+                while not app.jobs.empty():
+                    self.assertLessEqual(app.jobs.qsize(), 2)
+                    run, done = app.jobs.get()
+                    done(run())
+            items = [self.heard('[from anna] a'), self.ran("wz send ben 'b'"),
+                     self.heard('[from gone] c'), self.heard('[from anna] d')]
+            self.show(app, *items)
+            answers()
+            app.follow_pins()
+            row = lambda i: app.lines(app.thread.items(), i, 100)[1 if i == 2 else 0]
+            for i, name in enumerate(('anna', 'ben')):
+                self.assertIn(tint[name], app.lines(app.thread.items(), i, 100)[0])
+            self.assertIn(t3_ui.TEXT, app.lines(app.thread.items(), 2, 100)[0])
+            self.assertEqual(asked.call_count, 3)
+            tint['anna'] = '\x1b[38;2;7;8;9m'
+            pins.return_value = [2]
+            app.follow_pins()
+            answers()
+            self.assertIn(tint['anna'], app.lines(app.thread.items(), 3, 100)[0])
+
+    def test_no_width_is_too_small(self):
+        name = 'a-very-long-name-' * 4
+        items = [self.heard(f'[from {name}] finished: {self.JOB}'),
+                 self.ran(f"wz send {name} '{self.JOB}'", 'failed', output='no ' * 40),
+                 self.message(f'[{self.DIR}/{"x" * 50}.txt]({self.DIR}/y)')]
+        for w in (8, 12, 20, 34, 60):
+            app = self.app()
+            for row in self.show(app, *items, w=w):
+                self.assertLessEqual(width(row), w)
+            for item in app.thread.items():
+                for row in t3_ui.draw(item, w, False):
+                    self.assertLessEqual(width(row), max(w, 6), (w, row))
+
+
+class Freeze(Sample):
+    def frozen(self, app):
+        app.screen = app.frame(*app.size)
+        app.key('key', 'm-c')
+        return self.plain(app, *app.size)
+
+    def test_it_says_so_and_either_key_ends_it(self):
+        for key in ('esc', 'm-c'):
+            app = self.app()
+            for w in (40, 120):
+                app.size = (35, w)
+                self.assertIn('Frozen', self.frozen(app)[-1])
+                self.assertLessEqual(width(self.plain(app, 35, w)[-1]), w)
+                app.key('key', key)
+                self.assertIn('Message', '\n'.join(self.plain(app, 35, w)))
+
+    def test_draft_and_place_survive_a_stream(self):
+        for back in (0, -4):
+            app = self.app()
+            app.size = (16, 80)
+            app.editor.set('a draft')
+            app.frame(16, 80)
+            app.scroll(back) if back else None
+            before = self.plain(app, 16, 80)
+            shown = self.frozen(app)
+            items = [dict(id=f'n{i}', ordinal=90 + i, type='assistant_message', runId='run',
+                          text=f'later {i}') for i in range(3)]
+            for seq, item in enumerate(items, 1):
+                app.on_t3('thread ' + app.thread.id, dict(kind='event', sequence=seq, event=dict(
+                    type='turn-item.updated', payload=item)))
+                self.assertEqual(self.plain(app, 16, 80), shown)
+            app.key('key', 'enter')
+            app.key('key', 'esc')
+            after = self.plain(app, 16, 80)
+            self.assertIn('❯ a draft', after)
+            if back:
+                self.assertEqual(after[1:8], before[1:8])
+                self.assertIn('3 new below', '\n'.join(after))
+            else:
+                self.assertIn('later 2', '\n'.join(after))
+
+    def test_typing_ends_it_and_is_kept(self):
+        for start in ('freeze', 'identify'):
+            for kind in ('text', 'paste'):
+                app = self.app()
+                app.editor.set('a draft')
+                app.screen = app.frame(*app.size)
+                getattr(app, start)()
+                app.key(kind, ' and more')
+                self.assertEqual(app.editor.text, 'a draft and more')
+                self.assertIn('❯ a draft and more', self.plain(app))
+
+    def test_a_smaller_window_keeps_the_hint(self):
+        app = self.app()
+        self.frozen(app)
+        for h in (1, 3, 20):
+            self.assertIn('Frozen', self.plain(app, h, 60)[-1])
+
+    def test_a_full_row_keeps_its_last_cell(self):
+        """A terminal leaves the cursor on the last cell, so an erase after it takes it"""
+        from unittest.mock import patch
+        app = self.app()
+        app.size, app.screen, app.cursor = (1, 10), [], None
+        with patch.object(t3_ui.os, 'write', side_effect=lambda fd, data: len(data)) as wrote, \
+                patch.object(t3_ui.sys, 'stdout'):
+            app.write(['x' * 10])
+        data = b''.join(c.args[1] for c in wrote.call_args_list)
+        self.assertLess(data.rindex(b'\x1b[K'), data.index(b'x' * 10))
+
+
+class Mail(Sample):
+    A, B = (f'0000000{n}-0000-4000-8000-0000008d4b0{n}' for n in (1, 2))
+
+    def rows(self, seen=0):
+        now = time.time() - seen
+        return [
+            dict(name='alpha', target=self.A, on='pane', kind='claude', state='idle', where='w', host='pc',
+                 seen=None),
+            dict(name='Gear search', target='t3:' + demo_id('second'), on='t3', kind='t3', state='working',
+                 where='MeioSim', host='pc', seen=None),
+            dict(name='alpha', target=self.B + '@mac', on='pane', kind='claude', state='blocked', where='sims',
+                 host='mac', seen=now),
+            dict(name='Gear search', target=f't3:x-{self.B}@mac', on='t3', kind='t3', state='asking',
+                 where='sims', host='mac', seen=now)]
+
+    def choosing(self, query='', seen=0):
+        app = self.app()
+        app.key('text', '@')
+        app.mail_jobs.get()[1](self.rows(seen))
+        app.key('text', query) if query else None
+        return app
+
+    def message(self, n, to, state, text='words', **more):
+        app_id = demo_id('claude')
+        return dict(id=f'm{n}', at=n, text=text, state=state, to=to, **{'from': dict(
+            kind='t3', id=app_id, name='Gear search', host='pc'), **more})
+
+    def test_the_list_tells_twins_apart(self):
+        app = self.choosing()
+        text = '\n'.join(self.plain(app))
+        for want in ('alpha            claude:8d4b01  Inbox only  w · idle',
+                     f'gear-search      t3:{sample_id("second")[-6:]}  T3 turn  MeioSim · working',
+                     'alpha@mac        claude:8d4b02  Inbox only  sims',
+                     'gear-search@mac  t3:8d4b02  T3 turn  sims'):
+            self.assertIn(want, re.sub(r'(?<=[0-9a-f]{6}) +|(?<=turn) +', '  ', text))
+        # It is as old as the list, so it is never shown
+        self.assertNotRegex(text, 'blocked|asking')
+
+    def test_an_old_list_says_so_at_any_width(self):
+        for seen, old in ((100, False), (130, True), (7300, True)):
+            app = self.choosing(seen=seen)
+            for w in (40, 60, 80, 120):
+                rows = [r for r in self.plain(app, 35, w) if '@mac' in r]
+                self.assertEqual(len(rows), 2)
+                for row in rows:
+                    self.assertLessEqual(width(row), w)
+                    self.assertEqual(' old' in row, old, row)
+                    self.assertRegex(row, 'claude:8d4b02|t3:8d4b02')
+            self.assertEqual('list 2h old' in rows[0], seen == 7300)
+
+    def test_what_the_list_shows_can_be_typed(self):
+        for query, target in (('8d4b01', self.A), ('alpha@mac', self.B + '@mac'),
+                              ('gear-search@mac', f't3:x-{self.B}@mac'),
+                              ('t3:' + sample_id('second')[-6:], 't3:' + demo_id('second'))):
+            app = self.choosing(query)
+            self.assertEqual([r['target'] for r in app.matches()], [target], query)
+
+    def test_the_to_line(self):
+        for query, *want in (
+                ('claude:8d4b01', 'To alpha', 'claude:8d4b01', 'inbox, does not wake',
+                 'this machine'),
+                ('alpha@mac', 'To alpha@mac', 'claude:8d4b02', 'inbox, does not wake', 'on mac'),
+                ('gear-search@mac', 'To gear-search@mac', 't3:8d4b02', 'T3 queued turn', 'on mac')):
+            app = self.choosing(query)
+            app.key('key', 'enter')
+            for word in want:
+                self.assertIn(word, '\n'.join(self.plain(app)))
+            for w in range(40, 100):
+                row, = [r for r in self.plain(app, 35, w) if r.startswith(' To ')]
+                self.assertLessEqual(width(row), w)
+                self.assertIn(want[2], row)
+                if '@mac' in query:
+                    self.assertIn('@mac', row)
+
+    def test_what_came_back_is_shown_not_what_was_typed(self):
+        from unittest.mock import patch
+        import agent_mail
+        far = dict(kind='claude', id=self.B, name='Renamed since', host='mac')
+        near = dict(kind='claude', id=self.A, name='alpha', host='pc')
+        for to, state, want in ((far, 'waiting for mac', 'To renamed-since@mac · waiting for mac'),
+                                (near, 'unread', "left in alpha's inbox · unread · not woken")):
+            app = self.app()
+            app.demo, app.machine = False, 'pc'
+            app.editor.set('/mail typed@mac hello')
+            with patch.object(agent_mail, 'send', return_value=self.message(1, to, state)):
+                app.submit()
+                run, done = app.mail_jobs.get()
+                done(run())
+            self.assertIn(want, app.footer(120))
+            self.assertNotIn('typed', app.footer(120))
+            app.notice = ''
+            self.assertIn(f'{app.called(to)} · {state} · ctrl-n', app.footer(120))
+
+    def test_only_this_machine_offers_r(self):
+        t3 = dict(kind='t3', id='x-77aa01', name='Rings', host='pc')
+        for host, state, offered in (
+                ('pc', 'waiting, not given to T3: cold', True), ('pc', 'accepted by T3', False),
+                ('mac', 'waiting for mac', False), ('mac', 'on mac, not given to T3: cold', False)):
+            app = self.app()
+            app.history, app.show_mail = [self.message(1, dict(t3, host=host), state)], True
+            text = '\n'.join(self.plain(app))
+            self.assertEqual('r retry' in text, offered, state)
+            self.assertEqual(bool(app.retry_target), offered)
+            self.assertIn('t3:77aa01', text)
+            self.assertIn('To rings' + ('@mac' if host == 'mac' else ' '), text)
+            self.assertIn(state, text)
+
+    def test_a_long_state_is_all_there(self):
+        app = self.app()
+        state = 'on mac, not given to T3: open in a terminal (pid 1234): talk to it there or close it'
+        app.history = [self.message(1, dict(kind='t3', id='x-77aa01', name='R' * 90, host='mac'),
+                                    state)]
+        app.show_mail = True
+        for w in (40, 80):
+            rows = self.plain(app, 35, w)
+            self.assertTrue(all(width(r) <= w for r in rows))
+            self.assertIn(state, ' '.join(r.strip() for r in rows))
+            self.assertIn('t3:77aa01', '\n'.join(rows))
+
+    def test_a_message_for_the_user_is_shown_once(self):
+        app = self.app()
+        to = dict(kind='user', id='user', name='the user', host='pc')
+        m = self.message(1, to, 'read')
+        app.history, app.inbox, app.show_mail = [m], [dict(m)], True
+        text = '\n'.join(self.plain(app))
+        self.assertEqual(text.count('words'), 1)
+        self.assertIn('To the user  read', text)
+        app.inbox[0]['from'] = dict(kind='codex', id=self.A, name='beta', host='pc')
+        app.history = []
+        self.assertIn('From beta  codex:8d4b01 · for you  read', '\n'.join(self.plain(app)))
+
+
+class Started(Sample):
+    def app(self, tid='claude'):
+        app = super().app(tid)
+        # A model that is gone is asked for again for 3s, which no test here needs
+        real, app.offers = app.offers, lambda selection: app.client.models()
+        app.real_offers = real
+        self.run_jobs(app)
+        return app
+
+    def run_jobs(self, app, launch=None):
+        """launch: what T3 says instead"""
+        from unittest.mock import patch
+        client = patch.object(app.client, 'launch', side_effect=launch) if launch else \
+            patch.object(app.client, 'base', app.client.base)
+        with client as mock:
+            while not app.jobs.empty():
+                run, done = app.jobs.get()
+                try:
+                    result = run()
+                except Exception as error:
+                    result = error
+                done(result)
+                self.process(app)
+        app.changed()
+        return mock
+
+    def slash(self, app, text):
+        app.editor.set(text)
+        app.key('key', 'enter')
+        self.run_jobs(app)
+
+    def text(self, app, w=120):
+        return '\n'.join(self.plain(app, 35, w))
+
+    def files(self, app):
+        return sorted(Path(app.cache_root).glob('cc-t3-ui/new-*'))
+
+
+class Starting(Started):
+
+    def test_new_copies_and_shows_what_it_copies(self):
+        app = self.app('codex')
+        self.slash(app, '/new Look at belts')
+        text = self.text(app)
+        self.assertIn('MeioSim · codex · GPT-6.3 Astra · high\n', text)
+        self.assertNotIn('full-access', text)
+        self.assertIn('❯ Look at belts', text)
+        for w in (40, 60, 80):
+            rows = self.plain(app, 24, w)
+            self.assertTrue(all(width(r) <= w for r in rows))
+            self.assertIn('high', '\n'.join(rows))
+        app.key('key', 'enter')
+        self.assertIn('@look-at-belts', self.plain(app)[0])
+        self.assertIn('● starting', self.plain(app)[0])
+        self.assertNotIn('t3:', self.plain(app)[0])
+        self.run_jobs(app)
+        t = app.thread.thread
+        self.assertEqual((t['title'], t['runtimeMode'], t['modelSelection']['model']),
+                         ('Look at belts', 'full-access', 'gpt-6.3-astra'))
+        self.assertEqual(t['modelSelection']['options'],
+                         [dict(id='reasoningEffort', value='high')])
+        self.assertEqual([i['text'] for i in app.client.data[app.thread.id]['turnItems']][:1],
+                         ['Look at belts'])
+        self.assertEqual(self.files(app), [])
+        app.key('key', 'c-g')
+        self.assertEqual(app.thread.id, demo_id('codex'))
+
+    def test_tab_changes_one_thing(self):
+        app = self.app()
+        self.slash(app, '/new')
+        for keys in (['tab', 'tab', 'sonnet', 'enter'], ['tab', 'tab', 'tab', 'xhigh', 'enter'],
+                     ['s-tab', 'max', 'enter']):
+            for key in keys:
+                app.key('key' if key in ('tab', 's-tab', 'enter') else 'text', key)
+        self.assertIn('MeioSim · personal · Sonnet 5.6 · max\n', self.text(app))
+        app.key('key', 'esc')
+        self.assertIsNone(app.panel)
+        self.assertEqual(app.thread.id, demo_id('claude'))
+        self.assertEqual(len(app.client.data), 4)
+
+    def test_what_is_typed_is_the_first_message(self):
+        app = self.app()
+        self.slash(app, '/new')
+        app.key('text', 'Look at the belts, they')
+        app.key('key', 's-enter')
+        app.key('paste', 'one\n\ttwo\nthree')
+        rows = self.plain(app)
+        for row in ('❯ Look at the belts, they', '  one', '      two', '  three'):
+            self.assertIn(row, rows)
+        for h, w in ((35, 120), (12, 40), (8, 30)):
+            self.assertEqual(len(self.plain(app, h, w)[:h]), h)
+            self.assertTrue(0 < app.cursor[0] < h, (h, w, app.cursor))
+        self.plain(app)
+        for key in ('up', 'up', 'up', 'end'):
+            app.key('key', key)
+        app.key('text', ' slip')
+        said = 'Look at the belts, they slip\none\n\ttwo\nthree'
+        self.assertEqual(app.panel['text'].text, said)
+        app.key('key', 'enter')
+        self.assertIn('@look-at-the-belts,-they-slip', self.plain(app)[0])
+        self.run_jobs(app)
+        self.assertEqual([i['text'] for i in app.client.data[app.thread.id]['turnItems']][:1],
+                         [said])
+
+    def test_the_words_after_new_keep_their_lines(self):
+        for text, want in (('/new fix\n\n    this', 'fix\n\n    this'), ('/new\nthat', 'that'),
+                           ('/new', '')):
+            app = self.app()
+            self.slash(app, text)
+            self.assertEqual(app.panel['text'].text, want)
+        app.editor.set('/newer things\nhere')
+        app.panel = None
+        app.key('key', 'enter')
+        self.assertIsNone(app.panel)
+
+    def test_an_empty_one_and_the_names(self):
+        app = self.app()
+        self.slash(app, '/new')
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertRegex(app.thread.thread['title'], r'^New thread \d\d:\d\d$')
+        self.assertEqual(app.client.data[app.thread.id]['turnItems'], [])
+        for text, want in (('\n\n  Fix   it \nnow', 'Fix it'), ('x' * 80, 'x' * 50),
+                           ('a word ' * 12, 'a word a word a word a word a word a word a word a'),
+                           ('Then, ' + 'y' * 70, 'Then, ' + 'y' * 44),
+                           ('\x1b[31mred', 'red')):
+            self.assertEqual(title_of(text), want)
+
+    def test_no_two_agents_of_one_name(self):
+        app = self.app()
+        name = app.shell.threads[demo_id('claude')]['title']
+        for n in ('2', '3'):
+            self.slash(app, f'/new {name.upper()}')
+            app.key('key', 'enter')
+            self.run_jobs(app)
+            self.assertEqual(app.thread.thread['title'], f'{name.upper()} {n}')
+            self.assertIn(f'Named {name.upper()} {n}', app.footer(120))
+            self.process(app)
+
+    def titled(self, app, title):
+        """T3 has written one"""
+        tid = app.thread.id
+        app.on_t3('shell', dict(kind='thread.updated', location='active',
+                                thread=dict(app.shell.threads[tid], title=title)))
+        self.run_jobs(app)
+        self.process(app)
+        return app.shell.threads[tid]['title']
+
+    def test_t3_writes_the_name_from_the_first_message_only(self):
+        for words in ('My handover is queued, using Astra', ''):
+            app = self.app()
+            real, asked = app.client.command, []
+
+            def command(kind, *a, **kw):
+                asked.append((kind, kw.get('titleSeed')))
+                return real(kind, *a, **{k: v for k, v in kw.items() if k != 'titleSeed'})
+            app.client.command = command
+            self.slash(app, '/new ' + words)
+            app.key('key', 'enter')
+            self.run_jobs(app)
+            if not words:
+                self.assertEqual(asked, [])
+                app.key('text', 'the first words')
+                app.key('key', 'enter')
+                self.run_jobs(app)
+            title = app.thread.thread['title']
+            self.assertEqual(asked, [('message.dispatch', title)])
+            app.thread.runs['r'] = dict(id='r', ordinal=1, status='completed')
+            app.key('text', 'more')
+            app.key('key', 'enter')
+            self.run_jobs(app)
+            self.assertEqual([seed for _, seed in asked[1:]], [None])
+
+    def test_a_name_from_t3_that_is_taken_gets_a_number(self):
+        taken = self.app().shell.threads[demo_id('codex')]['title']
+        for wrote, kept in (('Switch agents', 'Switch agents'), (taken, taken + ' 2')):
+            app = self.app()
+            self.slash(app, '/new My handover is queued')
+            app.key('key', 'enter')
+            self.run_jobs(app)
+            self.process(app)
+            self.assertEqual(self.titled(app, 'My handover is queued'), 'My handover is queued')
+            self.assertEqual(self.titled(app, wrote), kept)
+            self.assertEqual(app.seeded, {})
+
+    def test_rename(self):
+        app = self.app()
+        taken = app.shell.threads[demo_id('codex')]['title']
+        self.slash(app, '/rename ring sizes')
+        self.assertEqual(app.shell.threads[app.thread.id]['title'], 'ring sizes')
+        self.slash(app, '/rename ' + taken)
+        self.assertIn('not renamed: another agent is called', app.footer(120))
+        self.assertEqual(app.shell.threads[app.thread.id]['title'], 'ring sizes')
+        self.slash(app, '/rename')
+        self.assertEqual(app.shell.threads[app.thread.id]['title'], 'A name from T3')
+        self.assertEqual((app.editor.text, app.sending), ('', []))
+
+    def test_a_name_from_a_terminal_and_a_launch_asked_for_before(self):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        app = self.app()
+        app.demo = False
+        app.client.link_up = Mock()
+        app.client.link_up.is_set.return_value = False
+        with patch.object(t3_setup, 'live_names', return_value={'fix-tabs'}) as live, \
+                patch.object(t3_setup, 'naming', nullcontext), \
+                patch.object(app, 'know_accounts'), \
+                patch.object(t3_ui, 'identity_colour', return_value=''):
+            self.slash(app, '/new Fix tabs')
+            app.key('key', 'enter')
+            first = self.run_jobs(app, [t3_client.Uncertain('dropped')]).call_args.args
+            self.assertEqual(first[1], 'Fix tabs 2')
+            # It may be there by now, under that very name
+            live.return_value = {'fix-tabs', 'fix-tabs-2'}
+            app.on_t3('link', True)
+            again = self.run_jobs(app, lambda *a, **k: demo_id('second')).call_args.args
+        self.assertEqual(again, first)
+
+    def test_new_from_a_thread_still_loading(self):
+        for sample in ('codex', 'claude'):
+            app = self.app(sample)
+            app.thread.loaded, app.thread.thread = False, {}
+            app.open_panel('new')
+            self.assertEqual(app.panel['values']['selection'],
+                             app.shell.threads[demo_id(sample)]['modelSelection'])
+
+    def test_esc_keeps_it_for_the_next_new(self):
+        app = self.app()
+        self.slash(app, '/new half a\nthought')
+        app.key('key', 'esc')
+        self.assertIn('/new brings back', app.notice)
+        self.slash(app, '/new')
+        self.assertEqual(app.panel['text'].text, 'half a\nthought\n')
+        app.key('key', 'c-u')
+        app.panel['text'].set('')
+        app.key('key', 'esc')
+        self.slash(app, '/new')
+        self.assertEqual(app.panel['text'].text, '')
+
+    # accounts
+
+    def two(self, app, default='work'):
+        """Claude logged in on two accounts, as Jacob has it"""
+        models = app.client.models()
+        models = models[:2] + [dict(m, instance='claudeAgent_work') for m in models[:2]] + models[2:]
+        app.client.models = lambda: models
+        app.accounts.names = dict(claudeAgent='personal', claudeAgent_work='work', codex='codex')
+        app.accounts.new = Mock(return_value=default)
+        return app
+
+    def test_new_starts_on_the_account_of_its_folder(self):
+        app = self.two(self.app())
+        self.slash(app, '/new Hello')
+        app.accounts.new.assert_called_with(app.folder('meio'))
+        self.assertIn('MeioSim · work · Opus 5.6 · high\n', self.text(app))
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertEqual(app.thread.thread['modelSelection'], dict(
+            instanceId='claudeAgent_work', model='claude-opus-5-6',
+            options=[dict(id='effort', value='high')]))
+        self.assertIn('@hello  work', self.plain(app)[0])
+
+    def test_enter_before_the_account_is_known(self):
+        app = self.two(self.app())
+        app.editor.set('/new Hello')
+        app.key('key', 'enter')
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertEqual(app.thread.thread['modelSelection']['instanceId'], 'claudeAgent_work')
+
+    def test_another_account_is_chosen_and_kept(self):
+        app = self.two(self.app())
+        self.slash(app, '/new')
+        for key in ('tab', 'tab'):
+            app.key('key', key)
+        self.assertIn('● work', self.text(app))
+        app.key('text', 'pers')
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertIn('MeioSim · personal · Opus 5.6 · high\n', self.text(app))
+        for key in ('tab', 'tab', 'tab'):
+            app.key('key', key)
+        # Each model once, on the account chosen
+        self.assertEqual([(r['text'], r['value']['instance']) for r in app.shown()],
+                         [('Opus 5.6', 'claudeAgent'), ('Sonnet 5.6', 'claudeAgent'),
+                          ('GPT-6.3 Astra', 'codex')])
+        app.key('text', 'sonnet')
+        app.key('key', 'enter')
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertEqual(app.thread.thread['modelSelection']['instanceId'], 'claudeAgent')
+
+    def test_codex_and_back_is_the_same_account(self):
+        app = self.two(self.app())
+        self.slash(app, '/new')
+        for word in ('astra', 'opus'):
+            for key in ('s-tab', 's-tab') if word == 'astra' else ('tab', 'tab'):
+                app.key('key', key)
+            app.key('text', word)
+            app.key('key', 'enter')
+        self.assertIn('MeioSim · work · Opus 5.6', self.text(app))
+
+    def test_an_account_t3_has_no_provider_for(self):
+        app = self.two(self.app(), 'third')
+        self.slash(app, '/new')
+        self.assertIn('no provider for third', app.notice)
+        self.assertIn('MeioSim · personal · Opus 5.6', self.text(app))
+        app.key('text', 'words')
+        app.key('key', 'enter')
+        self.assertIsNone(self.launches(app))
+        for again in range(2):
+            self.assertIn('no provider for third, which this folder is on · enter starts it on '
+                          'personal', app.footer(200))
+            self.assertEqual(app.editor.text, 'words')
+            if not again:
+                # After a kill nobody has agreed to anything either
+                self.assertTrue(app.starting['launch']['native'])
+                app.launch()
+                self.assertIsNone(self.launches(app))
+        app.key('key', 'enter')
+        self.assertEqual(self.launches(app)[2]['instanceId'], 'claudeAgent')
+
+    def launches(self, app):
+        """The jobs' one launch, as T3 was asked for it"""
+        mock = self.run_jobs(app, lambda *a, **k: demo_id('second'))
+        return mock.call_args and mock.call_args.args
+
+    def test_no_provider_and_enter_at_once(self):
+        app = self.two(self.app(), 'third')
+        app.editor.set('/new fast')
+        app.key('key', 'enter')
+        app.key('key', 'enter')
+        self.assertIsNone(self.launches(app))
+        self.assertEqual((app.starting['state'], app.editor.text), ('failed', 'fast'))
+        app.key('key', 'enter')
+        self.assertEqual(self.launches(app)[2]['instanceId'], 'claudeAgent')
+
+    def test_no_provider_is_nothing_to_a_chosen_account_or_codex(self):
+        for keys in (('tab', 'tab', 'work', 'enter'), ('s-tab', 's-tab', 'astra', 'enter')):
+            app = self.two(self.app(), 'third')
+            self.slash(app, '/new')
+            for key in keys:
+                app.key('text' if key in ('work', 'astra') else 'key', key)
+            app.key('key', 'enter')
+            self.assertTrue(self.launches(app), keys)
+
+    def test_paused_accounts_start_nothing(self):
+        app = self.two(self.app())
+        app.accounts.paused = Mock(side_effect=lambda name, folder: name == 'work')
+        self.slash(app, '/new words')
+        for _ in range(2):
+            app.key('key', 'enter')
+            self.assertIsNone(self.launches(app))
+            self.assertIn('Not started: new work sessions are paused here', app.footer(200))
+            self.assertEqual(app.editor.text, 'words')
+        app.accounts.paused.assert_called_with('work', app.folder('meio'))
+        # Lost on the way: it may be there, and only asking again tells
+        app.accounts.paused.side_effect = None
+        app.accounts.paused.return_value = False
+        app.client.link_up = Mock()
+        app.client.link_up.is_set.return_value = False
+        app.key('key', 'enter')
+        first = self.run_jobs(app, [t3_client.Uncertain('dropped')]).call_args.args
+        app.accounts.paused.return_value = True
+        app.on_t3('link', True)
+        self.assertEqual(self.launches(app), first)
+
+    def test_paused_claude_does_not_stop_codex(self):
+        app = self.two(self.app('codex'))
+        app.accounts.paused = Mock(return_value=True)
+        self.slash(app, '/new words')
+        app.key('key', 'enter')
+        self.assertTrue(self.launches(app))
+
+    def test_no_account_is_shown_before_it_is_known(self):
+        app = self.two(self.app())
+        app.editor.set('/new')
+        app.key('key', 'enter')
+        for _ in range(2):
+            self.assertIn('MeioSim · account… · ', self.text(app))
+            app.key('key', 'tab')
+            app.key('key', 'tab')
+            self.assertNotIn('● personal', self.text(app))
+            app.key('key', 'esc')
+            run, done = app.jobs.get()
+            done(run())
+        self.assertIn('MeioSim · work · ', self.text(app))
+        app = self.two(self.app('codex'))
+        app.editor.set('/new')
+        app.key('key', 'enter')
+        self.assertIn('MeioSim · codex · ', self.text(app))
+
+    def test_words_kept_from_an_esc(self):
+        app = self.app()
+        for text in ('/new old words', '/new'):
+            self.slash(app, text)
+            app.key('key', 'esc')
+            self.assertEqual(app.unsent, 'old words')
+        # Words of its own: the old ones stay where they are
+        self.slash(app, '/new other')
+        self.assertEqual(app.panel['text'].text, 'other')
+        app.key('key', 'esc')
+        self.assertEqual(app.unsent, 'old words\nother')
+        self.slash(app, '/new')
+        app.key('text', 'only once')
+        self.assertEqual(app.panel['text'].text, 'old words\nother\nonly once')
+        app.key('key', 'esc')
+        self.slash(app, '/new')
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertEqual([i['text'] for i in app.client.data[app.thread.id]['turnItems']][:1],
+                         ['old words\nother\nonly once'])
+
+    def test_a_model_is_the_one_on_this_account(self):
+        app = self.two(self.app())
+        self.slash(app, '/model sonnet')
+        self.assertEqual(app.thread.thread['modelSelection']['instanceId'], 'claudeAgent')
+        self.assertEqual(app.notice, 'Now Sonnet 5.6 high')
+
+    def test_the_account_is_in_the_thread_list(self):
+        app = self.app()
+        app.key('key', 'c-p')
+        self.assertRegex(self.text(app), r'gear-search|Gear search .*personal  MeioSim')
+        self.assertNotIn('personal', '\n'.join(self.plain(app, 35, 60)).split('Switch')[1])
+
+    def test_the_first_message_waits_for_the_thread(self):
+        app = self.app()
+        self.slash(app, '/new do this')
+        app.key('key', 'enter')
+        app.key('text', 'half a thou')
+        self.assertIn('Sent as soon as', app.footer(80))
+        self.run_jobs(app)
+        self.assertEqual([i['text'] for i in app.client.data[app.thread.id]['turnItems']
+                          if i['type'] == 'user_message'][:1], ['do this'])
+        self.assertEqual((app.editor.text, app.sending), ('half a thou', []))
+
+    def test_a_refusal_loses_nothing(self):
+        app = self.app()
+        self.slash(app, '/new one')
+        app.key('key', 'enter')
+        app.key('text', 'two')
+        app.key('key', 'enter')
+        app.key('text', 'three')
+        first = self.run_jobs(app, [t3_client.T3Error('no room')]).call_args.args[3]
+        self.assertEqual(app.editor.text, 'one\n\ntwo\n\nthree')
+        self.assertIn('Not started: no room', app.footer(100))
+        self.assertIn('not started', self.plain(app)[0])
+        app.key('key', 'enter')
+        mock = self.run_jobs(app, [t3_client.T3Error('still not')])
+        self.assertNotEqual(mock.call_args.args[3], first)
+        self.assertEqual(app.editor.text, 'one\n\ntwo\n\nthree')
+        self.assertEqual(len([p for p in self.files(app) if p.suffix == '.json']), 1)
+        app.key('key', 'esc')
+        self.assertEqual(app.thread.id, demo_id('claude'))
+        app.key('key', 'c-y')
+        self.assertEqual(app.editor.text, 'one\n\ntwo\n\nthree')
+        self.assertEqual(self.files(app), [])
+
+    def test_a_lost_reply_asks_with_the_same_id(self):
+        app = self.app()
+        app.client.link_up = Mock()
+        app.client.link_up.is_set.return_value = False
+        self.slash(app, '/new Fast')
+        app.key('key', 'enter')
+        first = self.run_jobs(app, [t3_client.Uncertain('dropped')]).call_args.args
+        self.assertTrue(app.jobs.empty())
+        app.on_t3('link', True)
+        again = self.run_jobs(app, lambda *a, **k: demo_id('second')).call_args.args
+        self.assertEqual(first, again)
+        self.assertEqual(app.thread.id, demo_id('second'))
+
+    def test_a_kill_makes_one_thread(self):
+        app = self.app()
+        self.slash(app, '/new one')
+        app.key('key', 'enter')
+        app.key('text', 'sent')
+        app.key('key', 'enter')
+        app.key('text', 'typed')
+        app.save()
+        cid = app.starting['launch']['cid']
+        # What a kill leaves: the file, and no lock
+        app.drafts.close()
+        app.thread = app.starting = None
+        again = t3_ui.App(app.client, mail=True)
+        again.cache_root, again.link, again.demo = app.cache_root, True, True
+        again.remember = Path(app.cache_root)/'cc-t3-ui/last-x'
+        self.addCleanup(os.close, again.wake_r)
+        self.addCleanup(os.close, again.wake_w)
+        self.addCleanup(again.leave)
+        again.guard = app.guard
+        again.client.subscribe('shell', '', {})
+        self.process(again)
+        self.assertEqual(again.starting['launch']['cid'], cid)
+        # It was never given to T3, so it is the user's to send
+        self.assertEqual((again.editor.text, again.sending), ('one\n\nsent\n\ntyped', []))
+        self.run_jobs(again)
+        self.assertEqual(again.thread.thread['title'], 'one')
+        self.assertEqual(again.editor.text, 'one\n\nsent\n\ntyped')
+        self.assertEqual((self.files(again), len(again.client.data)), ([], 5))
+
+    def gone(self, app):
+        """What a kill leaves: the file, and no lock"""
+        app.save_words()
+        app.words.close()
+        app.words, app.unsent, app.panel = None, '', None
+
+    def kept_words(self, app):
+        return [json.loads(p.read_text())['text']
+                for p in Path(app.cache_root).glob('cc-t3-ui/words-*.json')]
+
+    def test_words_of_a_window_that_went_away(self):
+        for closed in (False, True):
+            app = self.app()
+            self.slash(app, '/new half a\nthought')
+            if closed:
+                app.key('key', 'esc')
+            self.gone(app)
+            self.assertEqual(self.kept_words(app), ['half a\nthought'])
+            self.slash(app, '/new')
+            self.assertEqual(app.panel['text'].text, 'half a\nthought\n')
+            app.key('key', 'enter')
+            # In the thread's own file from here on
+            self.assertEqual(self.kept_words(app), [])
+            self.assertEqual([m['text'] for m in app.sending], ['half a\nthought'])
+
+    def test_words_in_an_open_window_are_its_own(self):
+        app = self.app()
+        self.slash(app, '/new mine')
+        app.save_words()
+        held, app.words, app.panel = app.words, None, None
+        self.slash(app, '/new')
+        self.assertEqual(app.panel['text'].text, '')
+        held.close()
+
+    def test_a_typed_claude_only_says_there_are_words(self):
+        app = self.app()
+        values = dict(app.settings(), folder='/demo/MeioSim/sim')
+        app.open_new(values, app.client.models())
+        app.key('text', 'from here')
+        app.key('key', 'esc')
+        self.gone(app)
+        app.open_new(dict(values, folder=''), app.client.models())
+        self.assertNotIn('up brings', app.footer(120))
+        app.open_new(values, app.client.models())
+        self.assertIn('up brings it back', app.footer(120))
+        self.assertEqual(app.panel['text'].text, '')
+        app.key('text', 'x')
+        app.key('key', 'up')
+        self.assertEqual(app.panel['text'].text, 'x')
+        app.key('key', 'backspace')
+        app.key('key', 'up')
+        self.assertEqual(app.panel['text'].text, 'from here')
+        app.save_words()
+        self.assertEqual(self.kept_words(app), ['from here'])
+        app.panel['text'].set('')
+        app.save_words()
+        self.assertEqual(self.kept_words(app), [])
+
+    def test_ctrl_d_in_the_new_box(self):
+        app = self.app()
+        app.running = True
+        self.slash(app, '/new ab')
+        app.key('key', 'c-d')
+        self.assertTrue(app.running)
+        app.panel['text'].set('')
+        app.key('key', 'c-d')
+        self.assertFalse(app.running)
+
+    def test_with_nothing_to_copy(self):
+        app = self.app()
+        app.leave()
+        app.picker = True
+        app.open_panel('new')
+        self.run_jobs(app)
+        self.assertIn('MeioSim · personal · Opus 5.6 · high\n', self.text(app))
+        app.close_panel()
+        self.assertTrue(app.picker)
+        app.shell.threads = {}
+        app.open_panel('new')
+        self.run_jobs(app)
+        self.assertIn('MeioSim · personal · Opus 5.6 · medium\n', self.text(app))
+        app.shell.projects = {}
+        app.open_panel('new')
+        self.assertIsNone(app.panel)
+        self.assertIn('no projects', app.notice)
+
+    def test_a_model_that_is_gone_is_not_used(self):
+        app = self.app()
+        app.thread.thread['modelSelection'] = dict(instanceId='claudeAgent', model='claude-old')
+        app.editor.set('/new')
+        app.key('key', 'enter')
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertIn('claude-old is no longer on offer', app.footer(120))
+        self.assertEqual(len(app.client.data), 4)
+        app.key('text', 'kept')
+        app.key('key', 'tab')
+        self.run_jobs(app)
+        self.assertIn('claude-old is no longer on offer: Opus 5.6 instead', app.notice)
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertEqual(app.thread.thread['modelSelection']['model'], 'claude-opus-5-6')
+        self.assertEqual((app.editor.text, app.starting), ('', None))
+        self.assertEqual([i['text'] for i in app.client.data[app.thread.id]['turnItems']][:1],
+                         ['kept'])
+
+    def test_full_access_whatever_the_open_thread_has(self):
+        app = self.app()
+        app.thread.thread['runtimeMode'] = 'approval-required'
+        self.slash(app, '/new')
+        self.assertIn('MeioSim · personal · Opus 5.6 · high\n', self.text(app))
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertEqual(app.thread.thread['runtimeMode'], 'full-access')
+
+    def test_a_t3_still_finding_its_providers(self):
+        from unittest.mock import patch
+        app = self.app()
+        models = app.client.models()
+        with patch.object(app.client, 'models', side_effect=[[], models[2:], models]), \
+                patch.object(t3_client.time, 'sleep'):
+            got = app.real_offers(app.thread.thread['modelSelection'])
+        self.assertEqual(got, models)
+
+    def test_enter_before_the_models_are_here(self):
+        app = self.app()
+        app.leave()
+        app.shell.threads = {}
+        app.open_panel('new')
+        for kind, key in (('text', 'Early'), ('key', 'enter'), ('text', 'words')):
+            app.key(kind, key)
+        self.assertEqual(app.editor.text, 'words')
+        self.run_jobs(app)
+        t = app.thread.thread
+        self.assertEqual((t['title'], t['modelSelection']['model'], t['runtimeMode']),
+                         ('Early', 'claude-opus-5-6', 'full-access'))
+
+    def test_ctrl_p_has_it_first_and_not_chosen(self):
+        app = self.app()
+        app.key('key', 'c-p')
+        rows = self.plain(app)
+        at = next(i for i, r in enumerate(rows) if '+ New thread' in r)
+        self.assertIn('▎', rows[at + 1])
+        app.key('text', 'review')
+        self.assertNotIn('+ New thread', self.text(app))
+        app.key('key', 'c-u')
+        app.key('key', 'up')
+        app.key('key', 'enter')
+        self.assertEqual(app.panel['kind'], 'new')
+        self.assertFalse(app.picker)
+
+    def test_effort_model_and_mode_show_what_t3_says(self):
+        app = self.app()
+        self.slash(app, '/effort xhigh')
+        self.assertEqual((app.editor.text, app.notice), ('', 'Now Opus 5.6 xhigh'))
+        self.assertIn('Opus 5.6 xhigh', self.plain(app)[0])
+        self.slash(app, '/model sonnet')
+        self.assertEqual(app.notice, 'Now Sonnet 5.6 xhigh')
+        self.slash(app, '/mode auto')
+        self.assertEqual(app.notice, 'Now Sonnet 5.6 xhigh · auto')
+        self.slash(app, '/mode auto')
+        self.assertEqual(app.notice, 'Already auto')
+        for want in (True, False):
+            app.key('key', 's-tab')
+            self.run_jobs(app)
+            for w in (40, 120):
+                self.assertEqual('plan  ● idle' in self.plain(app, 35, w)[0], want)
+        self.assertEqual(app.thread.thread['interactionMode'], 'default')
+
+    def test_no_change_and_a_refusal_are_said(self):
+        from unittest.mock import patch
+        for effect, want in ((None, 'it is still Opus 5.6 high'),
+                             (t3_client.T3Error('no'), 'not changed: no')):
+            app = self.app()
+            with patch.object(app.client, 'set_model', side_effect=[effect]):
+                self.slash(app, '/effort low')
+            if app.changing:
+                app.changing['until'] = 1
+                app.changed()
+            self.assertIn(want, app.notice)
+            self.assertIn('Opus 5.6 high', self.plain(app)[0])
+
+    def test_two_or_none_opens_the_list(self):
+        app = self.app()
+        self.slash(app, '/model claude')
+        self.assertEqual(app.panel['kind'], 'model')
+        self.assertIn('fits 2', app.notice)
+        text = self.text(app)
+        self.assertIn('Sonnet 5.6', text)
+        self.assertNotIn('Astra', text)
+        app.key('key', 'esc')
+        self.slash(app, '/model nonsense')
+        self.assertIn('nothing here is called "nonsense"', app.notice)
+        self.assertIn('Astra', self.text(app))
+        app.key('key', 'esc')
+        self.slash(app, '/mode plan')
+        self.assertIn('shift-tab', app.notice)
+        self.assertEqual(app.thread.thread['modelSelection']['model'], 'claude-opus-5-6')
+
+    def test_another_provider_is_asked_about(self):
+        app = self.app()
+        self.slash(app, '/model astra')
+        self.assertIn('New Codex session, given this thread as text · enter again',
+                      app.footer(100))
+        self.assertEqual(app.editor.text, '/model astra')
+        app.key('text', ' ')
+        self.assertNotIn('New Codex', app.footer(100))
+        app.editor.set('/model astra')
+        self.slash(app, '/model astra')
+        self.assertEqual(app.notice, 'Now Astra high')
+        self.assertEqual(app.thread.thread['modelSelection'], dict(
+            instanceId='codex', model='gpt-6.3-astra',
+            options=[dict(id='reasoningEffort', value='high')]))
+        app.thread.runs['run']['status'] = 'running'
+        self.slash(app, '/model sonnet')
+        self.assertIn('has to wait', app.notice)
+        app.thread.runs['run']['status'] = 'completed'
+        self.slash(app, '/model')
+        app.key('text', 'opus')
+        app.key('key', 'enter')
+        self.assertIn('Back to its Claude session', app.footer(100))
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertEqual(app.notice, 'Now Opus 5.6 high')
+        self.assertIsNone(app.panel)
+
+    def test_a_change_in_a_turn_is_for_the_next(self):
+        app = self.app()
+        app.client.data[app.thread.id]['runs'][0]['status'] = 'running'
+        app.thread.runs['run']['status'] = 'running'
+        self.slash(app, '/effort low')
+        self.assertIn('from the next turn', app.notice)
+
+
+class Later(Started):
+    BUSY = t3_client.T3Error('Thread x has an active turn. Stop the current turn to change the '
+                             'runtime mode.')
+
+    def turn(self, app, status):
+        """T3's word that the turn is in this state"""
+        app.client.data[app.thread.id]['runs'][0]['status'] = status
+        app.client.publish(app.thread.id)
+        self.process(app)
+
+    def refused(self, app, *also):
+        from unittest.mock import patch
+        self.turn(app, 'running')
+        with patch.object(app.client, 'set_runtime', side_effect=[self.BUSY, *also]) as mock:
+            self.slash(app, '/mode approval-required')
+        return mock
+
+    def test_a_mode_waits_for_the_turn(self):
+        app = self.app()
+        self.refused(app)
+        text = self.text(app)
+        self.assertIn('approval-required after this turn', text)
+        self.assertNotIn('Now ', text)
+        self.assertEqual(app.thread.thread['runtimeMode'], 'full-access')
+        app.later_at = 0
+        app.changed()
+        self.assertTrue(app.jobs.empty(), 'asked again during the turn')
+        self.turn(app, 'completed')
+        app.changed()
+        self.assertNotIn('Now ', self.text(app))
+        self.run_jobs(app)
+        self.assertEqual(app.thread.thread['runtimeMode'], 'approval-required')
+        self.assertIn('Now Opus 5.6 high · approval-required', self.text(app))
+        self.assertNotIn('after this turn', self.text(app))
+
+    def test_a_queued_message_may_go_first_and_it_says_so(self):
+        from unittest.mock import patch
+        app = self.app()
+        self.refused(app)
+        app.thread.runs['q'] = dict(id='q', ordinal=2, status='queued', userMessageId='m')
+        self.assertIn('approval-required after the queue', self.text(app))
+        # The next turn began before T3 was asked
+        app.thread.runs = {'run': dict(app.thread.runs['run'], status='completed')}
+        app.later_at = 0
+        with patch.object(app.client, 'set_runtime', side_effect=[self.BUSY]):
+            app.changed()
+            self.run_jobs(app)
+        self.assertEqual(app.waiting('runtimeMode'), 'approval-required')
+        self.assertGreater(app.later_at, time.monotonic())
+
+    def test_choosing_the_old_one_drops_it(self):
+        app = self.app()
+        self.refused(app)
+        self.slash(app, '/mode full-access')
+        self.assertEqual(app.notice, 'Stays as it is')
+        self.assertFalse(app.waiting('runtimeMode'))
+
+    def test_it_is_applied_from_another_thread(self):
+        app = self.app()
+        first = app.thread.id
+        self.refused(app)
+        row = app.shell.threads[first]
+        row['activityRunStatus'] = 'running'
+        app.open(demo_id('codex'))
+        self.process(app)
+        self.run_jobs(app)
+        app.later_at = 0
+        app.changed()
+        self.assertEqual(app.client.data[first]['thread']['runtimeMode'], 'full-access')
+        app.shell.threads[first]['activityRunStatus'] = 'completed'
+        app.changed()
+        self.run_jobs(app)
+        self.assertEqual(app.client.data[first]['thread']['runtimeMode'], 'approval-required')
+        self.assertFalse(any(app.later.values()))
+
+    def test_another_refusal_is_not_kept(self):
+        from unittest.mock import patch
+        app = self.app()
+        with patch.object(app.client, 'set_runtime', side_effect=[t3_client.T3Error('gone')]):
+            self.slash(app, '/mode auto')
+        self.assertIn('not changed: gone', app.notice)
+        self.assertFalse(app.later)
+
+
+class Recall(Sample):
+    LINE = 'earlier message · esc or down goes back'
+    ASKED = 'Why does the gear search put the same unique ring on both hands?'
+
+    def running(self):
+        app = self.app()
+        app.thread.runs['run'].update(status='running')
+        return app
+
+    def test_an_earlier_message_says_what_it_is(self):
+        for key in ('esc', 'down'):
+            app = self.running()
+            app.key('key', 'up')
+            self.assertEqual(app.editor.text, self.ASKED)
+            self.assertIn(self.LINE, app.footer(80))
+            jobs = app.jobs.qsize()
+            app.key('key', key)
+            self.assertEqual((app.editor.text, app.recall), ('', None))
+            self.assertNotIn(self.LINE, app.footer(80))
+            self.assertEqual(app.jobs.qsize(), jobs, 'it stopped the turn')
+            self.assertIsNone(app.stopping)
+            app.key('key', 'esc')
+            self.assertEqual(app.stopping, 'run')
+
+    def test_once_edited_it_is_a_draft(self):
+        app = self.running()
+        app.key('key', 'up')
+        app.key('text', '!')
+        self.assertNotIn(self.LINE, app.footer(80))
+        app.key('key', 'esc')
+        self.assertEqual((app.editor.text, app.stopping), (self.ASKED + '!', 'run'))
+
+    def up_and_down(self, app, draft):
+        app.key('key', 'up')
+        self.assertEqual(app.editor.text, self.ASKED)
+        app.key('key', 'down')
+        self.assertEqual((app.editor.text, app.editor.at), (draft, len(draft)))
+
+    def test_down_brings_the_draft_back(self):
+        for draft in ('half a thought', 'two\nlines'):
+            app = self.running()
+            app.key('paste', draft)
+            app.editor.at = 1
+            self.up_and_down(app, draft)
+            app.editor.at = 1
+            app.key('key', 'up')
+            app.key('key', 'esc')
+            self.assertEqual((app.editor.text, app.stopping), (draft, None))
+            # At the end of what there is, neither key takes it away
+            app.key('key', 'down')
+            self.assertEqual(app.editor.text, draft)
+
+    def test_up_in_the_second_line_is_only_the_cursor(self):
+        app = self.running()
+        app.key('paste', 'two\nlines')
+        app.key('key', 'up')
+        self.assertEqual((app.editor.text, app.recall), ('two\nlines', None))
+
+    def test_cleared_text_is_first(self):
+        app = self.running()
+        app.key('text', 'not yet')
+        app.key('key', 'c-c')
+        self.assertEqual(app.editor.text, '')
+        app.key('text', 'other')
+        for key, text in (('up', 'not yet'), ('up', self.ASKED), ('down', 'not yet'),
+                          ('down', 'other')):
+            app.key('key', key)
+            self.assertEqual(app.editor.text, text)
+
+    def test_cleared_text_comes_before_the_queue(self):
+        app = self.running()
+        app.thread.runs['q'] = dict(id='q', ordinal=2, status='queued', userMessageId='m')
+        app.thread.messages['m'] = dict(id='m', text='do that next', createdBy='user')
+        app.key('text', 'not yet')
+        app.key('key', 'c-c')
+        app.key('key', 'up')
+        self.assertEqual(app.editor.text, 'not yet')
+
+    def test_a_draft_hidden_by_a_message_that_is_sent_is_not_lost(self):
+        app = self.running()
+        app.key('text', 'half')
+        app.key('key', 'up')
+        app.key('text', ' again')
+        self.assertEqual(app.record()['cleared'][-1][1], 'half')
+        app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], [self.ASKED + ' again'])
+        self.assertEqual(app.editor.text, '')
+        app.key('key', 'up')
+        self.assertEqual(app.editor.text, 'half')
+
+    def test_what_is_saved_is_the_draft_and_not_what_is_shown(self):
+        app = self.running()
+        app.key('text', 'half')
+        app.key('key', 'up')
+        self.assertEqual(app.record()['draft'], 'half')
+        app.put_back('failed')
+        self.assertEqual(app.editor.text, 'failed\n\nhalf')
+
+    def test_ctrl_s_puts_aside_and_sends_nothing(self):
+        app = self.running()
+        app.key('text', 'half a thought')
+        app.key('key', 'c-s')
+        self.assertEqual((app.editor.text, app.sending), ('', []))
+        self.assertIn('text put aside · ctrl-s brings it back', app.footer(80))
+        app.key('text', 'quick question')
+        app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], ['quick question'])
+        self.assertEqual(app.editor.text, '')
+        app.key('key', 'c-s')
+        self.assertEqual((app.editor.text, app.stash), ('half a thought', ''))
+        # With both, they change places
+        app.key('key', 'c-s')
+        app.key('text', 'b')
+        app.key('key', 'c-s')
+        self.assertEqual((app.editor.text, app.stash), ('half a thought', 'b'))
+        self.assertEqual(len(app.sending), 1)
+
+    def test_what_was_put_aside_outlives_the_ui(self):
+        app = self.running()
+        app.key('text', 'one')
+        app.key('key', 'c-c')
+        app.key('text', 'two')
+        app.key('key', 'c-s')
+        tid = app.thread.id
+        app.open(demo_id('codex'))
+        self.assertEqual((app.stash, app.cleared), ('', []))
+        app.open(tid)
+        self.assertEqual((app.stash, [c[1] for c in app.cleared]), ('two', ['one']))
+
+    def sent(self, app, key, text='turn left'):
+        app.key('text', text)
+        app.key('key', key)
+        return [m['now'] for m in app.sending]
+
+    def test_enter_is_for_this_turn_and_tab_for_the_next(self):
+        self.assertIn('enter sends · tab queues · ctrl-enter cuts in', self.running().footer(80))
+        for key, text, now in (('enter', 'turn left', True), ('tab', 'turn left', False),
+                               ('enter', '/compact', False), ('enter', '/deploy it', False),
+                               ('enter', '/home/x is it', True)):
+            app = self.running()
+            self.assertEqual(self.sent(app, key, text), [now], (key, text))
+            self.assertEqual(app.editor.text, '')
+
+    def cut(self, app, *keys):
+        app.guard = lambda *a: lambda: None
+        app.do = lambda run, done: run()
+        app.client.command = Mock()
+        for key in keys:
+            app.key('key', key)
+        return [(c.args[0], c.kwargs.get('text') or c.kwargs.get('queuedRunId'),
+                 c.kwargs.get('holdQueue')) for c in app.client.command.call_args_list]
+
+    def test_send_now_takes_the_queue_with_it(self):
+        for keys in (['c-enter'], ['c-x', 'c-s']):
+            for tool, want in ((True, [('message.dispatch', 'now', None),
+                                       ('queued-message.promote-to-steer', 'q', None)]),
+                               (False, [('message.dispatch', 'now', None),
+                                        ('run.interrupt', None, None)])):
+                app = self.running()
+                run, side = app.thread.runs['run'], app.sidebar
+                app.thread.turnItems['tool'] = dict(
+                    id='tool', ordinal=98, type='command_execution', runId=run['id'],
+                    status='running' if tool else 'completed')
+                for q, who, text in (('q', 'user', 'mine'), ('a', 'agent', 'theirs'),
+                                     ('c', 'user', '/compact')):
+                    app.thread.runs[q] = dict(id=q, ordinal=9, status='queued', userMessageId=q)
+                    app.thread.messages[q] = dict(id=q, text=text, createdBy=who)
+                app.key('text', 'now')
+                self.assertEqual(self.cut(app, *keys), want, (keys, tool))
+                self.assertIn('q', app.eager)
+                self.assertFalse({'a', 'c'} & set(app.eager))
+                self.assertEqual((app.sidebar, app.stash, app.editor.text), (side, '', ''))
+
+    def test_send_now_never_answers_nor_stops_for_nothing(self):
+        self.assertEqual(self.cut(self.running(), 'c-enter'), [])
+        app = self.running()
+        app.thread.pending = lambda: [({}, {})]
+        app.key('text', 'now')
+        self.assertEqual(self.cut(app, 'c-enter'), [('message.dispatch', 'now', None)])
+        self.assertEqual(app.eager, {})
+
+    def test_ctrl_x_and_ctrl_s_apart_are_their_own(self):
+        app = self.running()
+        side = app.sidebar
+        app.key('text', 'later')
+        app.key('key', 'c-x')
+        app.crossed -= 2
+        app.key('key', 'c-s')
+        self.assertEqual((app.sidebar, app.stash), (not side, 'later'))
+
+    def test_a_compaction_is_left_alone(self):
+        app = self.running()
+        app.thread.runs['run']['userMessageId'] = 'm'
+        app.thread.messages['m'] = dict(id='m', text='/compact', createdBy='user')
+        self.assertEqual(self.sent(app, 'enter'), [False])
+
+    def test_one_queued_behind_a_turn_is_handed_over_once_a_turn(self):
+        for key, asks in (('enter', ['run', 'next']), ('tab', [])):
+            app = self.running()
+            app.do = lambda run, done: run()
+            app.guard = lambda *a: lambda: None
+            app.client.command = Mock()
+            self.sent(app, key)
+            mid = app.client.command.call_args.kwargs['messageId']
+            app.client.command.reset_mock()
+            for n in range(4):
+                if n == 2:
+                    app.thread.runs['run']['status'] = 'completed'
+                    app.thread.runs['next'] = dict(id='next', ordinal=8, status='starting')
+                app.on_t3(app.stream(app.thread), dict(
+                    kind='event', sequence=app.thread.sequence + 1, event=dict(
+                        type='run.updated', payload=dict(
+                            id='q', ordinal=9, status='queued', userMessageId=mid))))
+            got = [c for c in app.client.command.call_args_list
+                   if c.args[0] == 'queued-message.promote-to-steer']
+            self.assertEqual([(c.kwargs['queuedRunId'], c.kwargs['targetRunId']) for c in got],
+                             [('q', run) for run in asks], key)
+
+    def test_a_stopping_turn_is_given_nothing(self):
+        app = self.running()
+        app.stopping = 'run'
+        self.assertEqual(self.sent(app, 'enter'), [False])
+
+    def test_tab_sends_nothing_when_no_turn_runs(self):
+        self.assertEqual(self.sent(self.app(), 'tab'), [])
+
+    def test_what_the_turn_was_given_is_not_still_to_come(self):
+        app = self.running()
+        self.sent(app, 'enter')
+        mid = app.sending[0]['mid']
+        self.assertEqual(app.coming(), {mid})
+        for intent, left in (('queued_turn', {mid}), ('steer', set())):
+            app.thread.turnItems['i'] = dict(id='i', ordinal=99, type='user_message',
+                                             messageId=mid, inputIntent=intent, text='turn left')
+            self.assertEqual(app.coming(), left)
+
+    def queued(self):
+        app = self.running()
+        app.thread.runs['q'] = dict(id='q', ordinal=2, status='queued', userMessageId='m')
+        app.thread.messages['m'] = dict(id='m', text='do that next', createdBy='user')
+        while not app.jobs.empty():
+            app.jobs.get()
+        app.key('key', 'up')
+        _, done = app.jobs.get()
+        done(None)
+        del app.thread.runs['q']
+        self.assertEqual(app.editor.text, 'do that next')
+        return app
+
+    def test_taken_from_the_queue_goes_back_with_esc(self):
+        app = self.queued()
+        self.assertIn('taken out of the queue · esc puts it back', app.footer(80))
+        app.key('key', 'esc')
+        self.assertEqual((app.editor.text, app.stopping), ('', None))
+        self.assertEqual([(m['text'], m['mode']['type']) for m in app.sending],
+                         [('do that next', 'queue_after_active')])
+
+    def test_with_the_turn_over_esc_starts_nothing(self):
+        app = self.queued()
+        app.thread.runs['run']['status'] = 'completed'
+        self.assertIn('taken out of the queue · enter sends it', app.footer(80))
+        app.key('key', 'esc')
+        self.assertEqual((app.editor.text, app.sending), ('do that next', []))
+
+
+class Listing(Sample):
+    """The lists that open over the box"""
+    HERE = dict(cwd='/home/demo/MeioSim', skills=[
+        dict(name='deploy', description='Ship\n it', enabled=True),
+        dict(name='hidden', description='x', enabled=True, userInvocable=False),
+        dict(name='off', description='x', enabled=False)], slashCommands=[
+            dict(name='compact', description='Shorten the talk'), dict(name='usage-limits'),
+            dict(name='goal', input=dict(hint='Objective')), dict(name='model', description='T3')])
+
+    def listing(self, tid='claude', files=('src/gear.zig', 'src/ring gear.zig', 'docs/gears/a.md',
+                                           'README.md')):
+        from unittest.mock import patch
+        app = self.app(tid)
+        folder = app.running_in()[1]
+        provider = dict(instanceId='claudeAgent' if tid == 'claude' else 'codex',
+                        driver='claudeAgent' if tid == 'claude' else 'codex',
+                        slashCommands=[], skills=[], workspaceSnapshots=[dict(self.HERE, cwd=folder)])
+        app.client.call = Mock(return_value=dict(providers=[provider]))
+        got = patch('t3_lists.tracked', return_value=list(files))
+        self.tracked = got.start()
+        self.addCleanup(got.stop)
+        app.submit = Mock(wraps=app.submit)
+        return app
+
+    def answers(self, app):
+        while not app.list_jobs.empty():
+            run, done = app.list_jobs.get()
+            try:
+                result = run()
+            except Exception as error:
+                result = error
+            done(result)
+
+    def type(self, app, *keys):
+        for key in keys:
+            app.key(*(('key', key) if key in (
+                'up', 'down', 'tab', 'enter', 'esc', 'c-r', 'c-c', 'left', 'backspace', 'c-_')
+                else ('text', key)))
+            app.offering()
+            self.answers(app)
+        rows = self.plain(app)
+        end = max(i for i, r in enumerate(rows) if r.startswith('───')) - 1
+        end = max(i for i, r in enumerate(rows[:end]) if r.startswith('───'))
+        out = []
+        while re.match(r' [❯ ] \S', rows[end - 1 - len(out)]):
+            out.insert(0, rows[end - 1 - len(out)].rstrip())
+        return out
+
+    def names(self, app, *keys):
+        return [re.split(r'\s{2,}', row[3:])[0] for row in self.type(app, *keys)]
+
+    def test_commands_ours_and_theirs(self):
+        app = self.listing()
+        self.assertEqual(self.names(app, '/')[:3], ['/new', '/model', '/effort'])
+        for word, want in (('d', ['/detach', '/deploy', '/id', '/mode', '/model']), ('comp', ['/compact']),
+                           ('mod', ['/model', '/mode']), ('mode', ['/mode', '/model']),
+                           ('hidden', []), ('off', []), ('usage', []), ('home/jmu', [])):
+            app.editor.set('')
+            got = self.names(app, '/' + word)
+            self.assertEqual(sorted(got) if word == 'd' else got,
+                             sorted(want) if word == 'd' else want, word)
+        app.editor.set('')
+        self.assertEqual(self.type(app, '/deploy'), [' ❯ /deploy  Ship it'])
+        app.editor.set('')
+        self.assertEqual(self.type(app, '/goal'), [' ❯ /goal  Objective'])
+        app.client.call.assert_called_once()
+
+    def test_a_command_in_front_of_a_draft_sends_nothing(self):
+        for word in ('h', 'help', 'id', 'copy', 'det', 'detach'):
+            with self.subTest(word):
+                app = self.listing()
+                app.put_in = Mock()
+                app.editor.set('my long draft')
+                app.editor.at = 0
+                self.type(app, '/' + word + ' ', 'left', 'enter')
+                app.put_in.assert_not_called()
+                self.assertIn('my long draft', app.editor.text)
+
+    def test_enter_runs_only_what_needs_no_words(self):
+        for typed, sent, box in (('/comp', ['/compact'], ''), ('/go', [], '/goal '),
+                                 ('/dep', [], '/deploy '), ('/goal', ['/goal'], ''),
+                                 ('/deploy', ['/deploy'], ''), ('/ma', [], '/mail '),
+                                 ('/mail', [], '/mail '), ('/nothing', ['/nothing'], ''),
+                                 ('/compact now', ['/compact now'], ''),
+                                 ('/home/x is it', ['/home/x is it'], '')):
+            app = self.listing()
+            app.put_in = Mock(side_effect=lambda text, later: app.editor.set(''))
+            self.type(app, typed, 'enter')
+            self.assertEqual([c.args[0] for c in app.put_in.call_args_list], sent, typed)
+            self.assertEqual(app.editor.text, box, typed)
+        app = self.listing()
+        app.key('text', '/hel')
+        app.key('key', 'enter')
+        self.assertTrue(app.help)
+
+    def test_codex_skills_have_their_own_mark(self):
+        app = self.listing('codex')
+        self.assertEqual(self.names(app, '/dep'), ['$deploy'])
+        self.type(app, 'tab')
+        self.assertEqual(app.editor.text, '$deploy ')
+        app.editor.set('')
+        self.type(app, '/deploy', 'enter')
+        self.assertEqual(app.editor.text, '$deploy ')
+
+    def test_choosing_closing_and_undoing(self):
+        app = self.listing()
+        self.type(app, '/mod', 'down', 'tab')
+        self.assertEqual(app.editor.text, '/mode ')
+        app.editor.undo()
+        self.assertEqual(app.editor.text, '/mod')
+        self.assertTrue(self.type(app, 'esc') == [] and app.editor.text == '/mod')
+        self.assertEqual(self.type(app, 'e'), [])
+        self.type(app, *['backspace'] * 5)
+        self.assertTrue(self.type(app, '/'))
+        # Only the word at the cursor, and not in the middle of one
+        app.editor.set('/mode')
+        self.assertEqual(self.type(app, 'left'), [])
+
+    def test_t3_not_answering_leaves_ours(self):
+        app = self.listing()
+        app.client.call.side_effect = t3_client.T3Error('no')
+        self.assertIn('/new', self.names(app, '/'))
+        self.assertEqual(self.names(app, 'mod'), ['/model', '/mode'])
+        app.client.call.assert_called_once()
+
+    def test_the_mark_stays_on_its_command_when_more_come_in(self):
+        app = self.listing()
+        app.client.call.return_value['providers'][0]['workspaceSnapshots'][0][
+            'slashCommands'] = [dict(name=n, description='x') for n in ('export', 'eject')]
+        app.key('text', '/e')
+        app.offering()
+        app.key('key', 'down')
+        marked = app.offering()[app.at_offer]['name']
+        self.answers(app)
+        self.assertIn('export', [r['name'] for r in app.offering()])
+        self.assertEqual(app.offering()[app.at_offer]['name'], marked)
+        # Another word starts at the top again
+        app.key('text', 'x')
+        self.assertEqual((app.offering()[0]['name'], app.at_offer), ('export', 0))
+
+    def test_a_list_still_being_made_is_asked_for_again(self):
+        from unittest.mock import patch
+        app = self.listing()
+        app.client.call.return_value['providers'][0]['workspaceSnapshots'][0][
+            'slashCommandsPending'] = True
+        with patch('t3_lists.time.monotonic', return_value=1000) as now:
+            self.type(app, '/')
+            self.assertEqual(app.client.call.call_count, 1)
+            now.return_value = 1003
+            self.type(app, 'c')
+            self.assertEqual(app.client.call.call_count, 2)
+
+    def test_files_in_a_message(self):
+        app = self.listing()
+        self.assertEqual(self.names(app, 'look at @'), [])
+        self.assertEqual(self.names(app, 'gear'),
+                         ['src/gear.zig', 'src/ring gear.zig', 'docs/gears/a.md'])
+        self.type(app, 'enter')
+        self.assertEqual(app.editor.text, 'look at @src/gear.zig ')
+        app.submit.assert_not_called()
+        self.type(app, 'and @ring', 'tab')
+        self.assertEqual(app.editor.text, 'look at @src/gear.zig and @"src/ring gear.zig" ')
+        self.assertEqual(self.names(app, 'me@gear'), [])
+        app.editor.set('')
+        self.type(app, 'ping @nobody', 'enter')
+        app.submit.assert_called_once()
+
+    def test_files_beside_agents(self):
+        app = self.listing()
+        app.client.recipients = lambda shell, tid: [dict(
+            name='Gear search', target='t3:x', on='t3', kind='t3', host='pc', where='', state='idle',
+            seen=0)]
+        app.key('text', '@')
+        run, done = app.mail_jobs.get()
+        done(run())
+        self.type(app, 'gear')
+        self.answers(app)
+        text = '\n'.join(self.plain(app))
+        self.assertLess(text.index('gear-search  '), text.index('src/gear.zig'))
+        self.type(app, 'down', 'enter')
+        self.assertEqual((app.editor.text, app.addressing, app.recipient),
+                         ('@src/gear.zig ', None, None))
+        app.editor.set('')
+        app.key('text', '@')
+        run, done = app.mail_jobs.get()
+        done(run())
+        for ch in '@src/foo.py fix it'[1:]:
+            app.key('text', ch)
+        self.assertEqual((app.editor.text, app.addressing), ('@src/foo.py fix it', None))
+        # All of it typed before the agents are known
+        app.editor.set('')
+        for ch in '@src/foo.py fix it':
+            app.key('text', ch)
+        self.assertIsNotNone(app.addressing)
+        run, done = app.mail_jobs.get()
+        done(run())
+        self.assertEqual((app.editor.text, app.addressing), ('@src/foo.py fix it', None))
+
+    def test_history_search(self):
+        app = self.listing()
+        app.editor.set('')
+        app.sent = lambda: ['fix the Gears', 'one\ntwo gears', 'stop', 'fix the Gears']
+        app.editor.set('my draft')
+        self.assertEqual(self.names(app, 'c-r'), ['fix the Gears', 'stop', 'one two gears'])
+        self.assertEqual(self.names(app, 'GEAR'), ['fix the Gears', 'one two gears'])
+        self.type(app, 'c-r', 'enter')
+        self.assertEqual(app.editor.text, 'one\ntwo gears')
+        app.submit.assert_not_called()
+        self.assertIn('my draft', [text for _, text in app.cleared])
+        app.editor.set('kept')
+        self.type(app, 'c-r', 'nothing like it')
+        self.assertIn('No matches', '\n'.join(self.plain(app)))
+        self.type(app, 'enter')
+        self.assertEqual((app.editor.text, app.search), ('kept', None))
+        self.type(app, 'c-r', 'esc')
+        self.assertEqual((app.editor.text, app.search), ('kept', None))
+        app.sent = lambda: []
+        app.cleared = []
+        self.type(app, 'c-r')
+        self.assertIsNone(app.search)
+        self.assertIn('Nothing was sent', app.footer(80))
+
+    def in_new(self, tid='claude', project=None):
+        app = self.listing(tid)
+        app.start = Mock()
+        app.recipient = dict(name='x', target='t3:x', on='t3', kind='t3', host=None, mid='m')
+        app.open_new(dict(app.settings(), project=project or app.settings()['project'],
+                          folder='/demo/MeioSim'), app.client.models())
+        return app
+
+    def test_commands_in_the_box_of_a_new_thread(self):
+        app = self.in_new()
+        got = self.names(app, '/')
+        self.assertEqual(got[:3], ['/project', '/model', '/effort'])
+        self.assertNotIn('/new', got)
+        self.assertEqual(app.client.call.call_args.args[1]['cwd'], '/demo/MeioSim')
+        # Half a word starts nothing, the whole one does
+        self.assertEqual(self.names(app, 'comp'), ['/compact'])
+        app.key('key', 'enter')
+        self.assertEqual(app.panel['text'].text, '/compact ')
+        app.start.assert_not_called()
+        app.key('key', 'enter')
+        app.start.assert_called_once()
+        # Tab goes round the settings when no list is open
+        app.key('key', 'tab')
+        self.assertTrue(app.panel['field'])
+
+    def test_settings_from_the_box_of_a_new_thread(self):
+        app = self.in_new()
+        self.type(app, '/model', 'enter')
+        self.assertEqual((app.panel['field'], app.panel['text'].text), ('model', ''))
+        self.assertIn('choose', app.panel_rows(120, 35)[0])
+        self.assertEqual(app.offering(), [])
+        app.start.assert_not_called()
+
+    def test_files_in_the_box_of_a_new_thread(self):
+        app = self.in_new()
+        self.type(app, 'read @gear', 'tab')
+        self.assertEqual(app.panel['text'].text, 'read @src/gear.zig ')
+        self.tracked.assert_called_with('/demo/MeioSim')
+        # Esc closes the list, and only the next one the box
+        self.type(app, '@ring', 'esc')
+        self.assertTrue(app.panel)
+        app.key('key', 'esc')
+        self.assertIsNone(app.panel)
+
+    def test_each_box_has_its_own_closed_list(self):
+        app = self.listing()
+        self.type(app, '/m', 'esc')
+        self.assertEqual(app.offering(), [])
+        app.open_new(dict(app.settings(), folder=''), app.client.models())
+        self.assertTrue(self.type(app, '/m'))
+
+    def test_the_new_box_over_no_thread(self):
+        app = self.in_new()
+        app.thread = app.recipient = None
+        for h, w in ((35, 120), (12, 40), (8, 20), (6, 12)):
+            app.panel['text'].set('')
+            app.key('text', '/')
+            app.offering()
+            self.answers(app)
+            rows = self.plain(app, h, w)
+            self.assertLessEqual(len(rows), h)
+            self.assertTrue(0 <= app.cursor[0] < h and app.cursor[1] < w, (h, w))
+            self.assertIn('❯ /pro', '\n'.join(rows))
+        self.assertIn('/project', '\n'.join(self.plain(app)))
+
+    def test_the_lists_fit(self):
+        for keys in (['/'], ['a @g'], ['c-r'], ['c-r', 'zz']):
+            app = self.listing(files=['x' * 200 + 'g', 'g'])
+            app.sent = lambda: ['word ' * 60, '指輪 ' * 60]
+            self.type(app, *keys)
+            for h, w in ((35, 120), (12, 40), (8, 20), (6, 12)):
+                self.plain(app, h, w)
+                rows = app.search_rows(w, h) + app.search_box(w)[0] if app.search else \
+                    app.offer_rows(w, h)
+                self.assertTrue(rows and all(width(r) <= w for r in rows), (keys, h, w))
+                self.assertTrue(0 <= app.cursor[0] < h and app.cursor[1] < w, (keys, h, w))
+
+    def test_a_big_repository_is_quick(self):
+        from t3_lists import closest
+        paths = [f'src/{n % 97}/deep/file_{n}.py' for n in range(100_000)]
+        start = time.perf_counter()
+        self.assertEqual(closest(paths, 'file_777')[0], 'src/1/deep/file_777.py')
+        self.assertLess(time.perf_counter() - start, 0.5)
+
+
+class SecondThoughts(Sample):
+    """Esc before T3 has shown the turn of a message"""
+
+    def app(self, *a):
+        app = super().app(*a)
+        self.asked = []
+        app.client.command = lambda *a, **kw: self.asked.append((a[0], kw))
+        while not app.jobs.empty():
+            app.jobs.get()
+        return app
+
+    def step(self, app):
+        run, done = app.jobs.get()
+        try:
+            result = run()
+        except Exception as error:
+            result = error
+        done(result)
+
+    def shows(self, app, status, mid):
+        t = app.thread
+        run = dict(id=mid, ordinal=99, status=status, userMessageId=mid, requestedAt=time.time())
+        app.on_t3(app.stream(t), dict(kind='event', sequence=t.sequence + 1,
+                                      event=dict(type='run.updated', payload=run)))
+
+    def send(self, app, words='do it', key='enter'):
+        app.key('text', words)
+        app.key('key', key)
+        return app.sending[-1]['mid']
+
+    def stops(self):
+        return [kw.get('holdQueue', False) for name, kw in self.asked if name == 'run.interrupt']
+
+    def test_mid_turn_it_is_held(self):
+        for steps in (0, 1):
+            app = self.app()
+            app.thread.runs['run'].update(status='running')
+            self.send(app)
+            for _ in range(steps):
+                self.step(app)
+            app.key('key', 'esc')
+            while not app.jobs.empty():
+                self.step(app)
+            self.assertEqual([a[0] for a in self.asked], ['message.dispatch', 'run.interrupt'])
+            self.assertEqual(self.stops(), [True], steps)
+
+    def test_one_that_was_refused_holds_nothing(self):
+        app = self.app()
+        app.thread.runs['run'].update(status='running')
+
+        def refuse():
+            raise t3_safety.Refused('no')
+        app.guard = lambda *a: refuse
+        self.send(app)
+        app.key('key', 'esc')
+        while not app.jobs.empty():
+            self.step(app)
+        self.assertEqual((self.stops(), app.editor.text), ([False], 'do it'))
+
+    def test_idle_it_stops_the_turn_that_starts(self):
+        app = self.app()
+        mid = self.send(app)
+        self.step(app)
+        app.key('key', 'esc')
+        self.assertIn('Stops as soon as it starts', app.footer(80))
+        self.assertEqual(self.stops(), [])
+        self.shows(app, 'starting', mid)
+        self.shows(app, 'running', mid)
+        while not app.jobs.empty():
+            self.step(app)
+        self.assertEqual(len(self.stops()), 1)
+
+    def test_a_second_one_sent_while_it_stops(self):
+        app = self.app()
+        app.thread.runs['run'].update(status='running')
+        app.key('key', 'esc')
+        mid = self.send(app)
+        app.key('key', 'esc')
+        app.thread.runs['run'].update(status='interrupted')
+        self.shows(app, 'running', mid)
+        self.assertEqual(app.stopping, mid)
+
+    def test_nothing_is_promised_for_what_has_no_turn_of_its_own(self):
+        app = self.app()
+        app.thread.runs['run'].update(status='running')
+        mid = self.send(app)
+        self.step(app)
+        app.thread.turnItems['given'] = dict(id='given', ordinal=99, type='user_message',
+                                             messageId=mid, inputIntent='steer', text='do it')
+        app.thread.runs['run'].update(status='completed')
+        app.key('key', 'esc')
+        self.assertNotIn('Stops as soon', app.footer(80))
+        self.assertEqual(self.stops(), [])
+
+    def test_a_message_that_starts_with_an_at(self):
+        for paste, words in ((False, '@src/foo.py fix it'), (True, '@src/foo.py fix\n\tthis')):
+            for ends in ('esc', 'no list'):
+                app = self.app()
+                app.key('text', '@')
+                app.key('paste' if paste else 'text', words[1:])
+                if ends == 'esc':
+                    app.key('key', 'esc')
+                else:
+                    app.mail_jobs.get()[1](OSError('gone'))
+                self.assertEqual((app.addressing, app.editor.text), (None, words))
+        app = self.app()
+        app.key('text', '@')
+        app.key('key', 'esc')
+        self.assertEqual(app.editor.text, '')
+
+    def test_a_paste_closes_what_covers_the_box(self):
+        for cover in (dict(help=True), dict(show_mail=True), dict(review=Mock())):
+            app = self.app()
+            vars(app).update(cover)
+            app.key('paste', 'a\n\tb')
+            self.assertEqual((app.editor.text, app.help, app.show_mail, app.review),
+                             ('a\n\tb', False, False, None))
+
+    def test_tabs_are_drawn_wide_and_copied_as_tabs(self):
+        app = self.app()
+        app.key('paste', '\tone\n\t\ttwo')
+        rows = self.plain(app)
+        self.assertIn('❯     one', [r.rstrip() for r in rows])
+        self.assertIn('          two', [r.rstrip() for r in rows])
+        self.assertEqual(app.cursor[1], 13)
+        app.key('key', 'home')
+        app.key('key', 'right')
+        self.plain(app)
+        self.assertEqual(app.cursor[1], 6)
+        self.assertIn(SOURCE % 1, app.editor.shown(0, 4))
+
+
+class Approving(Pointer):
+    COMMAND = 'git push --force origin main && rm -rf "$HOME/x  y" ' + \
+        ' '.join(f'--flag-{n}=value' for n in range(60)) + ' # THE END'
+
+    def asking(self, words, h, w):
+        app = self.app('permission')
+        for item in app.thread.turnItems.values():
+            if item['type'] == 'approval_request':
+                item['prompt'] = words
+        return app, self.paint(app, h, w)
+
+    def test_a_long_command_is_read_to_its_end(self):
+        for h, w in ((40, 100), (24, 60), (16, 40), (12, 100)):
+            app, rows = self.asking(self.COMMAND, h, w)
+            seen, last = [], None
+            for _ in range(80):
+                text = '\n'.join(rows)
+                self.assertIn('1. Allow once', text)
+                end = next(i for i, r in enumerate(rows) if '1. Allow once' in r)
+                seen += [r[2:].strip() for r in rows[1:end]]
+                if text == last:
+                    break
+                last = text
+                app.key('key', 'pgdn')
+                rows = self.paint(app, h, w)
+            got = ' '.join(seen)
+            for word in self.COMMAND.replace('"', ' ').split():
+                self.assertIn(word, got, (h, w))
+            self.assertEqual(app.thread.pending()[0][0]['status'], 'pending')
+
+    def test_the_command_is_shown_whatever_t3_says(self):
+        for said, want in ((None, 'rm  -rf x'), ('rm  -r…', 'rm  -rf x'),
+                           ('Bash: rm  -rf x', 'Bash: rm  -rf x'),
+                           ('Clean up', 'Clean up\n\nrm  -rf x')):
+            app, _ = self.asking(said, 40, 100)
+            request = next(iter(app.thread.runtimeRequests.values()))
+            self.assertEqual(app.ask()[2][0]['question'], said or request['kind'])
+            request['nativeRequestRef'] = dict(nativeId='tool')
+            app.thread.turnItems['c'] = dict(id='c', type='command_execution', input='rm  -rf x',
+                                             nativeItemRef=dict(nativeId='tool'))
+            self.assertEqual(app.ask()[2][0]['question'], want)
+
+    def test_its_lines_are_kept_and_it_copies_whole(self):
+        words = 'cd /x &&\n\tmake all\n' + 'word ' * 40 + 'end'
+        app, rows = self.asking(words, 50, 60)
+        start = next(i for i, r in enumerate(rows) if 'cd /x &&' in r)
+        end = next(i for i, r in enumerate(rows) if r.endswith('end'))
+        app.pressed = None
+        got = self.mouse(app, ('press', (0, start)), ('drag', (59, end)), ('release', (59, end)))
+        self.assertEqual(got, words)
+
+    def test_a_long_warning_is_under_its_choice(self):
+        app, _ = self.asking('ls', 40, 60)
+        for item in app.thread.turnItems.values():
+            if item['type'] == 'approval_request':
+                item['options'] = [dict(label='Yes', decision='accept', warning='risky ' * 20 +
+                                        'very')]
+        text = '\n'.join(self.paint(app, 40, 60))
+        self.assertNotIn('…', text.split('1. Yes')[1].split('tab to answer')[0])
+        self.assertIn('very', text)
+
+    def test_expanded_history_shows_all_of_it(self):
+        item = dict(type='approval_request', prompt=self.COMMAND, status='resolved')
+        for w in (50, 110):
+            self.assertEqual(ANSI.sub('', ''.join(draw(item, w, False))).count('THE END'), 0)
+            self.assertEqual(ANSI.sub('', ''.join(draw(item, w, True))).count('THE END'), 1)
+            tool = dict(type='command_execution', input=self.COMMAND, status='completed')
+            self.assertEqual(ANSI.sub('', ''.join(draw(tool, w, True))).count('THE END'), 1)
+
+
+class Meant(Pointer):
+    """A message typed while something is asked must never answer it"""
+    SENTENCE = '1. fix 2 bugs and 1 typo'
+
+    def asked(self, kind='permission', text=''):
+        app = self.app('permission')
+        request, item = app.thread.pending()[0]
+        if kind == 'multi':
+            request['kind'] = 'user_input'
+            item['questions'] = [dict(id='q', question='Which?', multiSelect=True, options=[
+                dict(label=x) for x in ('Red', 'Blue', 'Green')])]
+        app.editor.set(text)
+        app.answer, app.submit = Mock(), Mock()
+        app.size = 40, 100
+        return app
+
+    def later(self, app, after=1.0, typing=False):
+        """The UI's loop, this long after the last key and the question's arrival"""
+        now = time.monotonic()
+        app.attend(now, typing)
+        app.attend(now + after, typing)
+        return app.focus
+
+    def test_it_takes_the_keyboard_only_over_an_empty_box_and_quiet_fingers(self):
+        for kind in ('permission', 'multi'):
+            self.assertIsNone(self.later(self.asked(kind), .6))
+            self.assertIsNotNone(self.later(self.asked(kind)))
+            self.assertIsNone(self.later(self.asked(kind), typing=True))
+            self.assertIsNone(self.later(self.asked(kind, 'draft'), 60))
+            for name, value in dict(recipient={}, picker=1, help=1, panel={}, search={}, sel={},
+                                    show_mail=1, review=1, posting=1, starting={}, frozen=[],
+                                    identity=[], addressing=1).items():
+                app = self.asked(kind)
+                was = getattr(app, name)
+                setattr(app, name, value or {'x': 1} if value != [] else value)
+                self.assertIsNone(self.later(app, 60), name)
+                setattr(app, name, was)
+                self.assertIsNotNone(self.later(app), name)
+
+    def test_keys_as_it_pops_up_are_a_message(self):
+        for keys in (['enter'], ['1'], ['1', 'enter'], ['down', 'enter'], ['y', 'enter'], ['2', '3']):
+            app = self.asked()
+            app.attend(time.monotonic())
+            self.typing(app, *keys)
+            app.answer.assert_not_called()
+            self.assertIsNone(app.focus)
+        # A key starts the wait again
+        app = self.asked()
+        app.attend(time.monotonic() - 9)
+        self.typing(app, 'left')
+        app.attend(time.monotonic() + .5)
+        self.assertIsNone(app.focus)
+        app.attend(time.monotonic() + .8)
+        self.assertIsNotNone(app.focus)
+
+    def test_a_digit_or_enter_answers_at_once(self):
+        for n in range(1, 4):
+            for keys in ([str(n)], ['down'] * (n - 1) + ['enter'], ['j'] * (n - 1) + ['enter']):
+                app = self.asked()
+                self.later(app)
+                self.typing(app, *keys)
+                app.answer.assert_called_once()
+                self.assertEqual(app.answer.call_args[0][1],
+                                 app.ask()[2][0]['options'][n - 1]['value'])
+                self.assertEqual(app.editor.text, '')
+        for key in ('0', '4', '9', ' ', 'm-enter', 'c-enter'):
+            app = self.asked()
+            self.later(app)
+            self.typing(app, key)
+            app.answer.assert_not_called()
+            self.assertEqual((app.editor.text, app.focus['at']), ('', 0), key)
+
+    def test_a_letter_starts_a_message_and_nothing_answers_until_it_is_gone(self):
+        for words in ('no 1 2', 'just 1', 'kk 2', 'jx 1'):
+            app = self.asked()
+            self.later(app)
+            self.typing(app, *words, 'enter')
+            self.assertEqual((app.editor.text, app.focus), (words, None))
+            app.answer.assert_not_called()
+            app.submit.assert_called_once()
+            self.assertIsNone(self.later(app, 60))
+            self.typing(app, 'c-c')
+            self.assertIsNotNone(self.later(app))
+        app = self.asked()
+        self.later(app)
+        app.key('paste', '1')
+        self.assertEqual(app.editor.text, '1')
+        app.answer.assert_not_called()
+
+    def test_a_double_enter_does_not_answer_the_next_one(self):
+        app = self.asked()
+        self.later(app)
+        self.typing(app, 'enter')
+        app.answer.assert_called_once()
+        request, item = app.thread.pending()[0]
+        after = dict(request, id='second')
+        app.thread.pending = lambda: [(after, item)]
+        app.on_t3(app.stream(app.thread), dict(kind='nothing'))
+        app.attend(time.monotonic())
+        self.typing(app, 'enter', 'enter')
+        app.answer.assert_called_once()
+        self.assertEqual(self.later(app)['id'], 'second')
+
+    def declining(self, text='', able=True):
+        app = self.asked(text=text)
+        app.ask()[0]['responseCapability'] = {'type': 'live', 'supportsFeedback': able}
+        app.reply = Mock()
+        del app.answer
+        self.later(app)
+        return app
+
+    def test_a_decline_can_say_what_to_do_instead(self):
+        app = self.declining()
+        self.typing(app, 'up')
+        self.assertIn('tab to say why', '\n'.join(self.plain(app)))
+        self.typing(app, 'tab')
+        self.assertIn('❯ 3. Decline, and say what to do differently', '\n'.join(self.plain(app)))
+        self.typing(app, *'use j 1', 'm-enter', *'or 2')
+        rows = '\n'.join(self.plain(app))
+        self.assertIn('❯ 3. Decline, use j 1', rows)
+        app.reply.assert_not_called()
+        self.typing(app, 'enter')
+        app.reply.assert_called_once_with(decision='decline', feedback='use j 1\nor 2')
+
+    def test_words_for_a_decline_never_go_with_a_yes(self):
+        app = self.declining()
+        self.typing(app, 'up', 'tab', *'not here', 'up')
+        self.assertIn('  3. Decline, not here', '\n'.join(self.plain(app)))
+        # 3 is where the words are, so it goes there first
+        self.typing(app, '3')
+        app.reply.assert_not_called()
+        self.assertEqual(app.focus['typing'].text, 'not here')
+        self.typing(app, 'tab')
+        self.assertIsNone(app.focus)
+        self.typing(app, 'tab', '3', 'up', 'up', 'enter')
+        app.reply.assert_called_once_with(decision='accept')
+
+    def test_a_decline_without_words(self):
+        for keys in ('3', ['up', 'enter'], ['up', 'tab', 'enter'], ['up', 'tab', ' ', 'enter'],
+                     ['up', 'tab', 'x', 'c-c', 'enter']):
+            app = self.declining()
+            self.typing(app, *keys)
+            app.reply.assert_called_once_with(decision='decline')
+
+    def test_no_words_where_t3_would_refuse_them(self):
+        app = self.declining(able=False)
+        self.typing(app, 'up')
+        self.assertNotIn('say why', '\n'.join(self.plain(app)))
+        self.typing(app, 'tab')
+        self.assertIsNone(app.focus)
+        app = self.declining()
+        self.typing(app, 'tab', *'1')
+        self.assertEqual((app.focus, app.editor.text), (None, '1'))
+
+    def test_words_for_a_decline_fit(self):
+        for h, w in ((40, 100), (24, 40), (12, 40)):
+            app = self.declining()
+            app.size = h, w
+            self.typing(app, 'up', 'tab', *'use the other folder for this, and ask me first')
+            rows = self.plain(app, h, w)
+            self.assertLessEqual(len(rows), h)
+            self.assertTrue(all(width(r) <= w for r in rows), rows)
+            self.assertIn('first', '\n'.join(rows))
+
+    def test_tab_is_the_way_to_the_box_and_back(self):
+        app = self.asked()
+        self.later(app)
+        self.typing(app, 'tab', '1')
+        self.assertEqual((app.editor.text, app.focus), ('1', None))
+        self.typing(app, 'c-c')
+        self.assertIsNone(self.later(app, 60))
+        self.assertIn('tab to answer', '\n'.join(self.plain(app)))
+        self.typing(app, 'tab', '1')
+        app.answer.assert_called_once()
+
+    def test_keys_of_the_ui_still_work_at_a_question(self):
+        app = self.asked()
+        self.later(app)
+        self.typing(app, 'c-o')
+        self.assertTrue(app.expanded)
+        self.typing(app, 'c-d')
+        self.assertFalse(app.running)
+        app = self.asked('multi')
+        self.later(app)
+        self.typing(app, '4', 'c-d')
+        self.assertFalse(app.running)
+
+    def test_esc_stops_only_the_second_time(self):
+        app = self.asked()
+        app.do = Mock()
+        app.thread.active = lambda: {'id': 'run'}
+        self.later(app)
+        self.typing(app, 'esc')
+        app.do.assert_not_called()
+        self.assertIsNotNone(app.focus)
+        self.typing(app, 'esc')
+        app.do.assert_called_once()
+
+    def test_the_box_gives_way_and_comes_back(self):
+        for kind in ('permission', 'multi'):
+            for h, w in ((40, 100), (24, 80), (12, 40), (6, 30)):
+                app = self.asked(kind)
+                app.attend(time.monotonic())
+                self.assertIn('❯ Mess', '\n'.join(self.plain(app, h, w)))
+                self.later(app)
+                rows = self.plain(app, h, w)
+                self.assertNotIn('❯ Mess', '\n'.join(rows))
+                self.assertLessEqual(len(rows), h)
+                app.leave_focus('text', 'x')
+                self.assertIn('❯ x', '\n'.join(self.plain(app, h, w)))
+
+    def typing(self, app, *keys):
+        for key in keys:
+            app.key(*(('text', key) if len(key) == 1 else ('key', key)))
+
+    def test_a_sentence_goes_to_the_box(self):
+        for text in (self.SENTENCE, '2 files are wrong, see point 2', '12 monkeys', '3 2 1', '1,2', '2 1'):
+            app = self.asked()
+            self.typing(app, *text, 'enter')
+            self.assertEqual(app.editor.text, text)
+            app.answer.assert_not_called()
+            app.submit.assert_called_once()
+            self.assertIsNone(app.focus)
+
+    def test_a_number_that_is_no_choice_does_not_answer(self):
+        app = self.asked()
+        self.typing(app, '1', '2', 'enter')
+        app.answer.assert_not_called()
+        self.assertEqual(app.editor.text, '12')
+
+    def test_a_paste_after_a_number(self):
+        for pasted in ('. fix it', '2'):
+            app = self.asked()
+            self.typing(app, '1')
+            app.key('paste', pasted)
+            self.typing(app, 'enter')
+            self.assertEqual(app.editor.text, '1' + pasted)
+            app.answer.assert_not_called()
+
+    def test_after_tab(self):
+        for keys, want in (('x', 'draftx'), ('2x', 'draft2x'), (' ', 'draft '), ('9', 'draft9')):
+            app = self.asked(text='draft')
+            self.typing(app, 'tab', *keys, 'enter')
+            self.assertEqual(app.editor.text, want)
+            app.answer.assert_not_called()
+        app = self.asked(text='draft')
+        self.typing(app, 'tab', '1', '2', 'enter')
+        self.assertEqual(app.answer.call_args[0][1], app.ask()[2][0]['options'][1]['value'])
+        app = self.asked()
+        app.mail_start = Mock()
+        app.mail, app.recipient = True, None
+        self.typing(app, 'tab', '@')
+        app.mail_start.assert_called_once()
+
+    def test_space_marks_where_several_can_be_chosen(self):
+        app = self.asked('multi')
+        self.typing(app, 'tab', '2', '3', 'enter', ' ', ' ', 'down', 'down', 'down')
+        self.assertEqual((app.focus['marked'], app.focus['at']), ({0, 1, 2}, 3))
+        self.typing(app, 'up', 'enter')
+        self.assertEqual(app.focus['marked'], {0, 1})
+        app.answer.assert_not_called()
+        self.typing(app, 'down', *'pink 1', 'enter', 'enter')
+        self.assertEqual(app.answer.call_args[0][1], ['Red', 'Blue', 'pink 1'])
+        app = self.asked('multi')
+        self.typing(app, 'tab', 'up', 'enter')
+        app.answer.assert_not_called()
+        self.assertIn('at least 1', app.notice)
+        self.typing(app, 'n', 'o')
+        self.assertEqual((app.focus, app.editor.text), (None, 'no'))
+
+    def test_it_goes_after_what_is_in_the_box(self):
+        for kind in ('permission', 'multi'):
+            app = self.asked(kind, 'the draft ')
+            app.editor.at = 3
+            self.typing(app, 'tab')
+            app.key('paste', 'one\ntwo')
+            self.assertEqual(app.editor.text, 'the draft one\ntwo')
+            self.assertEqual(app.editor.at, len(app.editor.text))
+        app = self.asked('multi')
+        app.editor.set('see ')
+        self.typing(app, 'tab', *'2 files', 'enter')
+        self.assertEqual(app.editor.text, 'see 2 files')
+        app.answer.assert_not_called()
+
+    def test_a_half_typed_answer_is_kept(self):
+        app = self.asked('multi')
+        app.ask()[2][0]['multiSelect'] = False
+        self.typing(app, 'tab', '4', *'dark', 'up')
+        self.assertIsNone(app.focus['typing'])
+        self.assertIn('4. dark', '\n'.join(self.plain(app, 40, 100)))
+        self.typing(app, 'down')
+        self.assertEqual(app.focus['typing'].text, 'dark')
+        self.typing(app, 'x', 'tab')
+        self.assertIsNone(app.focus)
+        self.typing(app, 'tab')
+        self.assertEqual(app.focus['typing'].text, 'darkx')
+        self.typing(app, 'enter')
+        self.assertEqual(app.answer.call_args[0][1], 'darkx')
+        self.typing(app, 'c-u', 'enter')
+        self.assertEqual(app.focus['typing'].text, '')
+        app.answer.assert_called_once()
+
+    def test_an_answer_that_fails_is_there_again(self):
+        app = self.asked('multi')
+        app.ask()[2][0]['multiSelect'] = False
+        del app.answer
+        app.guard = lambda *_: lambda: None
+        app.do = lambda run, done: done(OSError('gone'))
+        self.typing(app, 'tab', '4', *'dark', 'enter')
+        self.assertIsNone(app.focus)
+        self.typing(app, 'tab')
+        self.assertEqual(app.focus['typing'].text, 'dark')
+
+    def test_nothing_is_answered_that_is_not_on_screen(self):
+        for kind in ('permission', 'multi'):
+            seen = set()
+            for h in range(4, 31):
+                for w in (30, 60, 100):
+                    for steps in range(4):
+                        app = self.asked(kind)
+                        app.size = h, w
+                        self.typing(app, 'tab', *['down'] * steps)
+                        label = app.ask()[2][0]['options'] + [dict(label='Type something')]
+                        n = steps % (4 if kind == 'multi' else 3)
+                        rows = self.plain(app, h, w)[:h]
+                        on = any(f'❯ {n + 1}. ' in r and label[n]['label'][:9] in r
+                                 for r in rows)
+                        self.typing(app, 'enter')
+                        did = app.answer.called or app.focus['marked'] == {n} or \
+                            app.focus['at'] == 4
+                        self.assertEqual(did, on, (kind, h, w, steps, rows))
+                        if not on:
+                            self.assertIn('too small', app.notice)
+                        seen.add(on)
+            self.assertEqual(seen, {True, False})
+
+    def test_with_the_answer_on_its_way(self):
+        app = self.asked()
+        self.typing(app, 'tab')
+        app.focus['sent'] = True
+        self.typing(app, *'1. nxt', 'backspace', 'enter')
+        app.key('paste', '!')
+        self.assertEqual(app.editor.text, '1. nx!')
+        app.answer.assert_not_called()
+        app.submit.assert_not_called()
+
+    def test_with_the_question_gone(self):
+        for start, keys, want in ((['1'], '. fix', '1. fix'), (['tab'], 'ok', 'ok'),
+                                  (['tab'], ['1'], '1'), (['tab'], ['enter'], '')):
+            app = self.asked()
+            self.typing(app, *start)
+            app.thread.pending = lambda: []
+            app.on_t3(app.stream(app.thread), dict(kind='nothing'))
+            app.on_t3(app.stream(app.thread), dict(kind='nothing'))
+            self.typing(app, *keys)
+            self.assertEqual((app.focus, app.editor.text), (None, want), start)
+            app.answer.assert_not_called()
+
+    def test_an_answer_in_words_outlives_its_question(self):
+        app = self.asked('multi')
+        self.typing(app, 'tab', '4', *'dark')
+        app.thread.pending = lambda: []
+        app.on_t3(app.stream(app.thread), dict(kind='nothing'))
+        self.typing(app, 'enter')
+        self.assertEqual((app.focus, app.editor.text), (None, 'dark'))
+        app.submit.assert_not_called()
+
+
+class Form(Sample):
+    def form(self):
+        app = self.app()
+        words = [('Fruit?', ('Apple', 'Pear'), True), ('Size?', ('Small', 'Large'), False)]
+        app.thread.runtimeRequests = {'r': dict(id='r', kind='user_input', status='pending',
+                                                createdAt='2026-12-24T00:00:00Z')}
+        app.thread.turnItems['q'] = dict(
+            id='q', type='user_input_request', requestId='r', ordinal=999, questions=[
+                dict(id=q, question=q, multiSelect=many, options=[
+                    dict(label=o, description=o) for o in options])
+                for q, options, many in words])
+        app.sent, app.jobs = [], None
+        app.client.command = lambda kind, **f: app.sent.append(f)
+        return app
+
+    def press(self, app, *keys):
+        for k in keys:
+            app.key('text' if len(k) == 1 else 'key', k)
+        return '\n'.join(self.plain(app))
+
+    def test_words_come_back_too(self):
+        app = self.form()
+        self.press(app, 'tab', 'down', 'down', *'fig', 'tab')
+        self.assertIn('❯ 3. [✓] fig', self.press(app, 'tab'))
+        self.assertIn('Size?', self.press(app, 'enter', 'enter'))
+        self.assertIn('❯    Next', self.press(app, 's-tab'))
+        self.assertIn('Fruit?', self.press(app, 'left', 's-tab'))
+        self.assertEqual(app.focus['answers'], {'Fruit?': ['fig']})
+        self.assertIn('❯ 3. [✓] fig', self.press(app, 'up'))
+
+    def test_a_form_is_looked_over_before_it_goes(self):
+        app = self.form()
+        app.do = lambda run, done: run()
+        self.press(app, 'tab', '1', '2')
+        self.assertEqual((app.focus['marked'], app.focus['at']), ({0, 1}, 0))
+        self.press(app, 'right', '2')
+        self.assertEqual((app.focus['index'], app.sent), (2, []))
+        text = '\n'.join(self.plain(app))
+        self.assertIn('Fruit?: Apple, Pear', text)
+        self.assertIn('Size?: Large', text)
+        self.assertIn('Large ✓', self.press(app, 'left'))
+        self.press(app, 'right', 'enter')
+        self.assertEqual(app.sent[0]['answers'], {'Fruit?': ['Apple', 'Pear'], 'Size?': 'Large'})
+
+    def test_a_form_with_a_gap_goes_there_and_not_away(self):
+        app = self.form()
+        app.do = lambda run, done: run()
+        self.press(app, 'tab', '1', 'right', 'right')
+        self.assertIn('no answer yet', '\n'.join(self.plain(app)))
+        self.press(app, 'right', 'enter')
+        self.assertEqual((app.sent, app.focus['index']), ([], 1))
+        self.press(app, 'left', '1', 'right', '1')
+        self.press(app, '1')
+        self.assertEqual((app.sent, app.focus['index']), ([], 0))
+        app.interrupt = Mock()
+        self.press(app, '2', 'right', '2', '2')
+        app.interrupt.assert_called_once()
+        self.assertEqual(app.sent, [])
+
+    def again(self, app):
+        """Another UI on the same thread, from the file the first one left"""
+        saved = json.loads(json.dumps(app.record()))
+        self.assertEqual(saved, app.record())
+        new = self.form()
+        new.put_up(new.thread, new.drafts, saved)
+        return new
+
+    def test_a_form_half_filled_outlives_the_ui(self):
+        app = self.form()
+        self.press(app, 'tab', 'down', 'down', *'fig', 'enter', 'enter', 'down')
+        app = self.again(app)
+        text = self.press(app, 'tab')
+        self.assertIn('Size?', text)
+        self.assertIn('❯ 2. Large', text)
+        self.assertEqual(app.focus['answers'], {'Fruit?': ['fig']})
+        self.assertIn('[✓] fig', self.press(app, 's-tab'))
+        self.press(app, 'up', 'up', ' ')
+        self.assertIn('[✓] Pear', self.press(self.again(app), 'tab'))
+
+    def test_words_half_typed_outlive_the_ui_and_go_with_the_question(self):
+        app = self.form()
+        self.press(app, 'tab', 'down', 'down', *'half an answer')
+        self.assertIn('❯ 3. [✓] half an answer', self.press(self.again(app), 'tab'))
+        # Until the thread is here nobody knows what is still open
+        new = self.again(app)
+        new.thread.loaded = False
+        self.assertEqual(new.record()['answers'], app.record()['answers'])
+        new.thread.loaded = True
+        new.thread.runtimeRequests['r']['status'] = 'resolved'
+        self.assertEqual(new.record()['answers'], [])
+
+    def test_a_damaged_answer_is_left_out(self):
+        app = self.form()
+        for bad in ([3], [{}], [{'id': 'r', 'index': 4, 'places': [], 'answers': {}, 'half': []}]):
+            app.put_up(app.thread, app.drafts, {'answers': bad})
+            self.assertIn('Fruit?', self.press(app, 'tab'))
+            app.forms.clear()
+
+    def test_a_message_started_on_a_form_keeps_it(self):
+        app = self.form()
+        self.press(app, 'tab', ' ', 'right', 'x')
+        self.assertEqual((app.focus, app.editor.text), (None, 'x'))
+        self.assertIn('Size?', self.press(app, 'tab'))
+
+    def test_one_being_sent_is_not_sent_twice(self):
+        app = self.form()
+        app.do = lambda run, done: app.sent.append((run, done))
+        self.press(app, 'tab', '1', 'right', '1', 'enter', 'esc', 'tab', 'enter', 'enter')
+        (_, done), = app.sent
+        done(ValueError('no'))
+        self.press(app, 'tab')
+        self.assertEqual((app.focus['index'], app.focus['answers']),
+                         (2, {'Fruit?': ['Apple'], 'Size?': 'Small'}))
+        self.press(app, 'enter')
+        self.assertEqual(len(app.sent), 2)
+
+    def test_a_permission_starts_at_its_first_choice(self):
+        app = self.app('permission')
+        self.assertIn('❯ 2.', self.press(app, 'tab', 'down'))
+        self.assertIn('❯ 1.', self.press(app, 'tab', 'tab'))
+
+
+class Early(Sample):
+    def early(self, *keys):
+        """Keys while the thread loads, then the thread"""
+        app = self.app()
+        app.editor.set('')
+        t, tid = app.thread, app.thread.id
+        app.thread = type(t)(tid)
+        app.key('text', 'first words')
+        app.key('key', 'enter')
+        self.assertEqual((app.editor.text, app.sending), ('first words', []))
+        for k in keys:
+            app.key('text' if len(k) == 1 else 'key', k)
+        app.dispatch = lambda m: None
+        app.client.subscribe(app.stream(t), 'orchestration.subscribeThread', {'threadId': tid})
+        self.process(app)
+        self.assertTrue(app.thread.loaded)
+        return app.editor.text, [m['text'] for m in app.sending]
+
+    def test_an_enter_while_the_thread_loads_is_kept(self):
+        self.assertEqual(self.early(), ('', ['first words']))
+        self.assertEqual(self.early('!'), ('first words!', []))
+        self.assertEqual(self.early('esc'), ('first words', []))
+
+
+class Words(Sample):
+    def test_no_ids_in_what_t3_says(self):
+        app = self.app()
+        name = 'thread:project:0103b393-6992-4fc9-862f-55619829bb50:' \
+            'a44bf985-c1e6-4ec7-9220-5593bacb3308'
+        app.shell.threads[name] = dict(title='Fix  tabs')
+        run = 'run:' + name[-36:]
+        for said, want in ((f'Thread {name} is deleted.', 'Thread “Fix tabs” is deleted.'),
+                           (f'Run {run} is over', 'Run is over'),
+                           (f"No run '{run}'.", 'No run.'), (f'Gone ({run}): x', 'Gone: x'),
+                           ('3 files, a-b:c', '3 files, a-b:c')):
+            app.say(f'not sent: {said}')
+            self.assertEqual(app.notice, 'not sent: ' + want)
+
+    def test_a_held_queue_says_what_sends_it(self):
+        app = self.app()
+        run = dict(next(iter(app.thread.runs.values())), id='h', status='queued', queueHeld=True,
+                   userMessageId='m')
+        app.thread.runs = {'h': run}
+        self.assertIn('Queue held · alt-q or a new message sends it', '\n'.join(self.plain(app)))
+        for w in (10, 20, 40):
+            for row in self.plain(app, 20, w):
+                self.assertLessEqual(width(row), w)
+
+
+class Resize(Sample):
+    def reply(self, text):
+        app = self.app()
+        app.thread.turnItems = {n: dict(id=n, type='assistant_message', text=body, ordinal=i,
+                                        status='completed')
+                                for i, (n, body) in enumerate((('a', text), ('b', text)))}
+        app.thread.timeline = None
+        return app
+
+    def top(self, app, w):
+        return self.plain(app, 20, w)[1].split()
+
+    def test_the_same_words_stay_at_the_top(self):
+        words = [f'w{i}' for i in range(900)]
+        app = self.reply('\n\n'.join(' '.join(words[i:i + 90]) for i in range(0, 900, 90)))
+        self.plain(app, 20, 100)
+        app.scroll(-44)
+        first = self.top(app, 100)
+        at = first[0]
+        for w in (60, 40, 75, 140, 33, 100):
+            self.assertIn(at, self.top(app, w), w)
+        for w in range(99, 40, -1):
+            self.top(app, w)
+        for w in range(41, 101):
+            self.top(app, w)
+        self.assertEqual(self.top(app, 100), first)
+
+    def test_scrolling_after_it_starts_from_there(self):
+        app = self.reply(' '.join(f'w{i}' for i in range(900)))
+        self.plain(app, 20, 100)
+        app.scroll(-30)
+        self.top(app, 100)
+        app.size = (20, 50)
+        app.scroll(-1)
+        above = self.top(app, 50)
+        app.scroll(1)
+        self.assertEqual(int(self.top(app, 50)[0][1:]), int(above[-1][1:]) + 1)
+
+    def test_each_thread_has_its_own_width(self):
+        app = self.reply(' '.join(f'w{i}' for i in range(900)))
+        self.plain(app, 20, 100)
+        app.scroll(-30)
+        at, tid = self.top(app, 100)[0], app.thread.id
+        items = app.thread.turnItems
+        app.open(demo_id('codex'))
+        self.process(app)
+        self.plain(app, 20, 50)
+        app.open(tid)
+        self.process(app)
+        app.thread.turnItems, app.thread.timeline = items, None
+        self.assertIn(at, self.top(app, 50))
+
+
+class DemoMail(Sample):
+    def settle(self, app):
+        app.next_mail = 0
+        app.poll_mail(time.monotonic())
+        while not app.mail_jobs.empty():
+            run, done = app.mail_jobs.get()
+            done(run())
+
+    def test_three_states_and_a_mac(self):
+        app = self.app()
+        app.key('key', 'c-n')
+        self.settle(app)
+        text = '\n'.join(self.plain(app))
+        for state in ('waiting for mac', 'on mac, unread', 'read'):
+            self.assertRegex(text, f'To ring-review@mac  claude:[0-9a-f]{{6}}  {state}\n')
+        self.assertIn('DEMO', text)
+        self.assertNotIn('retry', text)
+        app.key('key', 'esc')
+        app.key('text', '@mac')
+        self.settle(app)
+        self.assertRegex('\n'.join(self.plain(app)), 'ring-review@mac .* list 5m old')
+        app.key('key', 'enter')
+        app.key('text', 'over to you')
+        app.key('key', 'enter')
+        self.settle(app)
+        self.assertIn('To ring-review@mac · waiting for mac', app.footer(120))
+        app.client.mail[-1]['at'] -= 9
+        self.settle(app)
+        app.notice = ''
+        self.assertIn('To ring-review@mac · on mac, unread', app.footer(120))
+
+    def test_a_name_that_is_not_there(self):
+        for name in ('nobody', 'x@mac', 't3:gear-search'):
+            app = self.app()
+            app.editor.set(f'/mail {name} hi')
+            app.submit()
+            run, done = app.mail_jobs.get()
+            try:
+                run()
+            except Exception as error:
+                done(error)
+            self.assertEqual(app.editor.text, f'/mail {name} hi')
+            self.assertIsNone(app.recipient)
+
+
+class MessageIds(Sample):
+    """agent_mail's own store in a temporary home, and no T3: the recipients are far"""
+
+    def setUp(self):
+        from unittest.mock import patch
+        import agent_mail
+        self.mail = agent_mail
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = patch.dict(os.environ, CC_MAIL_HOME=tmp.name, CC_MAIL_HOST='pc')
+        p.start()
+        self.addCleanup(p.stop)
+        agent_mail.save_peer('mac', [dict(kind='claude', id=Mail.A, name=n, state='idle', where='w')
+                                     if n == 'alpha' else
+                                     dict(kind='claude', id=Mail.B, name=n, state='idle', where='w')
+                                     for n in ('alpha', 'beta')])
+        self.ui = self.app()
+        self.ui.demo = False
+
+    def pick(self, name):
+        self.ui.key('text', '@' + name)
+        self.ui.mail_jobs.get()[1]([r for r in self.mail.recipients() if r['host'] == 'mac'])
+        self.ui.key('key', 'enter')
+
+    def enter(self, lost=False):
+        """lost: it was stored and the UI was not told"""
+        self.ui.key('key', 'enter')
+        run, done = self.ui.mail_jobs.get()
+        try:
+            result = run()
+        except Exception as error:
+            result = error
+        done(OSError('no answer') if lost else result)
+
+    def stored(self):
+        return [(m['text'], m['to']['name']) for m in self.mail.messages()]
+
+    def test_the_same_words_again_are_the_same_message(self):
+        self.pick('alpha')
+        self.ui.key('text', 'one')
+        self.enter(lost=True)
+        self.assertEqual(self.ui.editor.text, 'one')
+        self.enter()
+        self.assertEqual(self.stored(), [('one', 'alpha')])
+        self.assertIsNone(self.ui.recipient)
+
+    def test_an_edit_after_an_unknown_delivery_asks_first(self):
+        self.pick('alpha')
+        self.ui.key('text', 'one')
+        self.enter(lost=True)
+        self.ui.key('text', ' two')
+        self.enter()
+        self.assertEqual(self.stored(), [('one', 'alpha')])
+        self.assertEqual(self.ui.editor.text, 'one two')
+        self.assertIn('first version was sent', self.ui.footer(100))
+        self.enter()
+        self.assertEqual(self.stored(), [('one', 'alpha'), ('one two', 'alpha')])
+        self.assertEqual(self.ui.editor.text, '')
+        self.assertNotIn('first version', self.ui.footer(100))
+
+    def test_an_edit_of_what_was_never_stored_just_goes(self):
+        from unittest.mock import patch
+        self.pick('alpha')
+        before = self.ui.recipient['mid']
+        self.ui.key('text', 'one')
+        with patch.object(self.mail, 'send', side_effect=OSError('disk')):
+            self.enter()
+        self.ui.key('text', ' two')
+        self.enter()
+        m, = self.mail.messages()
+        self.assertEqual(m['text'], 'one two')
+        self.assertNotEqual(m['id'], before)
+
+    def test_another_recipient_is_another_message(self):
+        self.pick('alpha')
+        self.ui.key('text', 'one')
+        self.enter(lost=True)
+        self.ui.key('key', 'esc')
+        self.ui.key('key', 'c-c')
+        self.pick('beta')
+        self.ui.key('text', 'one')
+        self.enter()
+        self.assertEqual(self.stored(), [('one', 'alpha'), ('one', 'beta')])
+
+    def test_the_edit_is_still_asked_about_after_a_kill(self):
+        self.pick('alpha')
+        self.ui.key('text', 'one')
+        self.enter(lost=True)
+        self.ui.save()
+        for text in ('one', 'one two'):
+            again = t3_ui.App(self.ui.client, mail=True)
+            again.cache_root, again.link = self.ui.cache_root, True
+            self.addCleanup(os.close, again.wake_r)
+            self.addCleanup(os.close, again.wake_w)
+            self.addCleanup(again.leave)
+            self.ui.leave()
+            again.client.subscribe('shell', '', {})
+            self.process(again)
+            again.open(demo_id('claude'))
+            self.process(again)
+            self.ui = again
+            self.assertEqual(again.editor.text, text)
+            if text == 'one':
+                again.key('text', ' two')
+                self.enter()
+            self.assertIn('first version was sent', again.footer(100))
+            self.assertEqual(len(self.stored()), 1)
+        self.enter()
+        self.assertEqual(self.stored()[1:], [('one two', 'alpha')])
+
+    def test_a_draft_saved_by_the_last_version(self):
+        """It has an id and no record of the words first sent under it"""
+        self.pick('alpha')
+        self.ui.key('text', 'one')
+        self.enter(lost=True)
+        del self.ui.recipient['sent']
+        self.ui.key('text', ' two')
+        self.enter()
+        self.assertIn('first version was sent', self.ui.footer(100))
+        self.enter()
+        self.assertEqual(len(self.stored()), 2)
+
+
+class Workspace(Sample):
+    def test_draft_writer(self):
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            drafts = t3_ui.Drafts('test', 'a', d)
+            entered, release = threading.Event(), threading.Event()
+            original = drafts.write
+            def write(record):
+                if record['draft'] == 'old':
+                    entered.set()
+                    release.wait(2)
+                original(record)
+            drafts.write = write
+            drafts.save(dict(draft='old'), background=True)
+            self.assertTrue(entered.wait(2))
+            drafts.save(dict(draft='stale'), background=True)
+            later = threading.Thread(target=drafts.save, args=(dict(draft='latest'),))
+            later.start()
+            release.set()
+            later.join(2)
+            drafts.close()
+            self.assertEqual(json.loads(drafts.path.read_text())['draft'], 'latest')
+
+    def test_select_before_answer(self):
+        app = self.app('permission')
+        count = app.jobs.qsize()
+        app.key('key', 'tab')
+        app.key('key', 'up')
+        self.assertEqual(app.focus['at'], 2)
+        self.assertEqual(app.jobs.qsize(), count)
+        app.key('key', 'enter')
+        self.assertEqual(app.jobs.qsize(), count + 1)
+
+    def test_literal_fence(self):
+        rows = markdown('```sh\n```python\n**literal**\n```', 60)
+        self.assertIn('**literal**', '\n'.join(rows))
+
+    def test_flip_before_load(self):
+        app = self.app()
+        app.screen = app.frame(35, 120)
+        app.key('key', 'c-g')
+        self.assertEqual(app.thread.id, demo_id('codex'))
+        self.assertIn('Fixed both hands', '\n'.join(app.frame(35, 120)))
+        app.key('text', 'for the second')
+        self.process(app)
+        self.assertNotIn('Fixed both hands', '\n'.join(app.frame(35, 120)))
+        self.assertEqual(app.editor.text, 'for the second')
+        app.key('key', 'c-g')
+        self.process(app)
+        self.assertEqual(app.thread.id, demo_id('claude'))
+        self.assertFalse(app.editor.text)
+
+    def test_the_folder_line_is_only_for_turns_that_could_write(self):
+        app = self.app()
+        for w in (40, 60, 80, 120):
+            row, = [r for r in self.plain(app, 35, w) if 'changed during' in r]
+            self.assertLessEqual(width(row), w)
+            self.assertTrue(row.startswith(' Folder changed during turn 1'))
+            if w >= 80:
+                self.assertEqual(row, ' Folder changed during turn 1 · 2 files  +7 -1'
+                                 '   ctrl-t review')
+        items = app.thread.turnItems
+        kinds = ('file_change', 'command_execution')
+        edits = {k: i for k, i in items.items() if i['type'] in kinds}
+        for k in edits:
+            del items[k]
+        ready = dict(id='r', type='command_execution', title='Workspace ready', runId='run',
+                     ordinal=0, status='completed')
+        other = dict(ready, id='o', title='Bash', runId='another')
+        for extra, shown in (({}, False), ({'r': ready}, False), ({'o': other}, False),
+                             ({'b': dict(ready, id='b', title='Bash')}, True)):
+            app.thread.turnItems = {**items, **extra}
+            self.assertEqual('changed during' in '\n'.join(self.plain(app)), shown, extra)
+
+    def test_review(self):
+        app = self.app()
+        app.editor.set('a draft')
+        app.key('key', 'c-t')
+        while not app.jobs.empty():
+            run, done = app.jobs.get()
+            done(run())
+        text = '\n'.join(self.plain(app))
+        self.assertIn('a.unique', text)
+        self.assertIn('Folder changed during turn 1', text)
+        app.key('key', 'tab')
+        self.assertIn('try expect', '\n'.join(app.frame(24, 80)))
+        app.key('key', 'esc')
+        self.assertEqual(app.editor.text, 'a draft')
+
+    def test_recipient_escape(self):
+        app = self.app()
+        app.key('text', '@review-the')
+        while not app.mail_jobs.empty():
+            run, done = app.mail_jobs.get()
+            done(run())
+        app.key('key', 'enter')
+        self.assertEqual(app.recipient['target'], 't3:' + demo_id('codex'))
+        app.key('text', 'keep this')
+        app.key('key', 'esc')
+        self.assertFalse(app.recipient)
+        self.assertEqual(app.editor.text, 'keep this')
+        self.assertTrue(app.mail_jobs.empty())
+
+    def test_cold_retry_requires_two_explicit_keys(self):
+        from unittest.mock import patch
+        import agent_mail
+        app = self.app()
+        app.demo, app.show_mail = False, True
+        app.machine = 'pc'
+        m = {'id': 'abc', 'to': {'kind': 't3', 'name': 'Review', 'id': 'x', 'host': 'pc'},
+             'from': {'kind': 't3', 'id': demo_id('claude'), 'name': 'Claude', 'host': 'pc'},
+             'at': 1, 'state': 'waiting, not given to T3',
+             'text': 'Check this'}
+        app.history = [m]
+        app.frame(35, 120)
+        self.assertTrue(app.mail_jobs.empty())
+        with patch.object(agent_mail, 'deliver', side_effect=[
+                t3_safety.Refused('cold', 'cold'), {'accepted': {}}]) as deliver:
+            app.key('text', 'r')
+            run, done = app.mail_jobs.get_nowait()
+            with self.assertRaises(t3_safety.Refused) as exc:
+                run()
+            app.history = [dict(m)]
+            app.frame(35, 120)
+            done(exc.exception)
+            self.assertIn('extra quota', '\n'.join(app.frame(35, 120)))
+            self.assertEqual(deliver.call_count, 1)
+            app.key('text', 'r')
+            run, done = app.mail_jobs.get_nowait()
+            done(run())
+            self.assertEqual([call.args[1] for call in deliver.call_args_list], [False, True])
+            self.assertEqual([c.args[0]['id'] for c in deliver.call_args_list], ['abc'] * 2)
+
+    def test_typing_while_posting(self):
+        app = self.app()
+        app.posting = True
+        app.key('text', 'follow up')
+        app.key('key', 'c-d')
+        self.assertTrue(app.running)
+        self.assertEqual(app.editor.text, 'follow up')
+        app.key('key', 'c-c')
+        self.assertEqual(app.editor.text, '')
+        app.key('key', 'c-c')
+        self.assertTrue(app.running)
+        app.key('key', 'c-c')
+        self.assertFalse(app.running)
+        app.posting = False
+
+    def test_slash_restores_same_id(self):
+        app = self.app()
+        app.editor.set('/mail t3:codex hello')
+        app.submit()
+        mid = app.recipient['mid']
+        self.assertTrue(app.posting)
+        app.leave()
+        reopened = t3_ui.App(app.client, 'claude', mail=True)
+        self.addCleanup(os.close, reopened.wake_r)
+        self.addCleanup(os.close, reopened.wake_w)
+        self.addCleanup(reopened.leave)
+        reopened.cache_root = app.cache_root
+        reopened.open(demo_id('claude'))
+        self.assertEqual(reopened.editor.text, 'hello')
+        self.assertEqual(reopened.recipient, dict(
+            name='t3:codex', target='t3:codex', mid=mid, on='t3', host=None, sent='hello',
+            told=False))
+
+    def test_mail_cannot_stall_chat(self):
+        import threading
+        app = self.app()
+        waiting, sent, release = threading.Event(), threading.Event(), threading.Event()
+        app.mail_do(lambda: (waiting.set(), release.wait(3)))
+        app.do(sent.set)
+        workers = []
+        try:
+            for jobs in (app.mail_jobs, app.jobs):
+                worker = threading.Thread(target=app.work, args=(jobs,), daemon=True)
+                worker.start()
+                workers.append(worker)
+                if jobs is app.mail_jobs:
+                    self.assertTrue(waiting.wait(1))
+            self.assertTrue(sent.wait(1))
+        finally:
+            release.set()
+            app.mail_jobs.put(None)
+            app.jobs.put(None)
+            for worker in workers:
+                worker.join(2)
+
+    def test_unfinished_message_cannot_replace_previous(self):
+        app = self.app()
+        app.previous = 'permission'
+        app.posting = True
+        app.open('codex')
+        self.assertEqual((app.thread.id, app.previous), (demo_id('claude'), 'permission'))
+        app.key('key', 'c-d')
+        self.assertFalse(app.running)
+        app.posting = False
+
+
+class Runtime(unittest.TestCase):
+    def test_the_token_only_goes_to_this_machine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp)/'userdata').mkdir()
+            path = Path(tmp)/'userdata/server-runtime.json'
+            for origin in ('http://192.0.2.1:3773', 'https://example.invalid', 'http://127.0.0.1.x'):
+                path.write_text(json.dumps({'origin': origin}))
+                self.assertRaisesRegex(t3_client.Unsent, 'loopback', t3_client.runtime, tmp)
+
+    def test_no_server_and_no_terminal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = subprocess.run(['bash', REPO/'bin/cc-t3-ui', '--base', tmp], capture_output=True,
+                               text=True, stdin=subprocess.DEVNULL)
+            self.assertEqual((r.returncode, r.stderr), (1, 'cc-t3-ui: needs a terminal\n'))
+            self.assertRaisesRegex(t3_client.Unsent, 'not running', t3_client.Client(tmp).start)
+
+
+class SendNow(unittest.TestCase):
+    """wz send --now, on what T3 may answer"""
+
+    def send(self, own=None, said='go on', no=False):
+        """`own`: the state of the turn T3 made for the message, if it made one"""
+        t, later = Thread('t1'), Thread('t1')
+        t.thread = later.thread = dict(id='t1', title='Busy')
+        t.runs = {'r1': dict(id='r1', ordinal=1, status='running', userMessageId='m1')}
+        t.messages = {'m1': dict(id='m1', text=said)}
+        later.runs = {**t.runs, **({'r2': dict(id='r2', ordinal=2, status=own, userMessageId='m2')}
+                                   if own else {})}
+        later.messages = {**t.messages, 'm2': dict(id='m2', text='stop')}
+        t3 = Mock(thread=Mock(return_value=later))
+        t3.client.command.side_effect = [None, t3_client.T3Error('that turn has ended') if no else None]
+        with patch('t3_link.find', return_value=t), patch('t3_safety.check'), \
+                patch('messaging.attributed', side_effect=str), \
+                patch('t3_spawn.start_watch'), patch('t3_spawn.promise') as promise:
+            told = t3_link.deliver('t1', '', 'stop', mid='m2', t3=t3, now=True)
+        first, *more = t3.client.command.call_args_list
+        return (told.split(': ')[1], first.kwargs.get('deliveryIntent'),
+                [(c.args[0], c.kwargs['queuedRunId'], c.kwargs['targetRunId']) for c in more],
+                promise.call_args.args[1])  # the message whose turn its starter hears of
+
+    def test_the_running_turn_takes_it(self):
+        self.assertEqual(self.send(), ('given to the turn it is on', 'auto', [], 'm1'))
+
+    def test_a_turn_still_starting_is_asked_to(self):
+        asked = [('queued-message.promote-to-steer', 'r2', 'r1')]
+        self.assertEqual(self.send('queued'),
+                         ('given to the turn it is on', 'auto', asked, 'm1'))
+        self.assertEqual(self.send('queued', no=True),
+                         ('queued as its next turn', 'auto', asked, 'm2'))
+
+    def test_a_turn_of_its_own_is_promised(self):
+        self.assertEqual(self.send('running'), ('queued as its next turn', 'auto', [], 'm2'))
+
+    def test_a_compaction_is_left_alone(self):
+        self.assertEqual(self.send('queued', said='/compact'),
+                         ('queued as its next turn', None, [], 'm2'))
+
+
+if __name__ == '__main__':
+    unittest.main()

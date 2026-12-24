@@ -1,5 +1,6 @@
 """Worker work records, advisory hook output and project routing in a fake mux."""
 import json
+import subprocess
 import time
 import unittest
 import uuid
@@ -14,6 +15,79 @@ class Continuity(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         f.setUp()
         self.checkpoint = f.root/'checkpoints'/(f.sid+'.md')
+
+    def test_frozen_prompt(self):
+        f = self.f
+        f.hook('UserPromptSubmit', prompt='original task')
+        f.hook('Stop', last_assistant_message='Ready')
+        before = f.record.read_bytes()
+        path = f.root/'transfers'/f.sid
+        for entry, expected in [
+            (dict(state='accepted', into='t3', newname='interface', pane='476'),
+             'Ctrl-P and choose interface'),
+            (dict(state='accepted', into='t3', newname='interface'),
+             'Ctrl-P and choose interface'),
+            (dict(state='accepted', pane='476'), 'accepted by pane 476'),
+            (dict(state='pending', pane='476'), 'cc-codex status'),
+            ('broken', 'cc-codex status'),
+        ]:
+            put(path, entry)
+            reply = json.loads(f.hook('UserPromptSubmit', prompt='again'))
+            self.assertEqual(reply['decision'], 'block')
+            self.assertIn(expected, reply['reason'])
+            if 'Ctrl-P' in expected:
+                self.assertNotIn('476', reply['reason'])
+                self.assertIn('Nothing was forwarded', reply['reason'])
+            self.assertEqual(f.record.read_bytes(), before)
+
+    def test_claude_frozen_prompt(self):
+        f = self.f
+        path = f.root/'transfers'/f.claude
+        entry = dict(state='accepted', into='t3', pane='476', newname='',
+                     receiver=f.sid, thread='thread:abc', stays=True)
+        put(f.cc/'fleet/t3-threads'/(f.sid+'.json'),
+            dict(thread='thread:abc', sid=f.sid, name='green-next'))
+        for record, expected in [
+            (entry, 'Ctrl-P and choose green-next'),
+            (dict(entry, thread='thread:other', newname='blue'), 'Ctrl-P and choose blue'),
+            (dict(entry, receiver=''), 'Ctrl-P'),
+            (dict(entry, state='pending'), 'cc-codex status'),
+        ]:
+            put(path, record)
+            before = path.read_bytes()
+            reply = subprocess.run([fleet.REPO/'hooks/cc-hold.sh', 'prompt'], env=f.env,
+                input=json.dumps(dict(session_id=f.claude, prompt='again')),
+                text=True, capture_output=True)
+            self.assertEqual(reply.returncode, 2)
+            self.assertIn(expected, reply.stderr)
+            self.assertNotIn('476', reply.stderr)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_legacy_rejected_prompt(self):
+        f = self.f
+        f.hook('Stop', last_assistant_message='Ready')
+        # Old hooks published busy before refusing a frozen prompt.
+        time.sleep(1.05)  # Acceptance is recorded in whole seconds.
+        f.hook('UserPromptSubmit', prompt='again')
+        before = f.record.read_bytes()
+        row = json.loads(before)
+        transfer = f.root/'transfers'/f.sid
+        entry = dict(state='accepted', source=f.sid, pane='476', into='t3',
+                     token=str(uuid.uuid4()), path='brief',
+                     receiver=str(uuid.uuid4()), accepted=row['promptAt']//1000 - 1,
+                     origins={f.sid: ['11', str(row['lastAt'])]})
+        for change in [dict(state='pending'), dict(origins={}),
+                       dict(accepted=row['promptAt']//1000 + 1), {}]:
+            put(transfer, {**entry, **change})
+            expected = 'busy' if change else 'frozen'
+            self.assertEqual(f.cmd('cc-roster', '--row', f.sid).split('\t')[2],
+                             expected)
+            self.assertIn('managed blue ' + expected, f.cmd('cc-codex', 'status'))
+        f.cmd('cc-codex', 'guard', '11', f.sid, 'message', fail=True)
+        f.cmd('cc-codex', 'guard', '11', f.sid, 'close', fail=True)
+        self.assertEqual(f.record.read_bytes(), before)
+        f.hook('PostToolUse')
+        self.assertEqual(f.cmd('cc-roster', '--row', f.sid).split('\t')[2], 'busy')
 
     def work(self, *args, fail=False):
         code, out, err = json.loads(self.f.hook('fixture', work_args=args))
@@ -168,6 +242,132 @@ class Continuity(unittest.TestCase):
         self.work('open','Unverified',fail=True)
         self.assertEqual(f.hook('UserPromptSubmit',agent_id='nested',prompt='replace'),'')
         self.assertIn('Check accepted task',self.checkpoint.read_text())
+        self.assertFalse(f.log())
+
+    def test_short_worker_prompt(self):
+        f = self.f
+        start = self.context('SessionStart')
+        full = self.context('UserPromptSubmit', prompt='Status?')
+        self.work('open', 'Verify the fixture')
+        put(f.root/'notes'/f.sid, 'Keep the comparison paired')
+        record = json.loads(f.record.read_text())
+        put(f.record, dict(record, guidance='short'))
+        hold = f.cc/'fleet/hold'/f.sid
+        put(hold, 'wait')
+        self.assertIn('on hold', self.context('UserPromptSubmit', prompt='Status?'))
+        hold.unlink()
+        short = self.context('UserPromptSubmit', prompt='Status?')
+        rules, suffix = short.split('Last recorded work', 1)
+        self.assertLess(len(rules), len(full))
+        for phrase in ('status-only', 'briefly', '--workspace auto', 'ownership',
+                       'cc-codex work', 'permissions', 'handover'):
+            self.assertIn(phrase, rules)
+        self.assertIn('Verify the fixture', suffix)
+        self.assertIn('Keep the comparison paired', suffix)
+        for event in ('SessionStart', 'PostCompact'):
+            self.assertIn(full, self.context(event))
+        self.assertIn(full, start)
+
+    def test_repeated_worker_note(self):
+        f = self.f
+        note = f.root/'notes'/f.sid
+        text = 'Long saved note. ' * 80
+        put(note, text)
+
+        def prompt():
+            return self.context('UserPromptSubmit', prompt='Status?')
+
+        self.assertIn(text.strip(), prompt())
+        self.assertIn(text.strip(), prompt())
+        put(f.record, dict(json.loads(f.record.read_text()), guidance='short'))
+
+        def deliver():
+            message = prompt()
+            with f.rollout.open('a') as stream:
+                payload = dict(role='developer', content=[dict(text=message)])
+                print(json.dumps(dict(type='response_item', payload=payload)), file=stream)
+            return message
+
+        self.assertIn(text.strip(), prompt())
+        self.assertIn(text.strip(), deliver())
+        repeated = prompt()
+        self.assertIn(str(note), repeated)
+        self.assertNotIn('Long saved note', repeated)
+        put(note, 'Changed. ' + text)
+        self.assertIn('Changed.', prompt())
+        for event in ('PostCompact', 'PostToolUse', 'SessionStart'):
+            self.assertIn('Changed.', self.context(event))
+        self.assertIn('Changed.', deliver())
+        self.assertIn(str(note), prompt())
+        hold = f.cc/'fleet/hold'/f.sid
+        put(hold, 'wait')
+        self.assertIn('on hold', prompt())
+        hold.unlink()
+        self.assertIn('Changed.', prompt())
+        note.unlink()
+        self.assertNotIn(str(note), prompt())
+        put(note, 'Changed. ' + text)
+        self.assertIn('Changed.', deliver())
+        self.assertIn(str(note), prompt())
+        with f.rollout.open('a') as stream:
+            for _ in range(15):
+                payload = dict(type='user_message', message='Another turn')
+                print(json.dumps(dict(type='event_msg', payload=payload)), file=stream)
+        self.assertIn('Changed.', prompt())
+        put(note, 'On hold. ' + text)
+        self.assertIn('On hold.', deliver())
+        self.assertIn('On hold.', prompt())
+        put(note, 'Brief note')
+        self.assertIn('Brief note', deliver())
+        self.assertIn('Brief note', prompt())
+
+    def test_linked_guide_recovery(self):
+        f = self.f
+        main = f.home/'main checkout'
+        main.mkdir()
+        tree = main/'.claude/worktrees/topic'
+        for args in (['init', '-q'], ['-c', 'user.name=Fixture',
+                     '-c', 'user.email=test@example.org', 'commit', '--allow-empty',
+                     '-qm', 'fixture'], ['worktree', 'add', '-q', '--detach', str(tree)]):
+            subprocess.run(['git', *args], cwd=main, env=f.env, check=True)
+        nested = tree/'src'
+        nested.mkdir()
+        for name in ('AGENTS.md', 'CLAUDE.md'):
+            put(main/name, 'Never embed these contents')
+        self.assertNotIn(str(main/'AGENTS.md'), self.context('SessionStart', cwd=nested))
+        put(f.record, dict(json.loads(f.record.read_text()), guidance='short'))
+        start = self.context('SessionStart', cwd=nested)
+        for name in ('AGENTS.md', 'CLAUDE.md'):
+            self.assertIn(str(main/name), start)
+        self.assertNotIn('Never embed', start)
+        head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=main,
+                                       env=f.env, text=True)
+        self.assertIn(head[:12], start)
+        self.assertNotIn(str(main/'AGENTS.md'), self.context('UserPromptSubmit'))
+        put(tree/'CLAUDE.md', 'Local')
+        recovered = self.context('PostCompact')
+        self.assertIn(str(main/'AGENTS.md'), recovered)
+        self.assertNotIn(str(main/'CLAUDE.md'), recovered)
+        self.assertIn(str(main/'AGENTS.md'), self.context('PostToolUse'))
+        hold = f.cc/'fleet/hold'/f.sid
+        put(hold, 'wait')
+        held = self.context('SessionStart', cwd=nested)
+        self.assertIn('on hold', held)
+        self.assertNotIn(str(main/'AGENTS.md'), held)
+        hold.unlink()
+        subprocess.run(['git', 'add', 'AGENTS.md'], cwd=main, env=f.env, check=True)
+        self.assertNotIn(str(main/'AGENTS.md'), self.context('SessionStart', cwd=nested))
+        subprocess.run(['git', 'rm', '-q', '--cached', 'AGENTS.md'],
+                       cwd=main, env=f.env, check=True)
+        put(nested/'AGENTS.override.md', 'Local')
+        self.assertNotIn(str(main/'AGENTS.md'), self.context('SessionStart', cwd=nested))
+        plain = main/'.claude/worktrees/plain'
+        plain.mkdir()
+        self.assertNotIn(str(main/'AGENTS.md'), self.context('SessionStart', cwd=plain))
+        put(plain/'.git', 'gitdir: missing')
+        broken = self.context('SessionStart', cwd=plain)
+        self.assertIn('cc-codex work', broken)
+        self.assertNotIn(str(main/'AGENTS.md'), broken)
         self.assertFalse(f.log())
 
     def test_project_workspace_example(self):

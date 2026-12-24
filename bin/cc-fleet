@@ -76,6 +76,7 @@ usage() {
 cc-fleet - every live Claude session, grouped by wezterm workspace
 
   cc-fleet                 dashboard: workspace, state, how long since you last spoke
+  cc-fleet --archived      list saved workers. Reopen one with cc-restore archived NAME
   cc-fleet --stale [H]     only sessions you have not prompted in H hours (default 8)
   cc-fleet --reap [H]      what closing those would cost; add --yes to close them
   cc-fleet --tsv           workspace, window, tab, pane, name, state, detail, idle_secs,
@@ -100,6 +101,10 @@ In wezterm: LEADER+; fuzzy-jumps to any session in any workspace, LEADER+@ types
 session's address into the prompt.
 USAGE
 }
+
+if [[ $# == 1 && ${1:-} == --archived ]]; then
+    exec "$HOME/.claude/bin/cc-restore" archived
+fi
 
 mode=dashboard
 stale_hours=$STALE_DEFAULT
@@ -542,6 +547,11 @@ fi
 	exit 0
 }
 
+# T3 gives its agents no pane variable: theirs is the one that shows their thread
+if [[ -z ${WEZTERM_PANE:-} && -n ${T3CODE_THREAD_ID:-} ]]; then
+	WEZTERM_PANE=$("$HOME/.claude/bin/cc-codex" t3 me 2>/dev/null | cut -f4)
+	[[ $WEZTERM_PANE != - ]] || WEZTERM_PANE=""
+fi
 # tab_id from wezterm, not the rows: the caller may be a shell pane with no session.
 if $tab_only; then
 	[[ -n ${WEZTERM_PANE:-} ]] || {

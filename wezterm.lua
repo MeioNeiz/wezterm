@@ -795,6 +795,8 @@ local function digest_rows()
 			local pane, sid, status, detail, seen, extra =
 				line:match("^(%d+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t(%d+)(.*)$")
 			local name, cwd = (extra or ""):match("^\tcodex\t([^\t]+)\t(.+)$")
+			-- a pane showing a T3 thread, which T3 alone writes to: never a Claude to resume
+			local _, t3_cwd, thread = (extra or ""):match("^\tt3\t([^\t]*)\t([^\t]*)\t([%w:_%-]+)$")
 			if is_windows and not name then
 				cwd = (extra or ""):match("^\tclaude\t(/[^\t]*)$")
 				if cwd and cwd:find("\\", 1, true) then
@@ -810,7 +812,8 @@ local function digest_rows()
 					detail = detail,
 					seen = math.floor(tonumber(seen) / 1000),
 					codex = name,
-					cwd = cwd,
+					cwd = cwd or (t3_cwd ~= "" and t3_cwd or nil),
+					t3 = thread,
 				}
 			end
 		end
@@ -862,6 +865,10 @@ local function memo_per_second(read)
 end
 
 local read_session_id = memo_per_second(function(pane_id)
+	local reg = digest_rows()[tostring(pane_id)]
+	if reg and reg.t3 then
+		return reg.sid:match("^%x[%x%-]+$")
+	end
 	local file = io.open(session_map_dir .. "/" .. pane_id, "r")
 	if not file then
 		return nil
@@ -886,7 +893,7 @@ local function live_claude_panes(windows)
 			for _, p in ipairs(mux_tab:panes_with_info()) do
 				local pid = p.pane:pane_id()
 				local reg = digest_rows()[tostring(pid)]
-				if not (reg and reg.codex) then
+				if not (reg and (reg.codex or reg.t3)) then
 					local ok, info = pcall(p.pane.get_foreground_process_info, p.pane)
 					if ok and info and (is_claude(info.argv) or (is_windows and reg)) then
 						local id = read_session_id(pid)
@@ -1124,7 +1131,7 @@ function digest.claude_cwd(pane)
 	if not reg then
 		return nil
 	end
-	if reg.codex then
+	if reg.codex or reg.t3 then
 		return reg.cwd
 	end
 	local sid = read_session_id(id)
@@ -1260,6 +1267,21 @@ local function save_all_workspaces()
 					-- cc-restore owns native recovery. Never replay a saved CLI prompt.
 					claude_nodes[node] = true
 					node.process, node.alt_screen_active, node.cwd = nil, false, reg.cwd
+				elseif reg and reg.t3 then
+					node.t3_thread, node.alt_screen_active = reg.t3, true
+					node.process = { name = "cc-t3-ui", argv = { "cc-t3-ui", reg.t3 },
+						cwd = reg.cwd or "", executable = "", start_time = 0 }
+					node.cwd = reg.cwd or node.cwd
+				elseif not reg and node.process and table.concat(node.process.argv or {}, " ")
+					:find("fleet/t3_ui.py", 1, true)
+				then
+					-- not linked, so on its list of threads or just started
+					local argv, thread = { "cc-t3-ui" }, node.process.argv[#node.process.argv]
+					if thread:match("^thread:[%w:_%-]+$") or thread:match("^mcp:[%w:_%-]+$") then
+						table.insert(argv, thread)
+						node.t3_thread = thread
+					end
+					node.process.argv = argv
 				elseif reg then
 					claude_nodes[node] = true
 					local info = processes[pane:pane_id()]
@@ -1445,6 +1467,15 @@ local function on_pane_restore(pane_tree)
 			end
 		end
 		wezterm.time.call_after(0.1, poll)
+	end
+
+	-- T3 has the conversation, so opening it costs nothing and there is no warm or cold. By
+	-- name: the path it ran from may be gone. With T3 down it waits there
+	if pane_tree.t3_thread then
+		when_settled(function()
+			pane:send_text(" cc-t3-ui " .. wezterm.shell_quote_arg(pane_tree.t3_thread) .. "\r")
+		end)
+		return
 	end
 
 	if pane_tree.alt_screen_active and pane_tree.process then
@@ -1871,6 +1902,7 @@ table.insert(config.keys, {
 
 -- links open on CMD+click only (CTRL off macOS): plain click is how a pane gets focus back
 local LINK_MODS = is_macos and "CMD" or "CTRL"
+config.hide_mouse_cursor_when_typing = false
 config.mouse_bindings = {
 	{
 		event = { Up = { streak = 1, button = "Left" } },
@@ -2666,7 +2698,8 @@ function late.update_right_status(window, pane)
 		return
 	end
 	local leader, keys = window:leader_is_active(), window:active_key_table()
-	local ws = window:active_workspace()
+	-- The client workspace can lag focus. Track the window that owns this bar.
+	local ws = window:mux_window():get_workspace()
 	-- Unfocused windows every 5s: each miss rebuilds that window's whole tab bar, and a
 	-- dozen busy Codex spinners made 9 windows miss every second until Windows killed the
 	-- hung GUI (19 Dec, 02:48 to 03:23)
@@ -3059,6 +3092,12 @@ local function pane_status(pane, spinning)
 			end
 		elseif reg.status == "errored" then
 			return "errored", reg.detail
+		end
+	end
+	if reg and reg.t3 then
+		rec = nil -- its hooks have no pane: a record here is an earlier session's
+		if reg.status == "unknown" or reg.status == "errored" then
+			return reg.status, reg.detail
 		end
 	end
 	local busy = reg ~= nil and reg.status == "busy"
@@ -5406,7 +5445,10 @@ workspace_picker = function(window, pane)
 		room(ws).closed = true
 	end
 
-	local current = window:active_workspace()
+	local current = window:mux_window():get_workspace()
+	-- A quick switch can leave before the first focused status tick. Record the
+	-- origin now so it sits immediately behind the chosen destination.
+	ws_touch(current)
 
 	-- MRU, then unvisited, then closed, then current. Closed after live: just closed is
 	-- also just used, and the top entry is the alt-tab one
@@ -5541,7 +5583,10 @@ workspace_picker = function(window, pane)
 				if not ws then
 					return
 				end
-				ws_touch(ws) -- the status bar would catch this a second later; do not wait
+				-- A delayed status tick can reorder history while the picker is open.
+				-- Keep the two sides of this switch together.
+				ws_touch(current)
+				ws_touch(ws)
 				if rooms[ws] and rooms[ws].closed then
 					local cwd = closed_ws.restore(ws)
 					-- spawn only acts if the restore made nothing: a shell where it was
@@ -5552,7 +5597,7 @@ workspace_picker = function(window, pane)
 					return
 				end
 				-- The topic is a preview. Keep the workspace's active tab and pane.
-				if ws == win:active_workspace() then
+				if ws == win:mux_window():get_workspace() then
 					return
 				end
 				-- raise its own GUI window; detached or typed names fall through to a switch

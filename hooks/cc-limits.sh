@@ -8,7 +8,8 @@
 # once its turn ends, so long as the fallback is below its own caps: the move only ever
 # goes to an account with room, so two can never pass a session back and forth. With no
 # pane to resume in (no WEZTERM_PANE) it stops, saying how to resume it by hand.
-# Usage comes from the statusLine's per-account cache, so it lags by at most one response.
+# Usage comes from the statusLine's per-account cache, so it lags by at most one response;
+# a T3 agent has no statusLine, so its account's is brought up to date from T3's logs first.
 # That lag lets a turn die on the server's own limit (`failed`, StopFailure): failed().
 
 [[ -s $HOME/.claude/account-limits ]] || exit 0
@@ -92,11 +93,48 @@ if [[ ${1:-} == failed ]]; then
 	exit 0
 fi
 
+# A tool call follows a response, so a figure still BLIND_AFTER old means T3 no longer gives
+# one. T3 may write its log a moment late, hence twice, BLIND_AGAIN apart, in one stretch
+# of work. The last figure's caps still hold; it warns once a window and stops nothing
+readonly BLIND_AFTER=600 BLIND_AGAIN=60
+stale() {
+	at=0 r5_at=-
+	[[ -r $file ]] && IFS=$'\t' read -r at _ r5_at _ <"$file"
+	((now - at > BLIND_AFTER))
+}
+blind() {
+	local now at r5_at file first=0 last=0 told=0 since=0 mark seen
+	now=$(date +%s)
+	mark="$HOME/.claude/cache/limits/blind-$account"
+	acct_suffix "$account"
+	file="$HOME/.claude/cache/rate-limits$ACCT_SUFFIX"
+	if ! stale || { acct_t3_limits now; ! stale; }; then
+		[[ ! -e $mark ]] || rm -f "$mark"
+		return 0
+	fi
+	[[ -r $mark ]] && read -r first last told since _ <"$mark"
+	((now - last <= BLIND_AFTER)) && [[ $since == "$at" ]] || first=$now told=0
+	((now - first >= BLIND_AGAIN)) && told=1
+	mkdir -p "${mark%/*}"
+	echo "$first $now $told $at ${file##*/}" >"$mark.$$" && mv -f "$mark.$$" "$mark"
+	seen="$HOME/.claude/cache/limits/$account-5h-$r5_at-blind"
+	[[ $told == 1 && ! -e $seen ]] || return 0
+	: >"$seen"
+	("$HOME/.claude/bin/wz" notify "Usage limits not known: $account" \
+		"Its T3 agents are working, but T3 gives no fresh figure. Caps use the last one." \
+		</dev/null >/dev/null 2>&1 &)
+}
+if [[ ${CLAUDE_CODE_ENTRYPOINT:-} == t3-code ]]; then
+	acct_t3_limits
+	[[ ${1:-} != tool ]] || blind
+fi
+
 acct_limits "$account" "$dir"
 [[ -n $LIM_KEY ]] || exit 0
 
 moving=""
-if [[ -n $LIM_STOP ]]; then
+# T3 picks the account of its own threads and resumes them itself
+if [[ -n $LIM_STOP && ${CLAUDE_CODE_ENTRYPOINT:-} != t3-code ]]; then
 	acct_fallback "$account" "$dir"
 	if [[ -n $ACCT_FALLBACK ]]; then
 		stop=$LIM_STOP key=$LIM_KEY

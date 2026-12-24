@@ -12,10 +12,15 @@ import subprocess as sp
 import time
 import uuid
 
+import coord_t3
 from codex_fleet import (CC, ID, MAP, RECORDS, TRANSFERS, atomic, check, data,
                          claude_registration, launch_note,
                          one, read, run, verify, registrations, sandbox, lock)
+from coord_t3 import thread_of
+from t3_link import known
 
+# codex_fleet hands a coordinator over into T3 only where its successor can lead from there
+T3_LEADERS = True
 NAME = re.compile('[a-z][a-z0-9_.-]{0,79}')
 LEDGER = 'docs/notes/.fleet-coordinator.json'
 
@@ -27,7 +32,11 @@ def project(cwd):
 
 
 def provider(row):
-    return 'codex' if (RECORDS/(row[0]+'.json')).exists() else 'claude'
+    if thread_of(row):
+        return row.driver
+    # T3's Codex keeps no record of ours
+    return ('codex' if (RECORDS/(row[0]+'.json')).exists()
+            or (known(row[0]) or {}).get('driver') == 'codex' else 'claude')
 
 
 def role(root):
@@ -145,8 +154,53 @@ def summary(s):
         if t.get('scope'):
             lines.append('  Ownership ' + t['scope'])
         if t.get('attempt'):
-            lines.append(f"  {t['provider']} pane {t.get('pane', '?')} thread {t.get('sid') or 'awaiting registration'}")
+            lines.append(f"  {t['provider']} pane {t.get('pane', '?')} "
+                         f"thread {t.get('sid') or 'awaiting registration'}"
+                         + (f" in T3 {t['thread']}" if t.get('thread') else ''))
         lines += ['  ' + item for item in t['history'][-5:]]
+    return '\n'.join(lines) + '\n'
+
+
+def brief_summary(s):
+    """Budget each section separately. Never cut a question or task ID in half."""
+    tasks = {}
+    for key, task in reversed(s['tasks'].items()):
+        state = task.get('state') or 'unknown'
+        tasks.setdefault(state, []).append(f"{key} ({task.get('owner') or 'unknown'})")
+    steps = [f"{key} [{step['state']}] {step['text']}"
+             for key, step in reversed(s.get('steps', {}).items())
+             if step['state'] != 'done']
+    questions = [f'[{key}] {text}' for key, text in reversed(s.get('decisions', {}).items())]
+    lines = [f"Leader {s['name']} ({s['leader']})",
+             'Recorded ledger only. Entries can be superseded. No live checks or authority.']
+
+    def section(label, rows, budget):
+        if not rows:
+            return
+        shown = []
+        for row in rows:
+            if len(row) + 2 > budget:
+                break
+            shown.append(row)
+            budget -= len(row) + 2
+        missing = len(rows) - len(shown)
+        suffix = f' [{missing} omitted]' if missing else ''
+        lines.append(f'{label} ({len(rows)}) ' + ', '.join(shown) + suffix)
+
+    if w := s.get('wake'):
+        lines.append(f"Last continuation {w['state']} for {w['identity'][0]} at {w['at']}")
+    section('Decisions pending', questions, 1000)
+    section('Updates', s['updates'][::-1], 480)
+    section('Goal', [s['goal']], 280)
+    section('Open leader steps', steps, 900)
+    for state in ('uncertain', 'failed', 'blocked', 'assigned', 'progress', 'planned'):
+        section(state, tasks.pop(state, []), 210)
+    for state in ('done', 'verified'):
+        if state in tasks:
+            lines.append(f"{state} ({len(tasks.pop(state))}) details omitted")
+    section('Unknown state', [item for group in tasks.values() for item in group], 160)
+    lines.append('History, scopes and handover details omitted. Check current instructions '
+                 'and holds before acting. Full ledger and roster via cc-codex coord status.')
     return '\n'.join(lines) + '\n'
 
 
@@ -178,7 +232,7 @@ def context(sid, cwd, arm=''):
                     'attempts before retry. Report outstanding decisions. '
                     'Run cc-codex coord review after restart or compaction. '
                     'Check transfers before work. Use coord status and verify before reporting.\n'
-                    + summary(s)[:5000])
+                    + (brief_summary(s) if arm == 'short' else summary(s)[:5000]))
         if successor(s['leader']) == sid:
             return 'Accepted coordinator handover. Run cc-codex coord review then coord takeover before work.'
         for key, task in s['tasks'].items():
@@ -189,13 +243,18 @@ def context(sid, cwd, arm=''):
 
 
 def successor(sid):
-    visited = set()
+    return heir(sid)[0]
+
+
+def heir(sid):
+    """Who has the work now, and its T3 thread if the last handover went into T3"""
+    visited, thread = set(), ''
     while sid not in visited:
         visited.add(sid)
         e = data(TRANSFERS/sid)
         if e.get('state') != 'accepted':
-            return sid
-        sid = e['receiver']
+            return sid, thread
+        sid, thread = e['receiver'], e.get('thread', '')
         check(ID.fullmatch(sid), 'invalid succession')
     raise ValueError('circular succession')
 
@@ -207,16 +266,37 @@ def visible():
 def actor(root, rows):
     ids = [os.environ[k] for k in ('CODEX_THREAD_ID','CLAUDE_CODE_SESSION_ID') if os.getenv(k)]
     pane = os.getenv('WEZTERM_PANE', '')
-    check(len(ids) == 1 and pane.isdigit(), 'run from one registered session')
-    matches = [r for r in rows if r[0] == ids[0] or r[4] == pane]
-    check(len(matches) == 1 and matches[0][0] == ids[0] and matches[0][4] == pane
-          and read(MAP/pane) == ids[0], 'session or pane changed')
-    me = matches[0]
+    if os.getenv('T3CODE_THREAD_ID'):
+        check(len(ids) == 1, 'run from one registered session')
+        me = coord_t3.caller(ids[0])
+    else:
+        check(len(ids) == 1 and pane.isdigit(), 'run from one registered session')
+        matches = [r for r in rows if r[0] == ids[0] or r[4] == pane]
+        check(len(matches) == 1 and matches[0][0] == ids[0] and matches[0][4] == pane
+              and read(MAP/pane) == ids[0], 'session or pane changed')
+        me = matches[0]
     check(provider(me) == ('codex' if os.getenv('CODEX_THREAD_ID') else 'claude')
           and me[5] and project(me[5]) == root, 'wrong provider or worktree')
     check(not (TRANSFERS/me[0]).exists() and not (CC/'fleet/hold'/me[0]).exists(),
           'held or transferred session')
     return me
+
+
+def proof(row, mode):
+    return coord_t3.proof(row, mode) if thread_of(row) else verify(row[4], row[0], mode)
+
+
+def placed(row, panes, s):
+    """A T3 agent without a pane is in no workspace, and its project was checked"""
+    return thread_of(row) and row[4] not in panes or panes.get(row[4]) == s['workspace']
+
+
+def follow(s, me):
+    """A thread keeps the lead when T3 gives it a new session"""
+    if (s and s['leader'] != me[0] and thread_of(me) and s.get('thread') == me.thread
+            and not (TRANSFERS/s['leader']).exists()):
+        s['updates'].append(f"Leader session {s['leader']} is now {me[0]} in the same T3 thread")
+        s['leader'] = me[0]
 
 
 def claim(root, s, a, me, rows):
@@ -225,9 +305,10 @@ def claim(root, s, a, me, rows):
     check(NAME.fullmatch(name), 'invalid coordinator name')
     if Path('/proc/self').exists():
         list(registrations(True, strict=True))
-    verify(me[4], sid, 'actor')
-    workspace = visible().get(me[4])
-    check(workspace, 'no workspace')
+    proof(me, 'actor')
+    workspace = visible().get(me[4]) or (thread_of(me) and s.get('workspace'))
+    check(workspace, 'no workspace: open this thread in a pane first' if thread_of(me)
+          else 'no workspace')
     for pane, label in display_names().items():
         if label in (name, me[1]) or label.startswith(name+'-next'):
             check(any(r[4] == pane and successor(r[0]) == sid for r in rows),
@@ -238,6 +319,12 @@ def claim(root, s, a, me, rows):
         if (row[1] == name or row[1].startswith(name+'-next') or
                 (row[1].endswith(('-coord','-coordinator')) and row[5] and project(row[5]) == root)):
             raise ValueError(f'coordinator {row[1]} still present, require accepted handover')
+    for thread, title, cwd in coord_t3.titles():
+        if (thread != thread_of(me) and cwd and project(cwd) == root
+                and (title == name or title.startswith(name+'-next')
+                     or title.endswith(('-coord','-coordinator')))):
+            check(successor(coord_t3.live(thread)[0]) == sid,
+                  f'coordinator {title} still in T3, require accepted handover')
     receipt = receipt_for(root, sid)
     if s:
         check(successor(s['leader']) == sid, 'resume the recorded leader or accept its handover')
@@ -254,36 +341,51 @@ def claim(root, s, a, me, rows):
         check(Path(a.brief).is_file(), 'missing prior brief')
         s['brief'] = str(Path(a.brief).resolve())
     if s.get('leader') == sid:
+        s['thread'] = thread_of(me)
         return
     check(not any(t.get('sid') and successor(t['sid']) == sid and t['state'] != 'verified'
                   for t in s['tasks'].values()), 'active worker cannot independently lead its own check')
-    s.update(leader=sid, name=me[1])
+    s.update(leader=sid, name=me[1], thread=thread_of(me))
     s['updates'].append(f"Leadership {sid} at {int(time.time())}")
 
 
 def find_worker(task, rows, s, existing=False):
     sid = task.get('sid', '')
-    target = successor(sid) if sid else None
-    matches = [r for r in rows if (r[0] == target if target else r[1] == task['owner'])]
-    check(len(matches) == 1, 'worker missing or ambiguous')
-    row = matches[0]
-    check(row[0] != s['leader'] and row[5] and project(row[5]) == Path(s['root'])
-          and row[4].isdigit() and read(MAP/row[4]) == row[0], 'wrong worker or worktree')
-    check(not (TRANSFERS/row[0]).exists(), 'worker transfer pending')
-    if not existing and not sid:
+    target, thread = heir(sid) if sid else (None, '')
+    if target in (None, sid):
+        thread = task.get('thread', '')
+    if thread:
+        row = coord_t3.live(thread)
+    else:
+        matches = [r for r in rows if (r[0] == target if target else r[1] == task['owner'])]
+        if existing and not matches:
+            try:
+                row = coord_t3.named(target or task['owner'])
+            except ValueError as error:
+                raise ValueError(f'worker missing or ambiguous ({error})') from None
+        else:
+            check(len(matches) == 1, 'worker missing or ambiguous')
+            row = coord_t3.current(matches[0])
+    check(row[0] and row[0] != s['leader'] and row[5] and project(row[5]) == Path(s['root'])
+          and (thread_of(row) or row[4].isdigit() and read(MAP/row[4]) == row[0]),
+          'wrong worker or worktree')
+    check(not any((TRANSFERS/x).exists() for x in (row[0], target) if x),
+          'worker transfer pending')
+    if not existing and not sid and not thread:
         check(row[4] == task.get('pane') and provider(row) == task['provider']
               and int(row[8]) >= task['since'] - 5000, 'wrong launch')
     return row
 
 
 def dispatch(s, key, t, a, me, rows, save):
-    reconcile = a.adopt and t['state'] == 'uncertain'
+    # T3 takes a message id once, so an uncertain delivery there may also be repeated
+    reconcile = t['state'] == 'uncertain' and (a.adopt or a.existing and t.get('thread'))
     check(t['state'] == 'planned' or reconcile, 'assignment already reserved')
     name = t['owner']
     check(t['scope'] == ownership(Path(s['root']), name), 'ownership changed, review TEAM and replan')
-    verify(me[4], me[0], 'actor')
+    proof(me, 'actor')
     panes = visible()
-    check(panes.get(me[4]) == s['workspace'], 'leader outside workspace')
+    check(placed(me, panes, s), 'leader outside workspace')
     token = t['attempt'] if reconcile else uuid.uuid4().hex
     prompt = (f"{s['role']} assignment {key}. Read project guidance, TEAM ownership, current plans "
               f"and notes. Only your paths. No internal agents. {t['work']} "
@@ -292,41 +394,61 @@ def dispatch(s, key, t, a, me, rows, save):
     if a.new:
         check(name not in display_names().values() and not any(r[1] == name for r in rows),
               'worker already present, adopt or contact explicitly')
-        cmd = ['cc-spawn','--tab','--from',me[4],'--cwd',s['root'],'--name',name]
-        cmd += ['--codex'] if a.new == 'codex' else ['--print-sid']
-        cmd += ['--',prompt]
-        dest, sid, pane = a.new, '', ''
+        check(not any(title == name for _, title, _ in coord_t3.titles()),
+              'worker already present in T3, adopt or contact explicitly')
+        # A T3 leader whose pane was closed still has the workspace
+        beside = me[4] if me[4] in panes else next(
+            (p for p, workspace in panes.items() if workspace == s['workspace']), '')
+        check(beside, 'no pane left in the workspace to open the worker beside')
+        cmd = ['cc-spawn','--tab','--from',beside,'--cwd',s['root'],'--name',name,'--print-sid']
+        cmd += (['--codex'] if a.new == 'codex' else []) + ['--',prompt]
+        dest, sid, pane, thread = a.new, '', '', ''
     else:
         row = find_worker(t, rows, s, True)
-        sid, pane, dest = row[0], row[4], provider(row)
+        sid, pane, dest, thread = row[0], row[4], provider(row), thread_of(row)
+        given = reconcile and thread and coord_t3.has(row, token)
         check(not any(x is not t and x['state'] != 'verified' and x.get('sid')
                       and successor(x['sid']) == sid for x in s['tasks'].values()),
               'worker already assigned')
-        check(panes.get(pane) == s['workspace'], 'worker outside workspace')
+        check(placed(row, panes, s), 'worker outside workspace')
         if a.adopt:
-            verify(pane, sid, 'successor')
-            if reconcile:
+            proof(row, 'successor')
+            if reconcile and thread:
+                check(given, 'T3 never got this assignment: dispatch --existing sends it once')
+            elif reconcile:
                 check(dest == t['provider'] and (t['sid'] == sid if t['sid'] else
                       pane not in t['before'] and int(row[8]) >= t['since'] - 5000),
                       'cannot match uncertain launch')
-        else:
-            check(verify(pane, sid, 'to')[2] == 'idle', 'worker is not idle')
-        cmd = ['wz','send','--idle','--enter',sid,prompt]
+        elif not given:
+            check(proof(row, 'to')[2] == 'idle', 'worker is not idle')
+        cmd = ['wz','send'] + ([] if thread else ['--idle','--enter']) + [sid,prompt]
     if a.dry_run:
         print('Would adopt' if a.adopt else shlex.join(cmd))
         return
-    t.update(state='uncertain', attempt=token, provider=dest, sid=sid, pane=pane,
+    t.update(state='uncertain', attempt=token, provider=dest, sid=sid, pane=pane, thread=thread,
              since=t['since'] if reconcile else int(time.time()*1000), before=list(panes))
     t['history'].append(f'{dest} {name} reserved {token}')
     save()
     if a.new:
-        result = run(*cmd).split('\t')
+        try:
+            result, lost = run(*cmd).split('\t'), None
+        except sp.CalledProcessError as error:
+            # Its last line names the thread when only the prompt's fate is unknown
+            result, lost = (error.output or '').strip().split('\t'), error
+        if len(result) == 4 and result[0].isdigit():
+            t.update(pane=result[0], thread=result[3], sid=result[1] if ID.fullmatch(result[1]) else '')
+            save()
+        if lost:
+            raise lost
         check(result[0].isdigit() and result[0] not in panes, 'check new pane before proceeding')
         t['pane'] = result[0]
         save()
-        if dest == 'claude':
+        if dest == 'claude' and not t['thread']:
             t['sid'] = claude_registration(result, name)
         check(visible().get(result[0]) == s['workspace'], 'check spawned workspace')
+    elif thread and not a.adopt:
+        if not given:
+            coord_t3.give(row, prompt, token)
     elif not a.adopt:
         run(*cmd)
     t['state'] = 'assigned'
@@ -336,6 +458,8 @@ def dispatch(s, key, t, a, me, rows, save):
 def collect_reply(worker, state, after):
     sid, name, status = worker[:3]
     check(state != 'done' or status == 'idle', 'errored reply cannot establish completion')
+    if thread_of(worker):
+        return one(coord_t3.reply(worker, state))
     if provider(worker) == 'codex':
         record = data(RECORDS/(sid+'.json'))
         check(record['statusUpdatedAt'] == int(worker[7]), 'worker changed')
@@ -401,19 +525,20 @@ def mutate(s, a, me, rows, save):
             check(worker[0] == me[0] and a.token == t['attempt'], 'wrong reporter or attempt')
             detail = one(a.text)
         else:
-            check(t.get('sid'), 'require a first worker report to bind the native thread')
-            check(visible().get(worker[4]) == s['workspace'], 'worker outside workspace')
-            verify(worker[4], worker[0], 'source')
+            check(t.get('sid') or t.get('thread'), 'require a first worker report to bind the native thread')
+            check(placed(worker, visible(), s), 'worker outside workspace')
+            proof(worker, 'source')
             after = max(t['since'], t.get('reported', 0), t.get('collected', 0))
             check(int(worker[7]) > after, 'no fresh worker response')
             detail = collect_reply(worker, a.state, after)
             check(detail != t.get('last_reply'), 'worker response already collected')
-            current = verify(worker[4], worker[0], 'source')
+            current = proof(worker, 'source')
             check(current[7] == worker[7] and current[2] == worker[2], 'reply changed while collecting')
             t['collected'] = int(worker[7])
             t['last_reply'] = detail
         check(detail, 'missing worker evidence')
-        t.update(reported=int(time.time()*1000), sid=worker[0], pane=worker[4], provider=provider(worker), state=a.state)
+        t.update(reported=int(time.time()*1000), sid=worker[0], pane=worker[4],
+                 thread=thread_of(worker), provider=provider(worker), state=a.state)
         t['history'].append(f"{worker[1]} {a.state} {detail}")
     elif op == 'recover-check':
         check(t['state'] == 'checking' and one(a.text), 'need interrupted check and evidence')
@@ -422,29 +547,38 @@ def mutate(s, a, me, rows, save):
             t['history'].append('Interrupted check reconciled. ' + one(a.text))
             save()
     elif op == 'resolve':
-        verify(me[4], me[0], 'actor')
-        check(visible().get(me[4]) == s['workspace'], 'leader outside workspace')
+        proof(me, 'actor')
+        check(placed(me, visible(), s), 'leader outside workspace')
         scope = ownership(Path(s['root']), t['owner'])
         check(t['state'] in ('failed','blocked','uncertain','assigned','progress')
               or (t['state'] == 'planned' and t['scope'] != scope), 'no unresolved attempt')
         check(one(a.text), 'record reconciliation evidence')
-        target = successor(t['sid']) if t.get('sid') else None
+        target, thread = heir(t['sid']) if t.get('sid') else (None, '')
+        if target in (None, t.get('sid')):
+            thread = t.get('thread', '')
+        # A closed pane stops nothing in T3
+        put_away = bool(thread) and coord_t3.stopped(thread)
         if t['state'] in ('failed','blocked') and target:
-            if any(r[0] == target for r in rows):
+            if not put_away if thread else any(r[0] == target for r in rows):
                 worker = find_worker(t, rows, s)
-                check(visible().get(worker[4]) == s['workspace'], 'worker outside workspace')
-                verify(worker[4], target, 'source')
+                check(placed(worker, visible(), s), 'worker outside workspace')
+                proof(worker, 'source')
             else:
                 check(a.stopped, 'missing worker, require --stopped and evidence')
         if a.stopped:
             check(t.get('attempt'), 'no attempt to stop')
+            # A launch that never answered may have left its agent in T3
+            check(thread or t.get('sid') or not any(
+                title == t['owner'] for _, title, _ in coord_t3.titles(sure=True)),
+                'reconcile live or uncertain work first, T3 has a thread of that name')
             list(registrations(True, strict=True))
         if t['state'] in ('uncertain','assigned','progress') or a.stopped:
             panes = visible()
-            gone = t['pane'] not in panes if t['pane'] else not (panes.keys() - set(t['before']))
-            if target and target != t['sid']:
+            gone = (put_away if thread else t['pane'] not in panes if t['pane']
+                    else not (panes.keys() - set(t['before'])))
+            if target and target != t['sid'] and not thread:
                 gone = gone and data(TRANSFERS/t['sid']).get('pane') not in panes
-            check(a.stopped and panes.get(me[4]) == s['workspace'] and gone
+            check(a.stopped and placed(me, panes, s) and gone
                   and not (target and ((TRANSFERS/target).exists() or (CC/'fleet/hold'/target).exists()))
                   and not any(r[0] in (target, t.get('sid')) or r[1] == t['owner'] for r in rows),
                   'reconcile live or uncertain work first')
@@ -453,7 +587,7 @@ def mutate(s, a, me, rows, save):
               not any(x is not t and x['owner'] == owner and x['state'] != 'verified'
                       for x in tasks.values()), 'invalid or outstanding owner')
         t['history'].append(f"Resolved {t['owner']} to {owner}. " + one(a.text))
-        for field in ('reported','collected','last_reply','before','since','provider'):
+        for field in ('reported','collected','last_reply','before','since','provider','thread'):
             t.pop(field, None)
         t.update(state='planned', plan=uuid.uuid4().hex, owner=owner, sid='', pane='', attempt='',
                  scope=ownership(Path(s['root']), owner))
@@ -468,6 +602,8 @@ def arguments(argv):
     for name in ('review','status','report','takeover','update','plan','dispatch','result',
                  'collect','verify','resolve','watch','acknowledge','recover-check','decision','decide','step'):
         p = sub.add_parser(name)
+        if name == 'status':
+            p.add_argument('--brief', action='store_true', help='ledger index only')
         if name == 'watch':
             p.add_argument('--wake', action='store_true', help='authorise guarded leader continuation')
             p.add_argument('--once', action='store_true')
@@ -509,7 +645,13 @@ def arguments(argv):
 
 
 def main(argv):
-    a = arguments(argv)
+    try:
+        command(arguments(argv))
+    finally:
+        coord_t3.close()
+
+
+def command(a):
     root = project(Path.cwd())
     path = root/LEDGER
     if a.op == 'builds':
@@ -523,6 +665,10 @@ def main(argv):
         return independent_check(root, a)
     if a.op in ('review', 'status'):
         s = data(path)
+        if a.op == 'status' and a.brief:
+            print(brief_summary(s) if s else 'No fleet ledger. Check existing leadership first.',
+                  end='' if s else '\n')
+            return
         print(summary(s) if s else 'No fleet ledger. Check existing leadership first.')
         if a.op == 'review':
             print('\n'.join(sources(root, role(root))))
@@ -537,10 +683,16 @@ def main(argv):
         if sandbox():
             print('Host snapshot for discovery only. Ownership changes need host verification.')
         caller = os.getenv('CODEX_THREAD_ID', '')
-        if ID.fullmatch(caller) and not any(row[0] == caller for row in rows):
+        if (ID.fullmatch(caller) and not os.getenv('T3CODE_THREAD_ID')
+                and not any(row[0] == caller for row in rows)):
             print('Issuing thread is absent from this roster. No coordinator authority. '
                   'Use cc-codex status and cc-codex observe UUID to diagnose.')
-        if s and not any(row[0] == s['leader'] for row in rows):
+        if s and s.get('thread'):
+            try:
+                coord_t3.live(s['thread'])
+            except ValueError as error:
+                print(f'Recorded leader: {error}')
+        elif s and not any(row[0] == s['leader'] for row in rows):
             print('Recorded leader absent from this roster. Reconcile before continuing.')
         print('Registered project workers\n' + '\n'.join(peers(root, rows, s)))
         for pane, name in display_names().items():
@@ -564,6 +716,7 @@ def main(argv):
     with ledger(root) as (s, save), guard:
         rows = roster()
         me = actor(root, rows)
+        follow(s, me)
         if a.op == 'takeover':
             claim(root, s, a, me, rows)
         else:
@@ -633,6 +786,7 @@ def run_check(root, a, resources):
     while True:
         with ledger(root) as (s, save):
             me = actor(root, roster())
+            follow(s, me)
             check(s and me[0] == s['leader'], 'only the recorded leader can verify')
             task = s['tasks'].get(a.key)
             check(task and task.get('attempt'), 'no dispatched attempt')

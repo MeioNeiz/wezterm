@@ -1,0 +1,9 @@
+[Unit]
+Description=Update the standalone Codex CLI to the latest stable release
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/bin:/bin
+ExecStart=%h/.local/libexec/codex-update
+TimeoutStartSec=15min
+NoNewPrivileges=yes

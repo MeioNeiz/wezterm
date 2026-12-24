@@ -78,6 +78,7 @@ WEZTERM_PANE reaches WSL through WSLENV. WSL's shell is zsh (`claude-config/wsl/
 | wezterm.lua | `.claude/rules/wezterm-lua.md` | automatic |
 | the toast (toast/) | `.claude/rules/toast.md` | automatic |
 | anything that draws: greys, widths, tab numbers | `.claude/rules/screen.md` | automatic |
+| T3 agents, the T3 window, moving agents into T3 | `docs/notes/t3-plan.md` | `.claude/rules/t3.md`, automatic |
 | a state file's format, who writes and reads it | `.claude/context/state-files.md` | you read it |
 | "is there a way to..." before building a bridge | `.claude/context/dead-ends.md` | you read it |
 | colour, the tint, the palette | `docs/colour.md` | you read it |

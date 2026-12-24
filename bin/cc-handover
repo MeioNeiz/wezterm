@@ -67,6 +67,11 @@ cc-handover - hand a session's work to a fresh one
                                      closes once the new one is on the brief and it
                                      has stopped. It lands beside the source, which
                                      it replaces (--tab too); --new-tab: a new tab
+  cc-handover [T] --new --t3 [--model M] [--effort E]
+                                     the fresh one is a T3 thread, from any source. It
+                                     accepts the work by name, then the old one closes
+                                     (one in T3 is archived) and it takes the name.
+                                     --native: not, whatever t3-default says
   cc-handover [T] --new --keep       the source stays open while Jacob types in it, and
                                      closes 10 min after he last did (!ccx in the new
                                      one closes it sooner)
@@ -132,6 +137,10 @@ clip() {
 targets=()
 action=print
 provider=""
+t3=""
+t3_auto=""
+model=""
+effort=""
 split="--right"
 to=""
 in_pane=""
@@ -150,6 +159,10 @@ while (($#)); do
 	--new) action=new ;;
 	--codex) [[ -z $provider ]] || die "select one provider"; provider=codex ;;
 	--claude) [[ -z $provider ]] || die "select one provider"; provider=claude ;;
+	--t3) t3=true ;;
+	--native) t3=false ;;
+	--model) shift; model=${1:-}; [[ -n $model ]] || die "--model needs a name" ;;
+	--effort) shift; effort=${1:-}; [[ -n $effort ]] || die "--effort needs a level" ;;
 	--fork) action=fork ;;
 	--dry-run) dry=true ;;
 	--keep) keep=true ;;
@@ -390,7 +403,10 @@ render_session() {
 				"$name" "$SCROLLBACK_LINES"
 		fi
 		# Never point a successor at resuming a cold session: that re-reads it all
-		if [[ $CACHE_WARM == warm ]]; then
+		if IFS=$'\t' read -r t3_thread _ \
+			< <("$HOME/.claude/bin/cc-codex" t3 known "$sid" 2>/dev/null); then
+			printf 'It is a T3 thread and stays in T3: `cc-t3-ui %s` shows it.\n\n' "$t3_thread"
+		elif [[ $CACHE_WARM == warm ]]; then
 			printf 'Reopen it with `claude --resume %s` (%s).\n\n' "$sid" "$CACHE_NOTE"
 		elif [[ $CACHE_WARM == cold ]]; then
 			printf 'Do not resume it: its prompt cache is cold%s. This brief replaces that.\n\n' \
@@ -552,12 +568,28 @@ bridge=false
 [[ $account != codex ]] || { account=""; provider=codex; }
 [[ -n $provider ]] && bridge=true
 [[ -z $account || $provider != codex ]] || die "cannot combine Codex with a Claude account"
+# Into T3 when asked, or when t3-default says `handover` beside the provider
+if [[ $action != new ]] || $gather; then
+	[[ $t3 != true ]] || die "--t3 goes with --new and one session"
+	t3=false
+elif [[ -z $t3 ]]; then
+	t3=false
+	kind=$provider
+	[[ -n $kind ]] || kind=$(cc-roster --provider "${rows[0]%%$'\t'*}" 2>/dev/null)
+	switch=" $(tr 'A-Z,\r\n' 'a-z   ' 2>/dev/null <"$HOME/.config/wezterm/t3-default") "
+	[[ $switch == *" handover "* && $switch == *" ${kind:-claude} "* ]] && t3=true t3_auto=--auto
+fi
 for row in "${rows[@]}"; do
 	source_id=${row%%$'\t'*}
 	[[ $source_id =~ ^[a-f0-9-]{36}$ ]] || die "invalid session id"
 	[[ ! -e $HOME/.codex/fleet/records/$source_id.json ]] || bridge=true
 	if [[ $action == new || $action == to ]]; then
 		[[ ! -e $HOME/.codex/fleet/transfers/$source_id ]] || die "transfer recorded, check cc-codex status"
+		if IFS=$'\t' read -r _ _ t3_driver _ \
+			< <("$HOME/.claude/bin/cc-codex" t3 known "$source_id" 2>/dev/null) &&
+			[[ $t3_driver == codex ]] && ! $t3; then
+			die "a Codex thread in T3 goes to another T3 thread only: --new --t3"
+		fi
 		# Renaming a Claude leader and closing it bypasses named acceptance.
 		# Use the source checkout even when called from a different project.
 		source_dir=$(printf '%s\n' "$row" | cut -f6)
@@ -590,7 +622,26 @@ if [[ $action == to ]]; then
 	done
 	[[ ! -e $HOME/.codex/fleet/records/$to_sid.json ]] || bridge=true
 fi
-if $bridge; then
+# Asks for the note first, below
+into_t3() {
+	local place=$split rc
+	case $place in tab | new-tab | window) place="--$place" ;; esac
+	printf '%s' "$hand_note" | "$HOME/.claude/bin/cc-codex" into-t3 "${rows[0]%%$'\t'*}" \
+		--row="${rows[0]}" --provider="$provider" --account="$account" --where="$place" \
+		--anchor="$in_pane" --ws="$workspace" --name="$new_name" --why="$why" \
+		--model="$model" --effort="$effort" $t3_auto \
+		$($keep && echo --keep) $($dry && echo --dry)
+	rc=$?
+	((rc == 3)) || exit "$rc" # 3: T3 cannot take it and nothing is reserved
+}
+self=${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}
+if $t3 && { [[ -n $hand_note ]] || ! $ask_note || $dry || [[ ${rows[0]%%$'\t'*} != "$self" ]]; }; then
+	into_t3
+	[[ ${t3_driver:-} != codex ]] || exit 1
+	t3=false
+fi
+[[ -z $model$effort ]] || $t3 || die "--model and --effort go with --t3"
+if $bridge && ! $t3; then
 	[[ -z $account ]] || provider=claude
 	place=$split
 	case $place in tab | window) place="--$place" ;; esac
@@ -604,7 +655,7 @@ fi
 # scored 8.6 of 10 against 5.0 for a brief of its last replies
 # (research/questions/handover-or-compact.md)
 if [[ $action == new && -z $hand_note ]] && $ask_note && ! $gather && ! $dry &&
-	[[ ${rows[0]%%$'\t'*} == "${CLAUDE_CODE_SESSION_ID:-}" ]]; then
+	[[ ${rows[0]%%$'\t'*} == "${CLAUDE_CODE_SESSION_ID:-}" || $t3 == true ]]; then
 	{
 		echo "cc-handover: write the note your successor starts from, under 900 words, for the"
 		echo "next task only, then run the same command with --note - <<'NOTE' (or --note FILE)."
@@ -683,7 +734,8 @@ prefill_later() {
 	(
 		trap '' HUP
 		for ((i = 0; i < PREFILL_TRIES; i++)); do
-			if receiver_busy "$receiver"; then
+			if receiver_busy "$receiver" &&
+				"$HOME/.claude/bin/cc-codex" guard "$receiver" "$new_sid" empty; then
 				wzcli send-text --no-paste --pane-id "$receiver" -- "$PREFILL" || exit 1
 				exit 0
 			fi
@@ -853,7 +905,8 @@ print)
 	printf '%s\n' "$(<"$file")"
 	;;
 to)
-	"$HOME/.claude/bin/cc-codex" guard "$pane_to" "$to_sid" to || exit 1
+	# compose: not into a draft either, which a gather would send along
+	"$HOME/.claude/bin/cc-codex" guard "$pane_to" "$to_sid" compose || exit 1
 	wzcli send-text --pane-id "$pane_to" -- "$brief" || die "paste failed"
 	if $gather; then
 		# chosen as the receiver on purpose, so sent: the prefill needs an empty prompt
@@ -879,12 +932,12 @@ new)
 	[[ $split == tab && -z $in_pane && $pane != "-" ]] && ! $gather && split="--right"
 	spawn_where=$split
 	case $split in tab | new-tab | window) spawn_where="--$split" ;; esac
-	spawn=(cc-spawn --cwd "$cwd" --print-sid "$spawn_where")
+	spawn=(cc-spawn --native --cwd "$cwd" --print-sid "$spawn_where")
 	[[ $pane != "-" ]] &&
-		spawn=(cc-spawn --cwd "$cwd" --print-sid --from "$pane" "$spawn_where")
+		spawn=(cc-spawn --native --cwd "$cwd" --print-sid --from "$pane" "$spawn_where")
 	# --in: split from a pane elsewhere, so the new session lands in that pane's tab
 	[[ -n $in_pane ]] &&
-		spawn=(cc-spawn --cwd "$cwd" --print-sid --from "$in_pane" "$spawn_where")
+		spawn=(cc-spawn --native --cwd "$cwd" --print-sid --from "$in_pane" "$spawn_where")
 	# Beside the source: it closes once it has stopped and the new pane takes its width
 	# back, so cc-spawn's narrow-split rule would only scatter handovers over new tabs
 	case $split in

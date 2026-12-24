@@ -74,10 +74,11 @@ too, dropping the notes before the keys. Check both axes after touching a layout
 ## T3 threads
 
 Threads no pane holds, from `cc-t3 list` in the background: a slow or broken T3 costs the
-board nothing. They sit last, under T3. Enter opens one in a new tab, or shows why not. A
-workspace's board shows only threads in, above or below its panes' folders. After 3 days
-untouched one shows only while busy or asking. `--tsv` leaves them out: its pickers jump
-to panes.
+board nothing. They sit last, under T3. Enter resumes native Claude Code in a new
+tab. Windows T3 history excludes native turns. Use `cc-t3 chat <name>` in a shell
+for shared history. Each workspace shows threads in, above or below its panes' folders.
+After 3 days without activity, only busy threads and those awaiting an answer appear.
+The `--tsv` pickers list panes only.
 
 ## the tab bar
 
