@@ -396,7 +396,8 @@ class Select:
             found += [(column, char, (name(i), x), i == n and x <= where[1] < x + w)
                       for x, w, char, column in cells]
         for _, char, spot, under in sorted(found, key=lambda f: f[0]):
-            here = len(text) if under else here
+            # Words that stand for a text have it in their first cell
+            here = len(text) - (not char) if under else here
             text += char
             spots += [spot] * len(char)
         words = [m for m in (WORD if count == 2 else re.compile(r'\S.*\S|\S')).finditer(text)
@@ -415,8 +416,42 @@ class Select:
         if s['count'] > 1:
             places = [end for p in places for end in self.unit(p, s['count'])]
         places.sort(key=lambda p: (self.order(p[0]), p[1]))
+        places = [self.piece(places[0], -1), self.piece(places[-1], 1)]
         s['cell'] = self.one_cell(places[0], places[-1])
         return places[0], places[-1]
+
+    def piece(self, where, step):
+        """Out to the end of words that stand for one text, such as a folded paste: it is in the
+        first cell, so without that one the rest would copy as nothing"""
+        rows, n, name = self.around(where[0])
+        box, spots, at = self.sel['view'] == 'screen', [], None
+        if '\x1b[9009' in rows[n]:
+            return where
+        while 0 <= n < len(rows):
+            _, join, cells = parse(rows[n], box)
+            row = [((name(n), x), char, w) for x, w, char, _ in cells if w]
+            if at is None:
+                spots, at = row, next((i for i, ((_, x), _, w) in enumerate(row)
+                                       if x <= where[1] < x + w), None)
+                if at is None:
+                    return where
+            elif step < 0:
+                spots, at = row, len(row)
+            else:
+                spots, at = [spots[at], *row], 0
+            if step < 0:
+                at -= bool(at == len(spots))
+                while at > 0 and not spots[at][1]:
+                    at -= 1
+                if at < 0 or spots[at][1] or join is None:
+                    break
+            else:
+                while at + 1 < len(spots) and not spots[at + 1][1]:
+                    at += 1
+                if at + 1 < len(spots) or n + 1 == len(rows) or parse(rows[n + 1], box)[1] is None:
+                    break
+            n += step
+        return spots[at][0] if at >= 0 and spots else where
 
     def one_cell(self, a, b):
         """The number of a table's cell with both ends in it, else None. Then only its text is

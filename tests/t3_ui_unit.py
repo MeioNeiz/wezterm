@@ -2282,6 +2282,31 @@ class Folded(Pointer):
             self.assertEqual(got.strip(), text, w)
         self.assertIn(f'❯ see {self.LABEL} and', ''.join(self.paint(app)))
 
+    def test_a_drag_from_anywhere_in_its_label_has_all_of_it(self):
+        app = self.app()
+        t3_paste.pasted(self.LOG)
+        app.thread.turnItems['mine'] = dict(id='mine', ordinal=10**6, status='completed',
+                                            text=f'see {self.LOG} ok', type='user_message',
+                                            createdBy='user')
+        app.thread.timeline = None
+        for w in (120, 24):
+            rows = self.paint(app, w=w)
+            top = next(y for y, row in enumerate(rows) if '[Pasted' in row)
+            end = next(y for y in range(top, len(rows)) if '+79' in rows[y])
+            left, right = rows[top].index('[Pasted'), rows[end].index('+79')
+            for x, y in ((left, top), (left + 1, top), (left + 6, top), (right, end)):
+                for a, b in (((x, y), (w - 1, end + 1)), ((w - 1, end + 1), (x, y))):
+                    self.paint(app, w=w)
+                    got = self.mouse(app, ('press', a), ('drag', b), ('release', b))
+                    self.assertTrue((got or '').startswith(self.LOG + ' ok'), (w, a, b, got))
+            self.paint(app, w=w)
+            a, b = (left + 2, top), (left + 4, top)
+            self.assertEqual(self.mouse(app, ('press', a), ('drag', b), ('release', b)), self.LOG)
+            self.paint(app, w=w)
+            app.pressed = None
+            self.assertEqual(self.mouse(app, *[(kind, a) for kind in ('press', 'release') * 2]),
+                             self.LOG)
+
     def test_two_of_them_and_a_copy(self):
         app = self.app()
         other = self.LOG.replace('log', 'file')
@@ -11059,6 +11084,87 @@ class Earlier(Started):
         self.assertEqual(app.panel['text'].text, 'one')
         app.key('text', 'j')
         self.assertEqual(app.panel['text'].text, '')
+
+
+class Ahead(Sample):
+    """What was typed before the window had the terminal"""
+
+    def ahead(self, *typed):
+        app, (r, w) = self.app(), os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        os.write(w, typed[0])
+        for more in typed[1:]:
+            timer = threading.Timer(.01, os.write, (w, more))
+            timer.start()
+            self.addCleanup(timer.join)
+        t3_ui.ahead(app, r)
+        self.assertEqual(app.keys.buffer[:1] in (b'', b'\x1b'), True)
+        return app.first_keys
+
+    def test_only_words(self):
+        self.assertEqual(self.ahead(b'ab\r\x7fc\n\x04\x03\x1b[A\x1b[<0;5;5M\t\x1b'), [
+            ('text', 'ab'), ('key', 'c-j'), ('key', 'backspace'), ('text', 'c'), ('key', 'c-j')])
+        for key in (b'\x1b', b'\x1b\x1b', b'\x04', b'\x10', b''):
+            self.assertEqual(self.ahead(key), [], key)
+
+    def test_a_key_or_a_paste_in_two_parts(self):
+        self.assertEqual(self.ahead(b'a\x1b', b'[Ab'), [('text', 'a'), ('text', 'b')])
+        self.assertEqual(self.ahead(b'\x1b[200~x\r', b'y\x1b[201~'), [('paste', 'x\ny')])
+
+    def test_what_a_terminal_answered_is_not_typed(self):
+        for answer in (b'\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\', b'\x1b]10;rgb:ff/ff/ff\x07',
+                       b'\x1bP>|WezTerm 2024\x1b\\', b'\x1b_Gi=31;OK\x1b\\', b'\x1b[?62;4c',
+                       b'\x1b[12;40R', b'\x1b[?0u', b'\x1b[99999999u', b'\x1b[M !!'):
+            self.assertEqual(''.join(v for _, v in self.ahead(b'a' + answer + b'b')), 'ab', answer)
+        self.assertEqual(self.ahead(b'\x1b]11;rgb:1e', b'1e/00/00\x07'), [])
+        paste = b'\x1b]0;title\x07 in a paste'
+        self.assertIn('in a paste', self.ahead(b'\x1b[200~' + paste + b'\x1b[201~')[0][1])
+
+    def test_no_word_is_changed(self):
+        self.assertEqual(self.ahead(b'\x1bhi'), [('text', 'h'), ('text', 'i')])
+        for enter in b'\x1b\r', b'\x1b[13;2u', b'\x1b[13;5u':
+            self.assertEqual(self.ahead(b'a' + enter + b'b'),
+                             [('text', 'a'), ('key', 'c-j'), ('text', 'b')])
+        self.assertEqual(self.ahead(b'wrong\x15ok'),
+                         [('text', 'wrong'), ('key', 'c-u'), ('text', 'ok')])
+
+    def found(self, before, *after, draft=None):
+        """Typed before the window, and then before its thread was found"""
+        from t3_demo import Demo
+        tmp, (r, w) = tempfile.TemporaryDirectory(), os.pipe()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        app = t3_ui.App(Demo(), demo_id('claude'), mail=True)
+        self.addCleanup(app.leave)
+        app.cache_root, app.demo, app.link, app.size = tmp.name, True, True, (35, 120)
+        if draft:
+            kept = app.kept(app.want)
+            kept.save(dict(draft=draft, at=2))
+            kept.close()
+        app.put_in = Mock()
+        os.write(w, before)
+        t3_ui.ahead(app, r)
+        for key in after:
+            app.key(*key)
+        app.client.subscribe('shell', '', {})
+        self.process(app)
+        return app
+
+    def test_its_enter_comes_later(self):
+        for enter in 'enter', 'c-enter', 'tab':
+            app = self.found(b'a password', ('key', enter))
+            app.key('key', 'enter')
+            app.put_in.assert_not_called()
+            self.assertEqual(app.editor.text, 'a password' + '\n' * (enter != 'tab'))
+            self.assertIn('only just come', app.notice)
+        app = self.found(b'', ('text', 'seen'), ('key', 'enter'))
+        app.put_in.assert_called_once_with('seen', False)
+
+    def test_a_draft_that_was_left(self):
+        self.assertEqual(self.found(b'ls', draft='my plan').editor.text, 'my plan\nls')
+        self.assertEqual(self.found(b'', ('text', 'X'), draft='my plan').editor.text, 'myX plan')
 
 
 if __name__ == '__main__':

@@ -78,6 +78,13 @@ t3_client.py, then this list.
   Claude Code has deleted, as they could not be sent whole. Native Codex: its history has no folder
 - The draft it hides comes back with down, and after a start with /new
 
+## Typed before the window is there
+
+- For `--new` and a restart every key counts. For a thread that exists only its words do, and an
+  enter is a new line (`ahead` in t3_ui.py): it may be asking something, or have a turn to stop.
+  They go below a draft that was left, and an enter just behind them is refused once: the words
+  may have been a password. What a terminal answered to an earlier program is not typed
+
 ## Finding in the open talk
 
 `/find`, or alt-up and then `/`: `t3_seek.py`. As in Claude Code's transcript, whose keys these are.

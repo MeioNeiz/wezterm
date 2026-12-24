@@ -895,6 +895,36 @@ class Bang(Case):
         u.until('● Echo: every one')
         self.assertEqual(u.screen.unknown, [])
 
+    def ahead(self, t, typed, **kw):
+        """A window with keys already waiting when it takes the terminal"""
+        u = self.ui(size=(30, 100), command=[
+            'bash', '-c', 'echo ready; read -rsd %; exec bash "$@"', 'x',
+            str(REPO/'bin/cc-t3-ui'), t.id], **kw)
+        u.until('ready')
+        u.send('%' + typed)
+        return u
+
+    def test_typed_before_the_window_has_the_terminal(self):
+        t = self.server.start('hello', 'Ahead')
+        u = self.ahead(t, 'the first words\rand\x1b[A \x1b[200~a\npaste\x1b[201~\x1b\x04\x1b')
+        u.until('Echo: hello')
+        u.until(lambda s: '❯ the first words' in s and '  and a' in s and '  paste' in s)
+        u.pump(1)
+        self.assertEqual(len(t.runs), 1)
+        time.sleep(.7)  # sooner it is refused once
+        u.send('!\r')
+        self.assertTrue(wait_until(lambda: u.pump(.02) or len(t.runs) == 2 and not t.active(), 15))
+        self.assertEqual(self.server.prompts(t.sid())[-1], 'the first words\nand a\npaste!')
+
+    def test_keys_from_before_the_window_stop_nothing(self):
+        t = self.server.start('slow', 'Runs on')
+        self.assertTrue(wait_until(t.active))
+        u = self.ahead(t, '\x1b\x1b')
+        u.until('part 2.')
+        time.sleep(1)
+        u.pump()
+        self.assertTrue(t.active())
+
     def test_typed_before_the_thread_is_found(self):
         t = self.server.start('hello', 'Early')
         u = self.ui(t.id, size=(30, 100))
@@ -2120,6 +2150,19 @@ class Questions(Case):
         request, = t.runtimeRequests.values()
         self.assertEqual((request['decision'], request['feedback']),
                          ('decline', 'use safe instead'))
+
+    def test_keys_from_before_the_window_answer_nothing(self):
+        for typed in ('\r', '1\r', 'y\r\r'):
+            with self.subTest(typed):
+                t = self.server.start('approve', 'Ahead ' + typed.strip(), mode='approval-required')
+                self.assertTrue(wait_until(t.pending))
+                u = Bang.ahead(self, t, typed)
+                u.until('Ahead'.lower())
+                end = time.time() + 3
+                while time.time() < end:
+                    u.pump(.1)
+                self.assertEqual((len(t.pending()), len(t.runs)), (1, 1), u.screen.text())
+                u.close(signal.SIGTERM)
 
     def test_a_long_permission_is_read_before_it_is_allowed(self):
         t = self.server.start('approve long', 'Long', mode='approval-required')

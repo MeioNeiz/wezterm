@@ -351,6 +351,7 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
         self.left = set()  # those of them T3 did not move up: they wait for the next turn
         self.early = None  # an enter given before the thread was here: its text, whether to queue it
         self.first_keys = []  # keys from before the thread was found, for its box
+        self.blind = False  # the first of them are from before the window
         self.recall = self.recalled = self.taken = None
         self.taking = None  # queued messages on their way back into the box
         self.ask_again = None  # what to do once T3 is there, as its answer about them was lost
@@ -785,6 +786,15 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
                     self.say(str(error), 30)
                 self.want = None
             early, self.first_keys = self.first_keys, []
+            if self.blind:
+                # The enter behind words typed blind may be here only now. They may have been for
+                # something else, a password too, so he sees them before one of his sends them
+                early = [('key', 'c-j') if k == 'key' and v.endswith('enter') else (k, v)
+                         for k, v in early if (k, v) != ('key', 'tab')]
+                self.blind, self.brought = False, time.monotonic() + SURE
+                if self.thread and self.editor.text.strip():
+                    self.editor.to_end()  # nor did he see the draft that was left here
+                    self.editor.insert('\n')
             for kind, value in early:
                 if self.thread:
                     self.key(kind, value)
@@ -3640,6 +3650,34 @@ def waits():
         termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, mode)
 
 
+# What a terminal answers to a program that was here before, up to its end, and the old way to
+# tell of the mouse. Not in a paste
+ANSWER = re.compile(rb'(\x1b\[200~.*?(?:\x1b\[201~|\Z))|'
+                    rb'\x1b(?:\][^\x07\x1b]*|[PX^_][^\x1b]*)(?:\x07|\x1b\\)|\x1b\[M.{3}', re.S)
+
+
+def ahead(app, fd):
+    """What was typed before there was anything to see: its words are for the box. Nothing in it
+    may answer, send, stop or close, so an enter is a new line and other keys are dropped"""
+    data, end = b'', time.monotonic() + .5
+    # The rest of a key or of an answer may be on its way
+    while time.monotonic() < end and select.select([fd], [], [], .03 * (b'\x1b' in data))[0]:
+        if not (more := os.read(fd, 65536)):
+            break
+        data += more
+    rows = app.keys.feed(ANSWER.sub(lambda m: m[1] or b'', data))
+    app.keys.flush()  # an esc
+    app.first_keys = []
+    for kind, value in rows:
+        if kind == 'key' and value.endswith('enter'):
+            value = 'c-j'
+        elif kind == 'key' and re.fullmatch('m-[^\\W_]', value):
+            kind, value = 'text', value[2:]  # an esc and then a word, read at once
+        if kind in ('text', 'paste') or value in ('c-j', 'backspace', 'c-w', 'c-u'):
+            app.first_keys.append((kind, value))
+    app.blind = bool(app.first_keys)
+
+
 def run(app, typed=False):
     fd = sys.stdin.fileno()
     before = termios.tcgetattr(fd)
@@ -3661,9 +3699,11 @@ def run(app, typed=False):
         signal.signal(name, stop)
     signal.signal(signal.SIGWINCH, resized)
     try:
-        # What was typed since the command is the start of the first message
-        tty.setraw(fd, termios.TCSADRAIN if typed else termios.TCSAFLUSH)
+        # What was typed since the command is the start of a message
+        tty.setraw(fd, termios.TCSADRAIN)
         os.write(sys.stdout.fileno(), ENTER.encode())
+        if not typed:
+            ahead(app, fd)
         app.loop()
     except OSError:
         pass  # the terminal went away

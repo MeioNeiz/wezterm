@@ -113,7 +113,11 @@ class Keys:
         parts = args.split(';')
         mod = MODS.get(parts[1].split(':')[0], '') if len(parts) > 1 else ''
         if final == 'u':
-            code = int(parts[0].split(':')[0] or 0)
+            code = parts[0].split(':')[0] or '0'
+            # Else a terminal's answer about its keyboard, or no character
+            code = int(code) if re.fullmatch(r'\d{1,7}', code) else 0
+            if not code or code > 0x10ffff or 0xd800 <= code < 0xe000:
+                return '', ''
             name = PLAIN.get(code) or ('esc' if code == 27 else chr(code))
             return 'key', mod + name
         name = TILDE.get(parts[0]) if final == '~' else KEYS.get(final)
