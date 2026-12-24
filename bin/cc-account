@@ -61,7 +61,7 @@ acct_load() {
 		dirs=""
 		# an array, as a bare $rest globs the `*` against the cwd
 		read -ra folders <<<"$rest"
-		for d in "${folders[@]}"; do
+		for d in ${folders[@]+"${folders[@]}"}; do # empty is unbound in macOS's bash
 			if [[ $d == "*" ]]; then
 				ACCT_DEFAULT=$name
 			else

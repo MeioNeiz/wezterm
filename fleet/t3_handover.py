@@ -21,7 +21,9 @@ import uuid
 from pathlib import Path
 
 import context_budget
-from blocked import missed, only_blocked
+import t3_frozen
+import t3_left
+from blocked import kept, missed, only_blocked
 from codex_fleet import (BIN, CC, ID, RECORDS, ROOT, TRANSFERS, atomic, brief, check, data, lock,
                          frozen_at, offline, read, role_context, row_for, run, verify)
 import t3_safety
@@ -53,7 +55,7 @@ class Look:
     activity changes"""
 
     def __init__(self, sid, given=None):
-        self.sid, self.thread, self.pid = sid, None, ''
+        self.sid, self.thread, self.pid, self.why = sid, None, '', ''
         there = owned(sid) or next((r for r in links() if r['sid'] == sid), None)
         # A terminal that has it open is where it works: T3 calls the thread idle meanwhile
         if there and not t3_safety.holder(sid):
@@ -67,11 +69,12 @@ class Look:
             check(t.sid() == self.sid, 'the thread has moved to another session')
             where = t.thread.get('worktreePath') or (t3.shell.projects.get(
                 t.thread.get('projectId')) or {}).get('workspaceRoot')
+            self.why = t3_frozen.held_up(t, t3.shell)
         newest = max(t.runs.values(), key=lambda r: r['ordinal'], default={})
         self.thread = t.id
         self.provider = 'codex' if t.driver() == 'codex' else 'claude'
         self.name, self.cwd = fold(named(t.thread)), where or there['cwd']
-        self.stopped = t.state() in STOPPED and not t.queued()
+        self.stopped = t.state() in STOPPED and not t.queued() and not self.why
         self.state = t.state()
         self.stamp = f"t3 {newest.get('ordinal', 0)} {newest.get('status', '')}"
         self.access = t.thread.get('runtimeMode') or ACCESS
@@ -116,6 +119,8 @@ def store(e):
 
 
 def release(e):
+    # For `returned`: what is blocked until then is kept, and it may be all that ends well
+    atomic(ROOT/'cancelled'/e['token'], e)
     for sid in e['sources']:
         (TRANSFERS/sid).unlink(missing_ok=True)
 
@@ -143,6 +148,8 @@ def holdup(src):
     """What a handover that waits is waiting for"""
     if src.stopped:
         return 'it has stopped, so the new thread is about to start'
+    if src.why:
+        return src.why
     if src.state != 'shell':
         return 'its turn has not ended' if src.state == 'busy' else f'it is {src.state}'
     tasks = []
@@ -163,6 +170,11 @@ def alive(pid):
 
 def waits():
     """For cc-codex status"""
+    for e in t3_frozen.unwatched(QUEUE):
+        yield (f"{e['source']} {e['names'][e['source']]}: its handover to T3 was {e['state']} and "
+               'nothing saw to it any more. Taken up again')
+        with contextlib.suppress(OSError):
+            detached('watch', e['token'])
     for path in sorted(QUEUE.glob('*.json')):
         o = load(path) or {}
         name, since = o.get('name_now') or path.stem, o.get('since') or 0
@@ -327,7 +339,10 @@ def launch(o, src):
         now = Look(src.sid, row)
         check(now.stopped and now.stamp == src.stamp, 'source changed')
         name = o['name'] or free(src.name, names())
+        e.update(title=name, launcher=os.getpid())
         store(e)
+        # Before the launch: whatever ends this process leaves somebody who sees to it
+        detached('watch', token)
         rc, out, why = spawn(command(o, src, name, lead, token), prompt)
         thread = out[3] if len(out) == 4 else ''
         if thread:
@@ -340,9 +355,8 @@ def launch(o, src):
         else:
             e.update(state='uncertain')
             store(e)
-            raise ValueError(f'cc-spawn was killed, so {name} may exist in T3. {src.name} is '
-                             f'frozen until you look, then: cc-codex cancel {token}')
-    detached('watch', token)
+            raise ValueError(f'cc-spawn was killed, so {name} may exist in T3. {src.name} stays '
+                             'frozen until that is known, see cc-codex status')
     then = f'{src.name} stays open, frozen'
     if not e['stays']:
         then = f'{src.name} closes then' + (', ten minutes after the last typing in it'
@@ -402,7 +416,7 @@ def queued(sid):
                 waited = time.monotonic() - begun
                 check(waited < WAIT, 'it has not stopped in an hour: '
                       + (holdup(src) if src else 'its state is unknown'))
-                if src and src.state == 'shell' and waited > NUDGE and not nudged:
+                if src and (src.state == 'shell' or src.why) and waited > NUDGE and not nudged:
                     nudged = True
                     tell(f"{o['name_now']} has not moved to T3 yet", holdup(src))
                 time.sleep(2)
@@ -429,15 +443,20 @@ def acceptor(e):
 
 def unchanged(source, seen, since):
     """A source that is a T3 thread. Each blocked prompt is a turn to T3"""
-    now = Look(source)
+    now, end = Look(source), time.monotonic() + t3_frozen.SETTLING
+    while not now.stopped and time.monotonic() < end:
+        time.sleep(0.3)  # it may be one just being blocked
+        now = Look(source)
     why = 'source activity after transfer'
     check(now.stopped, why)
     if now.stamp == seen:
         return
-    check(now.provider == 'claude', f'{why}: of a Codex in T3 nothing tells if it was only blocked')
     try:
+        if now.provider == 'codex':
+            with asking() as t3:
+                return t3_frozen.blocked_turns(t3, now, seen, since)
         blocks = only_blocked(source, since)
-    except (ValueError, OSError) as error:
+    except (T3Error, ValueError, OSError) as error:
         raise ValueError(f'{why}: {error}') from None
     turns = int(now.stamp.split()[1]) - int(seen.split()[1])
     check(turns <= blocks, f'{why}: {turns} turns, {blocks} of them blocked')
@@ -490,7 +509,9 @@ def undo(t3, e, why):
             kill_pane(pane)
     except T3Error as error:
         left = f'the new thread could not be archived ({error}): close it'
-    if senders:
+    if t3_frozen.give_back(t3, e):
+        left += '. What came meanwhile is given to it now'
+    elif senders:
         left += f". It never read what came meanwhile from {', '.join(senders)}: have it sent again"
     failed(e['source'], source, f'{why}, {left}')
     tell(f'{source} was not handed over', f'{why}, {left}. {source} still has the work')
@@ -500,7 +521,8 @@ def undo(t3, e, why):
 def watch(token):
     # `accept` starts a second, which takes over should the first have been killed
     with only(token, wait=True):
-        e, begun, since = entry_of(token), time.monotonic(), None
+        e = launch_over(token)
+        begun, since = time.monotonic(), None
         while e and e['state'] == 'pending':
             try:
                 with asking() as t3:
@@ -513,10 +535,12 @@ def watch(token):
                             since = (since or time.monotonic()) if settled(t) else None
                             if since and time.monotonic() - since >= WAKES_IN and \
                                     undo(t3, e, 'it stopped without accepting' + last_words(t)):
-                                return
+                                e = None
+                                break
                             if not t.runs and time.monotonic() - begun > UNSEEN and \
                                     undo(t3, e, 'T3 never started it'):
-                                return
+                                e = None
+                                break
                             t3.news.wait(2)
                         e = entry_of(token)
             except (T3Error, OSError, KeyError):
@@ -529,6 +553,74 @@ def watch(token):
             with lock('transfer'):
                 store(dict(e, done=int(time.time()), newname=e['newname'] or (
                     '' if e['stays'] else e['names'][e['source']])))
+        if e and e['state'] == 'accepted':
+            return t3_frozen.forward(e, asking, tell)
+        return returned(token)
+
+
+def returned(token):
+    """Its source has the work again. False if it was not given all it was sent while frozen"""
+    e = load(ROOT/'cancelled'/token)
+    if not e or entry_of(token) or not kept(e['source'], frozen_at(e, e['source'])):
+        return True
+    for _ in range(10):
+        try:
+            with asking() as t3:
+                return t3_frozen.give_back(t3, e)
+        except (T3Error, OSError):
+            time.sleep(5)
+    return False
+
+
+def launch_over(token):
+    """The reservation once its launch has ended, however it did"""
+    while e := entry_of(token):
+        if e['state'] == 'dispatching':
+            # Its launch has the lock to its end. A pid is another's after a reboot
+            with lock('transfer'):
+                e = entry_of(token)
+            if not e:
+                return None
+        if e['state'] not in ('dispatching', 'uncertain'):
+            return e
+        try:
+            now = t3_frozen.resolve(e, asking, lambda thread: next(
+                (str(r['pane']) for r in links() if r['thread'] == thread), '-'))
+        except (T3Error, OSError):
+            time.sleep(5)
+            continue
+        if not now:
+            return None
+        name = e['names'][e['source']]
+        with lock('transfer'):
+            if entry_of(token) != e:
+                continue
+            if now['state'] == 'pending':
+                store(now)
+                continue
+            release(e)
+        why = 'its launch was cut short and no new thread has the brief'
+        with contextlib.suppress(T3Error, OSError), asking() as t3:
+            t3_frozen.give_back(t3, e)
+        if n := len(kept(e['source'], frozen_at(e, e['source']))):
+            why += f', and {n} sent to it meanwhile could not be given to it: have them sent again'
+        failed(e['source'], name, why)
+        tell(f'{name} was not handed over', f'{why}. {name} still has the work')
+
+
+def late(token):
+    """A prompt was blocked: whoever sees to the handover may be gone or about to go"""
+    while True:
+        with only('late-' + token) as mine:
+            if not mine or not watch(token):
+                return
+        # One blocked meanwhile found this one here and left it to it
+        e = entry_of(token)
+        if e and e['state'] != 'accepted':
+            return
+        e = e or load(ROOT/'cancelled'/token)
+        if not e or not kept(e['source'], frozen_at(e, e['source'])):
+            return
 
 
 def kill_pane(pane):
@@ -599,6 +691,7 @@ def close_thread(t3, e, sid):
     """Archived, which T3 can undo, under a name that leaves the old one free"""
     thread, name = e['threads'][sid], e['names'][sid]
     if thread not in t3.shell.threads:
+        carry(t3, e, sid)  # cut short after the archive, maybe
         return True
     taken = names()
     old = next(n for n in (name + '-old', *(f'{name}-old{i}' for i in range(2, 99)))
@@ -609,7 +702,16 @@ def close_thread(t3, e, sid):
     for pane in shown:
         make_way(pane, e['pane'])
         kill_pane(pane)
+    carry(t3, e, sid)
     return True
+
+
+def carry(t3, e, sid):
+    try:
+        t3_left.leave_words(t3, e['threads'][sid], e['thread'])
+    except (T3Error, OSError, ValueError) as error:
+        tell(f"{e['names'][sid]} works on in T3", 'What was typed in the old thread and not sent '
+             f'is still there, in the archive: {error}')
 
 
 def finish(e):
@@ -628,6 +730,7 @@ def finish(e):
     else:
         named_now = True
     while time.time() < end and not (closed and named_now and took):
+        t3_frozen.forward(e, asking, lambda *_: None)
         try:
             if not closed and not (e['keep'] and time.time() - max(
                     e['accepted'], last_typed(sid)) < KEEP_IDLE):
@@ -684,4 +787,4 @@ def main(args):
 
 if __name__ == '__main__':
     os.umask(0o077)
-    {'run': queued, 'watch': watch}[sys.argv[1]](sys.argv[2])
+    {'run': queued, 'watch': watch, 'late': late}[sys.argv[1]](sys.argv[2])

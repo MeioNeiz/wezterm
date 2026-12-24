@@ -821,8 +821,32 @@ class Bang(Case):
         first = int(beat.read_text() or 0)
         self.assertTrue(wait_until(lambda: u.pump(.02) or int(beat.read_text() or 0) > first + 5, 5))
         u.send('more\r')
-        u.until('● Echo: ', 15)
         self.assertTrue(wait_until(lambda: u.pump(.02) or len(t.runs) == 2 and not t.active(), 15))
+        self.assertTrue(self.server.prompts(t.sid())[-1].endswith('</bash-exit-code>\n\nmore'))
+        self.assertEqual(u.screen.unknown, [])
+
+    def test_typed_all_through_a_restart(self):
+        t = self.server.start('hello', 'Typed on')
+        u = self.ui(t.id, size=(30, 100))
+        u.until('Echo: hello')
+        u.send('/restart\r')
+        words = 'every one of these words is typed while a new window comes up in the old place'
+        for c in words:
+            u.send(c)
+            u.pump(.05)
+        u.send('\r')
+        self.assertTrue(wait_until(lambda: u.pump(.02) or len(t.runs) == 2 and not t.active(), 15))
+        self.assertEqual(self.server.prompts(t.sid())[-1], words)
+        u.until('● Echo: every one')
+        self.assertEqual(u.screen.unknown, [])
+
+    def test_typed_before_the_thread_is_found(self):
+        t = self.server.start('hello', 'Early')
+        u = self.ui(t.id, size=(30, 100))
+        u.until(lambda s: 'connecting' in s or 'Looking for' in s)
+        u.send('early words\r')
+        self.assertTrue(wait_until(lambda: u.pump(.02) or len(t.runs) == 2 and not t.active(), 15))
+        self.assertEqual(self.server.prompts(t.sid())[-1], 'early words')
         self.assertEqual(u.screen.unknown, [])
 
     def test_beside_a_turn_and_through_esc_and_a_closed_window(self):

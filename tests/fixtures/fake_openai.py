@@ -1,6 +1,7 @@
 """A stand-in for the Responses API, for a real Codex in a T3 under test: no network, no model.
 `run COMMAND` calls the shell once and says what came back, `js CODE` any tool, `patch` changes
-notes.txt and adds new.txt, `slow` answers for ten seconds, `call [[NAMESPACE.TOOL, INPUT], ...]`
+notes.txt and adds new.txt, `slow` answers for ten seconds, `hold
+FILE` until that is in $HOME, `call [[NAMESPACE.TOOL, INPUT], ...]`
 uses these directly, one after the other, as Codex's own agents need, anything else is an echo.
 Requests go to $HOME/fake-openai.log."""
 import json
@@ -34,6 +35,13 @@ def task_of(item):
     """What an agent of Codex's own was given by the one it works for"""
     return ''.join(c.get('encrypted_content') or '' for c in item.get('content') or []
                    if isinstance(c, dict))
+
+
+def hold(name):
+    """Until the test lets it go"""
+    end = time.time() + 60
+    while not (LOG.parent/name).exists() and time.time() < end:
+        time.sleep(0.05)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -84,11 +92,16 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
         event('response.created', response={'id': rid})
         words = said.split('] ', 1)[-1] if said.startswith('[from ') else said
+        if said.startswith('[T3 Code'):  # a task of delegate_task, wrapped
+            held = re.search(r'hold [\w-]+', said)
+            words = held[0] if held else words
         accept = re.search(r'run (cc-codex accept [0-9a-f-]{36})', words)
         brief = re.search(r'handover brief at (\S+)\. ', words)
         if accept and brief:
-            words = 'slow' if 'leave it unaccepted' in Path(brief[1]).read_text() else \
-                'run $HOME/.claude/bin/' + accept[1]
+            told = Path(brief[1]).read_text()
+            words = 'slow' if 'leave it unaccepted' in told else 'run $HOME/.claude/bin/' + accept[1]
+            if after := re.search(r'accept after ([\w-]+)', told):
+                hold(after[1])
         code = None
         if words.startswith('run '):
             call = json.dumps({'cmd': words[4:], 'yield_time_ms': 30000})
@@ -109,10 +122,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             if words.startswith('slow'):
                 time.sleep(10)
-            if words.startswith('hold '):  # until the test lets it go
-                end = time.time() + 60
-                while not (LOG.parent/words.split()[1]).exists() and time.time() < end:
-                    time.sleep(0.05)
+            if words.startswith('hold '):
+                hold(words.split()[1])
             got = items[-1].get('output') if done else ''
             got = got if isinstance(got, str) else '\n'.join(c.get('text', '') for c in got)
             reply = 'Got: ' + got if done else 'Echo: ' + said

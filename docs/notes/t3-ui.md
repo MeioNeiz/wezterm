@@ -142,6 +142,20 @@ They work in both of vim's modes, so an esc and a p read together open the list 
 - Another model always loses the cache, so alt-p only opens the list
 - They took shift-up and shift-down from scrolling by a line
 
+## A Codex thread that hands over (24 Dec, real Codex on a fake model)
+
+- **T3 runs all its Codex threads in one process**, so their hooks have no T3CODE_THREAD_ID. The
+  hook knows a frozen one by the reservation. Until then nothing but our own tools refused it
+- A blocked prompt is a completed turn with nothing in it, in T3 without a word why. The hook keeps
+  its text, not its pictures. Not taken for work only if T3 shows such a turn and the hook has it
+- That text goes to the successor, also what comes after it accepted, or back to the source if
+  nobody does. Never to a session past an hour: a toast says where it is
+- T3 calls the parent of a delegate_task agent idle. The handover waits for it, as for a held queue,
+  and `cc-codex status` says so
+- A launch or watcher that was killed is taken up by the next prompt to the source, or by
+  `cc-codex status`
+- What was typed in the old window and not sent: up brings it back in the new one's
+
 ## Names
 
 - `/clear`, `/resume`, `/diff`, `/status` and `/tasks` are the window's only alone in the box and

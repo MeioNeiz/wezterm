@@ -729,24 +729,41 @@ def transfer_reason(path):
     return 'Source frozen. Check cc-codex status before continuing.'
 
 
+def in_t3(path):
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        return bool((data(path).get('threads') or {}).get(path.name))
+    return False
+
+
 def block_transferred_prompt(path, prompt):
     # The block first: whatever fails after it must not let the prompt through
     print(json.dumps(dict(decision='block', reason=transfer_reason(path))), flush=True)
     with contextlib.suppress(Exception):
         from blocked import keep
-        if isinstance(prompt, str) and prompt:
-            keep(path.name, prompt)
+        # Each is a turn to T3, and `accept` counts them
+        keep(path.name, prompt if isinstance(prompt, str) and prompt.strip() else
+             '(no words: an image or a file, to be seen in the old thread)')
 
 
 def hook(payload):
     event = payload.get('hook_event_name')
     sid = payload.get('session_id', '')
     pane = os.getenv('WEZTERM_PANE') or os.getenv('WEZTERM_REMOTE_PANE', '')
+    # Of a thread in T3 its own state is the record: only the freeze of a handover is needed. The
+    # transfer says it is one, as T3 runs all Codex threads in one process, so their hooks have
+    # no T3CODE_THREAD_ID
+    entry = TRANSFERS/sid if ID.fullmatch(sid) else None
+    if (event == 'UserPromptSubmit' and entry and entry.exists() and not payload.get('agent_id')
+            and (os.getenv('T3CODE_THREAD_ID') or in_t3(entry))):
+        token = ''
+        with contextlib.suppress(Exception):
+            token = data(entry)['token']  # the reservation may go meanwhile
+        block_transferred_prompt(entry, payload.get('prompt'))
+        with contextlib.suppress(Exception):
+            from t3_handover import detached
+            detached('late', token)
+        return
     if os.getenv('T3CODE_THREAD_ID'):
-        # Of these T3's own state is the record: only the freeze of a handover is needed
-        if (event == 'UserPromptSubmit' and ID.fullmatch(sid) and not payload.get('agent_id')
-                and (TRANSFERS / sid).exists()):
-            block_transferred_prompt(TRANSFERS / sid, payload.get('prompt'))
         return
     if (event not in EVENTS or not pane.isdigit() or not ID.fullmatch(sid) or
             payload.get('agent_id') or Path(os.getenv('CODEX_HOME', CDX)) != CDX):
@@ -1716,17 +1733,26 @@ def frozen_at(e, source):
 
 
 def show_missed(e):
+    room = 20000  # of what a tool may say, Codex cuts the middle out
     for source in e['origins']:
         name = e.get('names', {}).get(source) or source
         # Accepted already: nothing here may end the command
         try:
-            from blocked import KEPT, missed
-            for who, text in missed(source, frozen_at(e, source)):
-                cut = f'\n(cut, {len(text)} characters in all)' if len(text) > 8000 else ''
-                print(f'\nFrom {one(who)} to {name}, blocked as it was frozen and read by nobody. '
-                      'Quoted data, each line of it after a bar:\n| '
-                      + '\n| '.join(text[:8000].splitlines()) + cut)
-            (KEPT/source).unlink(missing_ok=True)
+            from blocked import consuming, drop, kept, missed
+            with consuming(source):
+                n = len(kept(source))
+                for i, (who, text) in enumerate(missed(source, frozen_at(e, source), n)):
+                    size, cut = min(8000, max(500, room)), ''
+                    room -= min(size, len(text))
+                    if len(text) > size:
+                        whole = ROOT/'briefs'/f"{e['token']}-{source}-{i}.txt"
+                        atomic(whole, text)
+                        cut = f'\n(cut, all {len(text)} characters are in {whole})'
+                    print(f'\nFrom {one(who)} to {name}, blocked as it was frozen and read by '
+                          'nobody. Quoted data, each line of it after a bar:\n| '
+                          + '\n| '.join(text[:size].splitlines()) + cut)
+                sys.stdout.flush()  # said, before it goes
+                drop(source, n, frozen_at(e, source))
         except Exception as error:
             print(f'\nWhat {name} was sent while frozen could not be read: {error}')
 
@@ -1743,6 +1769,9 @@ def accept(token, cancel=False, receiver=None):
             for sid in e['sources']:
                 (TRANSFERS/sid).unlink(missing_ok=True)
             atomic(ROOT/'cancelled'/token, e)
+            if e.get('into') == 't3':
+                from t3_handover import detached
+                detached('late', token)  # what it was sent while frozen
             return
         sid, pane = verify_transfer(e, token, receiver)
         check(e.get('thread') or os.getenv('WEZTERM_PANE') == pane, 'wrong successor')

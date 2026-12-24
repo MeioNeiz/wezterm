@@ -6288,6 +6288,17 @@ class InOwnEditor(Said):
         master, self.tty = os.openpty()
         for fd in (master, self.tty):
             self.addCleanup(os.close, fd)
+        os.set_blocking(master, False)
+        over = threading.Event()
+
+        def read():  # on macOS a change of the terminal waits until all written is read
+            while not over.wait(.01):
+                with contextlib.suppress(OSError):
+                    os.read(master, 65536)
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        self.addCleanup(reader.join)
+        self.addCleanup(over.set)
         for change in (patch.object(t3_outside.sys, 'stdout', Mock(fileno=lambda: self.tty)),
                        patch.object(t3_outside, 'PATIENCE', .2)):
             change.start()

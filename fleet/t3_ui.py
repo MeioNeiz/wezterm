@@ -33,6 +33,7 @@ from t3_setup import ACCESS, COMMANDS, SURE, Setup, effort, is_command  # noqa: 
 from t3_dial import Dial  # noqa: E402
 from t3_far import Far  # noqa: E402
 from t3_find import NO_ANSWER, Find  # noqa: E402
+from t3_left import Inherits  # noqa: E402
 from t3_lists import Lists  # noqa: E402
 from t3_outside import CAPTURE, ENTER, LEAVE, RELEASE, Outside  # noqa: E402
 from t3_rewind import Rewind  # noqa: E402
@@ -273,7 +274,7 @@ ID = re.compile(rf'(\s*)[\'"`]?\b((?:[\w-]+:)*{UUID}(?::[\w-]+)*)[\'"`]?')
 
 
 class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images, Subagents,
-          Usage, Suggest, Outside, Dial):
+          Usage, Suggest, Outside, Dial, Inherits):
     def __init__(self, client, want=None, mail=None):
         self.client, self.want, self.mail = client, want, mail
         self.events = queue.SimpleQueue()
@@ -338,6 +339,7 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
         self.behind = {}  # typed while it asked something: they go with the next message
         self.left = set()  # those of them T3 did not move up: they wait for the next turn
         self.early = None  # an enter given before the thread was here: its text, whether to queue it
+        self.first_keys = []  # keys from before the thread was found, for its box
         self.recall = self.recalled = self.taken = None
         self.taking = None  # queued messages on their way back into the box
         self.ask_again = None  # what to do once T3 is there, as its answer about them was lost
@@ -770,6 +772,10 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
                     self.picker, self.missed = True, self.want
                     self.say(str(error), 30)
                 self.want = None
+            early, self.first_keys = self.first_keys, []
+            if self.thread:  # not in the list: an enter would open any of them
+                for kind, value in early:
+                    self.key(kind, value)
         elif self.thread and name == self.stream(self.thread):
             t, before = self.thread, len(self.thread.turnItems)
             t.apply(value)
@@ -2008,6 +2014,17 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
 
     # keys
 
+    def too_early(self, kind, value):
+        """Typed while the thread is still looked for: its own box comes with its draft"""
+        if self.thread or self.starting or self.shell.loaded or self.picker or self.panel or \
+                self.help or kind == 'wheel' or value == 'c-d':
+            return False
+        if (kind, value) == ('key', 'c-c'):
+            had, self.first_keys = self.first_keys, []
+            return bool(had)
+        self.first_keys.append((kind, value))
+        return True
+
     def key(self, kind, value):
         self.dirty, self.touched = True, time.monotonic()
         if kind not in ('wheel', 'press', 'drag', 'release'):
@@ -2018,6 +2035,8 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
             self.last_key = self.touched
         if kind in ('press', 'drag', 'release'):
             self.pointer(kind, *value)
+            return
+        if self.too_early(kind, value):
             return
         if self.sel and kind == 'wheel':
             self.sel['scrolled'] = True
@@ -3489,6 +3508,8 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
             self.mind_dial()
             self.changed()
             self.update(now)
+            if self.restarting:
+                break  # the rest is for the new one: half a paste or a message would be lost
             if self.pane_link:
                 self.show_pane()
             self.attend(now, bool(select.select([fd], [], [], 0)[0] or self.keys.buffer))
@@ -3507,6 +3528,7 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
                 painted = now
             if now - saved > 0.5:
                 self.take_drafts()
+                self.take_left()
                 self.save(background=True)
                 self.save_words(background=True)
                 if self.thread:
@@ -3561,9 +3583,21 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
                     self.dirty = True
 
 
+def between(mode, on):
+    """The terminal while one version follows the other: what is typed is not echoed over the
+    picture, and an enter stays one. `on` False is the way back"""
+    mode = list(mode)
+    for at, bits in ((0, termios.ICRNL), (3, termios.ECHO | termios.ICANON | termios.IEXTEN)):
+        mode[at] = mode[at] & ~bits if on else mode[at] | bits
+    return mode
+
+
 def run(app, typed=False):
     fd = sys.stdin.fileno()
-    before = app.terminal = termios.tcgetattr(fd)
+    before = termios.tcgetattr(fd)
+    if app.new_here:
+        before = between(before, False)
+    app.terminal = before
     failed = None
 
     def stop(*_):
@@ -3601,10 +3635,18 @@ def run(app, typed=False):
                 # The last picture stays while the new version starts
                 if not app.restarting:
                     os.write(sys.stdout.fileno(), LEAVE.encode())
-                termios.tcsetattr(fd, termios.TCSADRAIN, before)
+                termios.tcsetattr(fd, termios.TCSADRAIN,
+                                  between(before, True) if app.restarting else before)
             except (OSError, termios.error):
                 pass
     return failed
+
+
+def give_back():
+    """The terminal, when no new version follows after all"""
+    fd = sys.stdin.fileno()
+    os.write(sys.stdout.fileno(), LEAVE.encode())
+    termios.tcsetattr(fd, termios.TCSADRAIN, between(termios.tcgetattr(fd), False))
 
 
 def main():
@@ -3646,6 +3688,8 @@ def main():
                 sys.exit(t3_new.NATIVE)
     except (T3Error, KeyboardInterrupt) as error:
         link.close()
+        if os.environ.get(SAID):
+            give_back()
         if args.new and str(error):
             print(f'native, not T3: {error}', file=sys.stderr)
             sys.exit(3)
@@ -3661,7 +3705,7 @@ def main():
         try:
             app.replace(args.base)
         except OSError as error:
-            os.write(sys.stdout.fileno(), LEAVE.encode())
+            give_back()
             failed = f'cc-t3-ui: could not restart: {error}'
     link.close()
     # What was already on its way gets a moment, else it is found again next time

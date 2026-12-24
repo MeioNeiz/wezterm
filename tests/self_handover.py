@@ -302,7 +302,7 @@ class SelfHandover(unittest.TestCase):
 
     def test_t3_source_counts_blocked_turns(self):
         code = """if 1:
-            import sys; sys.path.insert(0, sys.argv[1])
+            import contextlib, sys; sys.path.insert(0, sys.argv[1])
             import t3_handover as h
             class Look:
                 stopped = True
@@ -311,13 +311,16 @@ class SelfHandover(unittest.TestCase):
                 if sys.argv[4] == '0': raise ValueError('not a blocked message')
                 return int(sys.argv[4])
             h.Look, h.only_blocked = Look, blocks
+            h.asking, h.t3_frozen.SETTLING = contextlib.nullcontext, 0
+            h.t3_frozen.blocked_turns = lambda t3, now, seen, since: blocks(now, since)
             h.unchanged('x', 't3 4 completed', 0)"""
         for provider, stamp, blocks, why in [
                 ('claude', 't3 4 completed', 0, ''), ('codex', 't3 4 completed', 0, ''),
                 ('claude', 't3 5 completed', 1, ''), ('claude', 't3 6 failed', 2, ''),
                 ('claude', 't3 6 completed', 1, '2 turns, 1 of them blocked'),
                 ('claude', 't3 5 completed', 0, 'not a blocked message'),
-                ('codex', 't3 5 completed', 1, 'of a Codex in T3')]:
+                ('codex', 't3 5 completed', 1, ''),
+                ('codex', 't3 5 completed', 0, 'source activity after transfer: not a blocked message')]:
             with self.subTest(provider=provider, stamp=stamp, blocks=blocks):
                 r = subprocess.run(['python3', '-B', '-c', code, REPO/'fleet', provider, stamp, str(blocks)],
                                    env=self.f.env, text=True, capture_output=True)

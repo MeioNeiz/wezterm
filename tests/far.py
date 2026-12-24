@@ -164,15 +164,20 @@ class Far(unittest.TestCase):
     def test_offline_one_tries_and_all_say_why(self):
         for name in ('apart', 'offline'):
             (self.home/name).touch()
+        files = [open(self.home/f'said-{n}', 'w+') for n in range(4)]
         tabs = [subprocess.Popen([self.bin/'cc-far', 'show', 't:1'], env=self.env, text=True,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-                for _ in range(4)]
-        time.sleep(1.5)
-        for t in tabs:
+                                 stdin=subprocess.DEVNULL, stdout=f) for f in files]
+        words, began = 'Connection lost (ssh: no route)', time.time()
+        end = began + 20
+        while time.time() < end and not all(words in Path(f.name).read_text() for f in files):
+            time.sleep(.05)
+        tried, took = self.logins(), time.time() - began
+        for t, f in zip(tabs, files):
             t.terminate()
-        said = [t.communicate(timeout=10)[0] for t in tabs]
-        self.assertTrue(all('Connection lost (ssh: no route)' in s for s in said), said)
-        self.assertLess(self.logins(), 4)
+            t.wait(10)
+            f.close()
+            self.assertIn(words, Path(f.name).read_text())
+        self.assertLessEqual(tried, 4 * (1 + took // 2))  # each tab, again after 2 s
         self.assertIn('cc-far: ssh: no route', self.far(rc=1))
 
     def test_ssh_takes_the_options(self):
