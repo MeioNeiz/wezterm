@@ -907,7 +907,13 @@ def said(text, limit, expanded, colour=''):
 
 def heard_block(item, limit, expanded, hue, more=''):
     """No ❯ and no box, which are Jacob's. Copied, it is the text as it came"""
-    who, end, text, note, before = talk.heard(clean(item.get('text'), raw=True))
+    *parts, last = talk.parts(clean(item.get('text'), raw=True), item.get('messageId'))
+    return [row for part in parts for row in (*heard_part(item, part, limit, expanded, hue), '')] + \
+        heard_part(item, last, limit, expanded, hue, more)
+
+
+def heard_part(item, text, limit, expanded, hue, more=''):
+    who, end, text, note, before = talk.heard(text)
     if who:
         head = agent_name(who, hue(who), before + '[from ')
     else:
@@ -924,8 +930,14 @@ def heard_block(item, limit, expanded, hue, more=''):
     return [clip(f'{aside(f"{MAUVE}←{RESET} ")}{head}', limit)] + rows
 
 
-def heard_line(message, word, limit, hue, sender=""):
-    who, end, text, *_ = talk.heard(clean(message.get('text'), raw=True))
+def heard_lines(message, word, limit, hue, sender=''):
+    """A line for each agent with words in it"""
+    return [heard_line(message, part, word, limit, hue, sender) for part in talk.parts(
+        clean(message.get('text'), raw=True), message.get('id'))]
+
+
+def heard_line(message, text, word, limit, hue, sender):
+    who, end, text, *_ = talk.heard(text)
     sender = sender or ('T3' if message.get('createdBy') == 'system' else 'an agent')
     head = agent_name(who, hue(who)) if who else f'{BOLD}{sender}{RESET}'
     label = f'{aside(f"{MAUVE}←{RESET} ")}{head}{DIM}{" " * bool(end)}{end} · {word}{RESET}'

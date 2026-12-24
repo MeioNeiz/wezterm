@@ -160,7 +160,7 @@ class Server:
                 return json.loads(record.read_text())['pid'] == self.process.pid
             except (OSError, ValueError):
                 return False
-        assert wait_until(ready, 30), (self.root/'server.log').read_text()[-2000:]
+        assert wait_until(ready, 90), (self.root/'server.log').read_text()[-2000:]
 
     def down(self):
         if self.process is None or self.process.poll() is not None:

@@ -1276,6 +1276,33 @@ of lines of each file. Tell me when both are checked."""
         self.assertEqual(self.body(self.show(app, self.heard('Look', createdBy='system'))),
                          ['← T3', '  Look'])
 
+    JOINED = '[from anna-w1] finished: All good.\n\nTwo files.\n\n[from ben] Is it live?\n\n' \
+        '[from ben] And [from anna] too'
+
+    def test_each_part_of_a_joined_message_has_its_sender(self):
+        app = self.app()
+        want = ['← @anna-w1 finished', '  All good.', '  Two files.', '← @ben', '  Is it live?',
+                '← @ben', '  And [from anna] too']
+        for mid in ('wz-1', 'done-1'):
+            item = self.heard(self.JOINED, messageId=mid)
+            self.assertEqual(self.body(self.show(app, item)), want)
+            for copy, rows, w in self.both(item, expanded=True):
+                self.assertEqual(self.everything(copy), self.JOINED)
+        # Nothing is joined to one with another id, so what it quotes is its own
+        rows = self.body(self.show(app, self.heard(self.JOINED, messageId='one-1')))
+        self.assertEqual([r for r in rows if '←' in r], ['← @anna-w1 finished'])
+
+    def test_each_part_of_a_joined_message_that_waits(self):
+        app = self.app()
+        app.thread.runs['q'] = dict(id='q', ordinal=99, status='queued', queuePosition=0,
+                                    userMessageId='wz-1')
+        app.thread.messages['wz-1'] = dict(id='wz-1', text=self.JOINED, createdBy='agent')
+        for app.expanded in (False, True):
+            app.thread.timeline = None
+            rows = [r for r in self.plain(app, 40, 100) if '←' in r]
+            for row, sender in zip(rows[-3:], ('@anna-w1 finished', '@ben', '@ben')):
+                self.assertTrue(row.startswith(f'← {sender} · queued'), row)
+
     def test_jacobs_own_stay_as_they_are(self):
         app = self.app()
         for text in ('hello [from anna] there', '[from anna]no space', '[fromage] x',

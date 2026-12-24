@@ -5,6 +5,10 @@ import re
 from pathlib import Path
 
 FROM = re.compile(r'\[from ([^\]\n]{1,80})\] ')
+# Ids of messages that say something and are nobody's receipt. While one waits, the next goes
+# in it after an empty line (t3_spawn.add)
+PLAIN = ('wz-', 'done-')
+NEXT = re.compile(r'\n\n(?=' + FROM.pattern + ')')
 # As t3_spawn and codex_fleet write a turn's end
 ENDED = re.compile(r'(finished with a question|finished|stopped on an error|interrupted|cancelled)'
                    r'(?:: |$)')
@@ -19,6 +23,14 @@ PART = re.compile(HERE + r"|'(?P<single>[^']*)'"
 LOST = re.compile(r'no receipt from .*|.* has not been given it.*')
 GAP = re.compile(r'(?:[ \t]|\\\n)+')
 SHELL = re.compile(r'(?:(?:/usr(?:/local)?|/opt/homebrew)?/bin/)?(?:zsh|bash|sh) -l?c ')
+
+
+def parts(text, mid):
+    """What each agent said in the message with this id"""
+    if not str(mid).startswith(PLAIN):
+        return [text]
+    starts = [0, *(m.end() for m in NEXT.finditer(text)), len(text) + 2]
+    return [text[a:b - 2] for a, b in zip(starts, starts[1:])]
 
 
 def heard(text):

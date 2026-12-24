@@ -33,7 +33,7 @@ from t3_vim import editor  # noqa: E402
 from t3_view import (  # noqa: E402
     ANSI, BLUE, BOLD, DIM, FAINT, GREEN, JOIN, SKIP, MAUVE, PEACH, RED, RESET, RULE, Shell, TEAL,
     TEXT, Thread, USER_BG, YELLOW, age, aside, clean, clip, cut, draw, epoch, fit, flow,
-    fold, from_agent, heard_line, message_out, result_tells, shell_state, spell, tabs, trim, user_block,
+    fold, from_agent, heard_lines, message_out, result_tells, shell_state, spell, tabs, trim, user_block,
     width, wrap)
 
 # 1002: drags too, for t3_select
@@ -2088,6 +2088,7 @@ class App(Setup, Select, Lists, Reading, Update):
             m = t.messages.get(run['userMessageId'], {})
             if from_agent(m):
                 queued.append(dict(m, type='user_message', id='queued:' + run['id'],
+                                   messageId=run['userMessageId'],
                                    queueSender=self.queued_sender(m),
                                    queueLabel='held' if run.get('queueHeld') else 'queued'))
         return items + queued if queued else items
@@ -2492,7 +2493,7 @@ class App(Setup, Select, Lists, Reading, Update):
         for run in t.queued():
             m = t.messages.get(run['userMessageId']) or {}
             word = 'held' if run.get('queueHeld') else 'queued'
-            blocks.append([heard_line(m, word, w, self.hue, self.queued_sender(m))]
+            blocks.append(heard_lines(m, word, w, self.hue, self.queued_sender(m))
                           if from_agent(m) else user_block(m.get('text'), w, DIM, DIM))
         for m in self.sending:
             blocks.append(user_block(m['text'], w, DIM, DIM) + [

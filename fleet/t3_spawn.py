@@ -22,6 +22,7 @@ from pathlib import Path
 import t3_safety
 from t3_client import Client, T3Error, Uncertain, Unsent, new_id, wait_until
 from t3_setup import ACCESS, EFFORTS, effort_option
+from t3_talk import PLAIN
 from t3_view import ACTIVE, Shell, Thread, clean, fold
 
 # How each answer to cc-spawn begins. NO: nothing runs, a native agent is safe. MAYBE: it is not
@@ -29,7 +30,6 @@ YES, NO, HELD, MAYBE = 0, 3, 4, 5
 PATIENCE = 20
 KEPT = 7 * 86400
 TRIES, AGAIN = 5, 60
-PLAIN = ('wz-', 'done-')  # ids of messages that say something and are nobody's receipt
 LONGEST = 20000
 HELD_FOR = 5  # s a job waits behind a stopped turn before it counts as held
 US = '\x1f'
