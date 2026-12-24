@@ -1,4 +1,6 @@
 """The T3 UI's parts without a server: python3 -B tests/t3_ui_unit.py"""
+import collections
+import contextlib
 import json
 import os
 import queue
@@ -19,6 +21,7 @@ import t3_client  # noqa: E402
 import t3_images  # noqa: E402
 import t3_input  # noqa: E402
 import t3_link  # noqa: E402
+import t3_rewind  # noqa: E402
 import t3_safety  # noqa: E402
 import t3_setup  # noqa: E402
 import t3_ui  # noqa: E402
@@ -3883,7 +3886,7 @@ class Listing(Sample):
     def test_commands_ours_and_theirs(self):
         app = self.listing()
         self.assertEqual(self.names(app, '/')[:3], ['/new', '/model', '/effort'])
-        for word, want in (('d', ['/detach', '/deploy', '/id', '/mode', '/model']), ('comp', ['/compact']),
+        for word, want in (('d', ['/detach', '/deploy', '/id', '/mode', '/model', '/rewind']), ('comp', ['/compact']),
                            ('mod', ['/model', '/mode']), ('mode', ['/mode', '/model']),
                            ('hidden', []), ('off', []), ('usage', []), ('home/jmu', [])):
             app.editor.set('')
@@ -4795,6 +4798,579 @@ class SecondThoughts(Sample):
         self.plain(app)
         self.assertEqual(app.cursor[1], 6)
         self.assertIn(SOURCE % 1, app.editor.shown(0, 4))
+
+
+class Rewinding(Pointer):
+    """A talk of three turns, the second with a message from another agent in it"""
+    TEXTS = 'first', 'second', 'third'
+
+    def talk(self, **thread):
+        app = self.app()
+        app.demo = False
+        app.client.data = collections.defaultdict(lambda: dict(thread={}), app.client.data)
+        t, app.told = app.thread, []
+        t.thread.update(thread)
+        t.runs, t.turnItems, t.checkpoints = {}, {}, {'c0': dict(
+            id='c0', scopeId='s', status='ready', ordinalWithinScope=0, appRunOrdinal=None)}
+        for text in self.TEXTS:
+            self.turn(app, text)
+        self.item(app, 'run2', 'user_message', '[from ben] by the way', messageId='mail')
+        app.client.projection = lambda tid: self.projection(app)
+        app.client.command = lambda kind, cid=None, **k: app.told.append((kind, k)) or \
+            self.t3_does(app, kind, cid, **k)
+        app.free_name = lambda title: title + ' 2'
+        return app
+
+    def item(self, app, run, kind, text, **more):
+        n = len(app.thread.turnItems)
+        app.thread.turnItems[f'i{n}'] = dict(id=f'i{n}', ordinal=n, type=kind, text=text,
+                                             runId=run, status='completed', **more)
+        app.thread.timeline = None
+
+    def turn(self, app, text, status='completed', ago=9):
+        t, n = app.thread, len(app.thread.runs) + 1
+        at = (datetime.now(timezone.utc) - timedelta(minutes=ago)).isoformat()
+        t.runs[f'run{n}'] = dict(id=f'run{n}', ordinal=n, status=status, userMessageId='m' + text,
+                                 requestedAt=at, startedAt=at, completedAt=at,
+                                 providerThreadId='p')
+        self.item(app, f'run{n}', 'user_message', text, messageId='m' + text)
+        self.item(app, f'run{n}', 'assistant_message', f'To {text}')
+        t.checkpoints[f'c{n}'] = dict(id=f'c{n}', scopeId='s', status='ready', appRunOrdinal=n,
+                                      ordinalWithinScope=n)
+
+    def projection(self, app):
+        t = self.was = getattr(self, 'was', None) if app.thread is None else app.thread
+        return dict(kind='snapshot', snapshotSequence=1, projection=dict(
+            thread=t.thread, runs=list(t.runs.values()), turnItems=list(t.turnItems.values()),
+            runtimeRequests=list(t.runtimeRequests.values()),
+            providerThreads=list(t.providerThreads.values())))
+
+    def t3_does(self, app, kind, cid, **k):
+        if kind == 'checkpoint.rollback':
+            last = int(k['checkpointId'][1:])
+            for r in app.thread.runs.values():
+                if r['ordinal'] > last:
+                    app.thread.runs[r['id']] = dict(r, status='rolled_back')
+
+    def esc(self, app, *gaps):
+        """Presses so many s apart, and what a moment without a key brings"""
+        for gap in gaps:
+            self.clock += gap
+            app.key('key', 'esc')
+        self.clock += .2
+        app.mind_back(self.clock)
+        return bool(app.rewind)
+
+    def setUp(self):
+        self.clock = 1000.0
+        for name in ('t3_rewind', 't3_ui'):
+            fake = Mock(wraps=time, monotonic=lambda: self.clock)
+            change = patch.object(sys.modules[name], 'time', fake)
+            change.start()
+            self.addCleanup(change.stop)
+        change = patch.object(t3_rewind, 'naming', contextlib.nullcontext)
+        change.start()
+        self.addCleanup(change.stop)
+
+    def asked(self, app):
+        """The jobs of this, not those of the look of the window"""
+        jobs = []
+        while not app.jobs.empty():
+            jobs.append(app.jobs.get())
+        return [job for job in jobs if job and job[0].__qualname__.startswith('Rewind.')]
+
+    def job(self, app):
+        """What T3 is asked, and what the window makes of the answer"""
+        (run, done), = self.asked(app)
+        try:
+            result = run()
+        except Exception as error:
+            result = error
+        done(result)
+
+    def test_two_esc_and_only_two(self):
+        for gaps, opens in (((9, .2), True), ((9, .7), True), ((9,), False), ((9, 1), False),
+                            ((9, .1, .1), False), ((9, .1, .1, .1), False),
+                            ((9, .5, .03, .03, .03, .03), False),  # held down
+                            ((9, .5, .03, .03, 1, .2), True), ((9, .01), False)):
+            app = self.talk()
+            self.assertEqual(self.esc(app, *gaps), opens, gaps)
+        app.close_back()
+        app.key('text', 'x')
+        self.assertFalse(self.esc(app, 9, .2), 'over a draft')
+        app.key('key', 'c-c')
+        self.assertFalse(self.esc(app, 9) or app.key('text', 'x') or app.key('key', 'backspace') or
+                         self.esc(app, .2), 'something was typed in between')
+
+    def test_not_from_stopping_a_turn(self):
+        app = self.talk()
+        self.turn(app, 'fourth', 'running')
+        self.assertFalse(self.esc(app, 9, .2))
+        self.assertEqual(app.stopping, 'run4')
+        # It is over, and he still presses
+        app.stopping = None
+        ago = timedelta(seconds=20)
+        app.thread.runs['run4'].update(
+            status='interrupted', completedAt=(datetime.now(timezone.utc) - ago).isoformat())
+        self.assertFalse(self.esc(app, .1, .2) or self.esc(app, .1, .2))
+        self.assertTrue(self.esc(app, 2, .2))
+        app.close_back()
+        # What is left of a turn may still come
+        app.thread.runs['run4'].update(completedAt=datetime.now(timezone.utc).isoformat())
+        self.assertFalse(self.esc(app, 9, .2))
+
+    def test_with_vim_keys_after_the_one_that_leaves_insert(self):
+        for mode, gaps, opens in (
+                ('INSERT', (9, .2), False), ('INSERT', (9, .2, .2), True),
+                ('INSERT', (9, 5, .2), True), ('INSERT', (9, .2, .2, .1), False),
+                ('INSERT', (9, .5, .03, .03, .03), False),  # held down
+                ('NORMAL', (9, .2), True), ('NORMAL', (9,), False), ('VISUAL', (9, .2), False)):
+            app = self.talk()
+            app.editor = t3_vim.Vim()
+            app.editor.mode = mode
+            self.assertEqual(self.esc(app, *gaps), opens, (mode, gaps))
+        # The first was meant to stop a turn, which ended by itself
+        app = self.talk()
+        app.editor = t3_vim.Vim()
+        self.turn(app, 'fourth', 'running')
+        self.assertFalse(self.esc(app, 9))
+        app.thread.runs['run4']['status'] = 'completed'
+        self.assertFalse(self.esc(app, .1, .2))
+        # What he types there is vim's as always
+        app.open_back()
+        app.key('text', 'i')
+        app.key('text', 'x')
+        self.assertEqual((app.rewind, app.editor.mode, app.editor.text), (None, 'INSERT', 'x'))
+
+    def test_by_its_command(self):
+        app = self.talk()
+        app.editor.set('/rewind')
+        app.submit()
+        self.assertEqual((app.editor.text, len(app.rewind['rows'])), ('', 3))
+
+    def test_the_question_says_what_goes_and_a_second_enter_does_it(self):
+        app = self.talk()
+        app.open_back()
+        rows = self.paint(app)
+        at = next(i for i, row in enumerate(rows) if row.startswith(' Go back'))
+        self.assertEqual([row.split()[0] for row in rows[at + 1:at + 5]], ['first', 'second', 'third', '❯'])
+        for key in ('up', 'up', 'enter'):
+            app.key('key', key)
+        text = ' '.join(' '.join(self.paint(app)).split())
+        self.assertIn("Enter again goes back for good: 2 of your messages, 2 of the agent's and "
+                      '1 from other agents go. Files stay as they are. Tab forks there instead, '
+                      'and nothing goes', text)
+        app.key('key', 'enter')  # held down
+        self.clock += .2
+        app.key('key', 'enter')
+        self.assertEqual(self.asked(app), [])
+        self.clock += 1
+        app.key('key', 'enter')
+        self.assertIn('second', json.loads(app.drafts.path.read_text())['cleared'][0][1])
+        self.job(app)
+        self.assertEqual(app.told, [('checkpoint.rollback', dict(
+            threadId=app.thread.id, scopeId='s', checkpointId='c1', restoreFiles=False))])
+        self.assertEqual(app.editor.text, 'second')
+        self.assertNotIn('third', ' '.join(self.paint(app)))
+        app.key('key', 'down')
+        self.assertEqual(app.editor.text, 'third')
+        app.key('key', 'down')
+        self.assertEqual(app.editor.text, '')
+
+    def test_never_with_the_files(self):
+        for path in (REPO/'fleet').glob('t3_*.py'):
+            for given in re.findall(r'restoreFiles\W+(\w+)', path.read_text()):
+                self.assertEqual(given, 'False', path.name)
+
+    def test_a_draft_and_the_stash_stay(self):
+        app = self.talk()
+        app.stash = 'put aside'
+        app.open_back()
+        app.key('key', 'up')
+        app.key('key', 'enter')
+        self.clock += 1
+        app.key('key', 'enter')
+        for letter in 'new':
+            app.key('text', letter)
+        app.key('key', 'enter')
+        self.assertIn('then enter sends this', app.notice)
+        self.assertEqual((app.editor.text, app.sending), ('new', []))
+        self.job(app)
+        self.assertEqual((app.editor.text, app.stash), ('new', 'put aside'))
+        self.assertIn('up has what went', app.notice)
+        app.key('key', 'up')
+        self.assertEqual(app.editor.text, 'third')
+        app.key('key', 'esc')
+        self.assertEqual(app.editor.text, 'new')
+
+    def test_what_is_no_key_of_the_list_goes_where_it_always_goes(self):
+        app = self.talk()
+        for kind, value, text in (('text', 'f', 'f'), ('text', '1', 'f1'), ('paste', 'ab', 'f1ab'),
+                                  ('key', 'backspace', 'f1a')):
+            app.open_back()
+            app.key(kind, value)
+            self.assertEqual((app.rewind, app.editor.text), (None, text))
+        app.open_back()
+        app.key('key', 'c-p')
+        self.assertTrue(app.picker and not app.rewind)
+
+    def test_refused_with_the_reason(self):
+        def run(status, **more):
+            return lambda app: (self.turn(app, 'fourth', status), app.thread.runs['run4'].update(more))
+
+        def put(name, value):
+            return lambda app: setattr(app, name, value)
+        for change, word in (
+                (run('running'), 'turn is running'), (run('queued'), 'wait in the queue'),
+                (run('queued', queueHeld=True), 'wait in the queue'),
+                (put('stopping', 'run3'), 'turn is running'), (put('given', {'x'}), 'turn is running'),
+                (put('sending', [dict(state='unconfirmed', cid='x', mid='x', text='x')]), 'not confirmed'),
+                (put('link', 'closed'), 'No connection'), (put('untaken', ['x']), 'finding out'),
+                (lambda app: app.thread.turnItems['i0'].update(status='pending'), 'has not read'),
+                (lambda app: app.thread.runtimeRequests.update(r=dict(
+                    id='r', status='pending', kind='command', createdAt='x')), 'asks something'),
+                (lambda app: app.thread.thread.update(archivedAt='x'), 'in the archive'),
+                (lambda app: app.thread.thread.update(lineage=dict(
+                    relationshipToParent='subagent')), 'subagent'),
+                (lambda app: app.thread.providerThreads['p'].update(
+                    pendingBackgroundTasks=[dict(id='x')]), 'in the background')):
+            for way in ('/rewind', '/branch'):
+                app = self.talk()
+                change(app)
+                app.slash(way)
+                self.assertIn(word, app.notice)
+                self.assertEqual((app.rewind, app.going, self.asked(app)), (None, '', []))
+            # The same while the list is open
+            app = self.talk()
+            app.open_back()
+            change(app)
+            app.mind_back(0)
+            self.assertIn(word, app.notice)
+            self.assertIsNone(app.rewind)
+
+    def test_what_comes_between_the_question_and_t3(self):
+        def news(app):
+            self.turn(app, 'from elsewhere')
+
+        def held(app):
+            app.guard_says = t3_safety.Refused('held', 'open in a terminal (pid 7)')
+        for change, word in ((news, 'Something new'), (held, 'open in a terminal')):
+            for key in ('enter', 'tab'):
+                app = self.talk()
+                app.guard_says = None
+
+                def guard():
+                    if app.guard_says:
+                        raise app.guard_says
+                app.guard = lambda *a: guard
+                was = app.cleared
+                app.open_back()
+                app.key('key', 'up')
+                app.key('key', key)
+                self.clock += 1
+                if key == 'enter':
+                    app.key('key', key)
+                change(app)
+                self.job(app)
+                self.assertIn(word, app.notice)
+                self.assertEqual((app.told, app.editor.text, app.cleared, app.going), ([], '', was, ''))
+
+    def test_t3_says_yes_and_then_fails(self):
+        app = self.talk()
+        app.client.command = lambda kind, cid, **k: app.thread.thread.update(
+            rollbackFailure=dict(requestId=cid, message='The provider could not'))
+        app.open_back()
+        app.key('key', 'up')
+        app.key('key', 'enter')
+        self.clock += 1
+        app.key('key', 'enter')
+        self.job(app)
+        self.assertIn('Did not go back: The provider could not', app.notice)
+        self.assertEqual((app.editor.text, app.cleared), ('', []))
+
+    def test_a_lost_answer_is_asked_for_with_the_same_id(self):
+        app, ids = self.talk(), []
+
+        def command(kind, cid, **k):
+            ids.append(cid)
+            if len(ids) < 3:
+                raise t3_client.Uncertain('dropped')
+            self.t3_does(app, kind, cid, **k)
+        app.client.command = command
+        app.open_back()
+        app.key('key', 'up')
+        app.key('key', 'enter')
+        self.clock += 1
+        app.key('key', 'enter')
+        self.job(app)
+        self.assertEqual((len(ids), len(set(ids)), app.editor.text), (3, 1, 'third'))
+
+    def go(self, app, ups=1):
+        app.open_back()
+        for _ in range(ups):
+            app.key('key', 'up')
+        app.key('key', 'enter')
+        self.clock += 1
+        app.key('key', 'enter')
+
+    def test_a_message_while_the_link_is_lost(self):
+        app, n = self.talk(), []
+        does = app.client.command
+
+        def command(kind, cid, **k):
+            n.append(1)
+            if len(n) == 1:
+                raise t3_client.Unsent('link lost')
+            if len(n) == 2:
+                self.turn(app, 'from elsewhere')
+                raise t3_client.Unsent('link lost')
+            does(kind, cid, **k)
+        app.client.command = command
+        self.go(app)
+        self.job(app)
+        self.assertEqual((app.told, app.thread.runs['run4']['status']), ([], 'completed'))
+
+    def test_a_lost_answer_after_t3_did_it_and_something_new_came(self):
+        app = self.talk()
+
+        def command(kind, cid, **k):
+            app.told.append(kind)
+            self.t3_does(app, kind, cid, **k)
+            app.thread.thread['rollbackRequestId'] = cid
+            self.turn(app, 'from elsewhere', 'running')
+            raise t3_client.Uncertain('dropped')
+        app.client.command = command
+        self.go(app)
+        self.job(app)
+        self.assertEqual((app.told, app.editor.text), (['checkpoint.rollback'], 'third'))
+
+    def test_enter_held_through(self):
+        app = self.talk()
+        self.go(app)
+        for _ in range(12):
+            self.clock += .03
+            app.key('key', 'enter')
+        self.job(app)
+        self.clock += .03
+        app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], [])
+
+    def test_enter_as_it_arrives(self):
+        app = self.talk()
+        self.go(app)
+        for c in 'new':
+            self.clock += .1
+            app.key('text', c)
+        self.clock += .5
+        app.key('key', 'enter')
+        self.clock += .5
+        self.job(app)
+        app.key('key', 'enter')
+        self.assertNotIn('third', [m['text'] for m in app.sending])
+
+    def test_tab_held_into_the_fork(self):
+        app = self.talk(title='gears')
+        app.open_back()
+        app.key('key', 'up')
+        app.key('key', 'tab')
+        for _ in range(12):
+            self.clock += .03
+            app.key('key', 'tab')
+        self.job(app)
+        app.thread.loaded = True
+        self.clock += .03
+        app.key('key', 'tab')
+        self.assertEqual([m['text'] for m in app.sending], [])
+
+    def test_enter_as_the_fork_arrives(self):
+        app = self.talk(title='gears')
+        app.open_back()
+        app.key('key', 'up')
+        app.key('key', 'tab')
+        for c in 'typed':
+            self.clock += .1
+            app.key('text', c)
+        self.job(app)
+        app.thread.loaded = True
+        self.clock += .05
+        app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], [])
+
+    def test_a_fork_with_nothing_brought_in_sends_at_once(self):
+        app = self.talk(title='gears')
+        app.slash('/branch')
+        app.key('text', 'on')
+        self.job(app)
+        app.thread.loaded = True
+        self.clock += .05
+        app.key('key', 'enter')
+        self.assertEqual(app.editor.text, '')
+
+    def test_fork_while_a_mail_is_written(self):
+        app = self.talk(title='gears')
+        app.slash('/branch')
+        app.recipient = dict(on='t3', name='ben', target='x', mid='0' * 36, host=None)
+        app.key('text', 'mail text')
+        self.job(app)
+        self.assertIn('mail text', json.dumps(app.record()))
+
+    def test_older_cleared_stay(self):
+        app = self.talk()
+        app.cleared = [[0, f'old {n}'] for n in range(20)]
+        self.go(app, 2)
+        self.job(app)
+        self.assertIn('old 0', json.dumps(app.record()))
+
+    def test_more_than_twenty(self):
+        app = self.talk()
+        for n in range(25):
+            self.turn(app, f'more {n}')
+        self.go(app, 27)
+        self.job(app)
+        self.assertIn('more 24', json.dumps(app.record()))
+
+    def test_branch_after_a_stop(self):
+        for ups, run, words in ((1, 'run3', 'without the last 2 turns, not'),
+                                (2, 'run3', 'without the last turn, not'), (3, 'run3', 'folder'),
+                                (0, 'run6', 'folder')):
+            app = self.talk()
+            for text, status in (('fourth', 'interrupted'), ('fifth', 'failed'),
+                                 ('sixth', 'completed')):
+                self.turn(app, text, status)
+            app.open_back()
+            for _ in range(ups):
+                app.key('key', 'up')
+            app.key('key', 'tab')
+            self.job(app)
+            self.assertEqual(app.told[0][1]['sourcePoint'], {'type': 'run', 'runId': run}, ups)
+            self.assertIn(words, app.notice)
+            self.assertEqual(words == 'folder', app.notice.endswith('folder'), ups)
+        app = self.talk()
+        for r in app.thread.runs.values():
+            r['status'] = 'interrupted'
+        app.slash('/branch')
+        self.assertEqual((self.asked(app), app.going), ([], ''))
+        self.assertIn('No turn has finished', app.notice)
+
+    def test_refused_keeps_what_was_cleared_meanwhile(self):
+        app = self.talk()
+        self.go(app)
+        app.key('text', 'dear')
+        app.key('key', 'c-c')
+        self.turn(app, 'from elsewhere')
+        self.job(app)
+        self.assertIn('dear', json.dumps(app.record()))
+
+    def test_refused_is_told_elsewhere(self):
+        app = self.talk()
+        self.go(app)
+        self.turn(app, 'from elsewhere')
+        (run, done), = self.asked(app)
+        try:
+            result = run()
+        except Exception as e:
+            result = e
+        app.open('other')
+        done(result)
+        self.assertIn('Did not go back', app.notice)
+
+    def test_list_does_not_follow_into_another_thread(self):
+        app = self.talk()
+        app.open_back()
+        app.open('other')
+        app.mind_back(self.clock)
+        self.assertIsNone(app.rewind)
+
+    def test_image_and_stash_with_fork(self):
+        app = self.talk(title='gears')
+        app.stash = 'aside'
+        d = app.drafts.path
+        app.slash('/branch')
+        self.job(app)
+        self.assertIn('aside', d.read_text())
+
+    def test_which_point_is_before_a_message(self):
+        def marks(app):
+            return [(p['text'], (p['mark'] or {}).get('id')) for p in t3_rewind.points(app.thread)]
+        app = self.talk()
+        self.assertEqual(marks(app), [('first', 'c0'), ('second', 'c1'), ('third', 'c2')])
+        # One taken out of the queue leaves a point of a handoff, which T3 refuses
+        self.turn(app, 'never', 'cancelled')
+        app.thread.checkpoints['c4'].update(appRunOrdinal=None, conversationOnly=True)
+        self.turn(app, 'fifth')
+        self.assertEqual(marks(app)[-1], ('fifth', 'c3'))
+        # Another repository in the folder has points of its own
+        app.thread.checkpoints['r2'] = dict(app.thread.checkpoints['c2'], id='r2', scopeId='other')
+        app.thread.repositories = {'other'}
+        self.assertEqual(marks(app)[2], ('third', 'c2'))
+        # T3 leaves out old turns: the first one here is not the start
+        del app.thread.runs['run1']
+        self.assertEqual(marks(app)[0], ('second', None))
+        app.open_back()
+        app.rewind['at'] = 0
+        app.key('key', 'enter')
+        self.assertFalse(app.rewind['asked'])
+        self.assertIn('cannot go back', app.notice)
+
+    def test_a_fork_of_its_own_name_with_the_text_in_its_box(self):
+        app = self.talk(title='gears')
+        source = app.thread.id
+        app.open_back()
+        app.key('key', 'up')
+        app.key('key', 'tab')
+        app.key('text', 'typed on')
+        self.job(app)
+        (kind, k), = app.told
+        self.assertEqual((kind, k['sourceThreadId'], k['title'], k['sourcePoint']), (
+            'thread.fork', source, 'gears 2', {'type': 'run', 'runId': 'run2'}))
+        self.assertEqual((app.thread.id, app.editor.text), (k['targetThreadId'], 'third\n\ntyped on'))
+        self.assertIn('@gears-2 is the fork · it works in the same folder', app.notice)
+        app = self.talk(title='gears 2', forkedFrom=dict(type='run'))
+        app.slash('/branch')
+        self.job(app)
+        self.assertEqual([app.told[0][1][n] for n in ('title', 'sourcePoint')],
+                         ['gears 2', {'type': 'run', 'runId': 'run3'}])
+        self.assertEqual(app.editor.text, '')
+
+    def test_nothing_to_fork_before_the_first(self):
+        app = self.talk()
+        app.open_back()
+        app.rewind['at'] = 0
+        app.key('key', 'tab')
+        self.assertIn('/new starts afresh', app.notice)
+        self.assertEqual(self.asked(app), [])
+
+    def test_a_fork_is_as_cold_as_its_source(self):
+        def item(ago, **more):
+            at = (datetime.now(timezone.utc) - timedelta(minutes=ago)).isoformat()
+            return dict(item=dict(dict(id=str(ago), runId='r', type='assistant_message',
+                        nativeItemRef=dict(driver='claudeAgent'), completedAt=at), **more),
+                        sourceThreadId='source')
+
+        def refused(*items, runs=()):
+            t = Thread('fork')
+            t.apply(dict(kind='snapshot', snapshotSequence=1, projection=dict(
+                thread=dict(title='x'), visibleTurnItems=list(items), runs=list(runs))))
+            try:
+                t3_safety.guard(t)()
+            except t3_safety.Refused as error:
+                t3_safety.guard(t, True)()
+                return error.kind
+        note = item(0, type='fork', runId=None, nativeItemRef=None)
+        self.assertEqual(refused(item(70), note), 'cold')
+        self.assertIsNone(refused(item(50), note))
+        self.assertIsNone(refused(item(70, nativeItemRef=dict(driver='codex')), note))
+        self.assertIsNone(refused(item(70), note, runs=[dict(
+            id='own', ordinal=1, status='running', providerThreadId='p')]))
+
+    def test_going_back_makes_no_cold_thread_warm(self):
+        app = self.talk()
+        for r in app.thread.runs.values():
+            r.update(completedAt=(datetime.now(timezone.utc) - timedelta(hours=3)).isoformat())
+        was = app.thread.ran()
+        app.thread.runs['run3'].update(status='rolled_back', completedAt=stamp(0))
+        self.assertAlmostEqual(app.thread.ran(), was, 2)
+        self.assertAlmostEqual(app.thread.had(app.thread.provider().get('providerInstanceId'))[1], was, 2)
 
 
 class Approving(Pointer):

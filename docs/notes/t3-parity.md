@@ -25,7 +25,7 @@ app-server built from codex 0.180.0's own schema, so it shows what T3 sends, not
 | 7 rename | `thread.metadata.update` | operate | works | small | |
 | 7 archive, settle, pin, snooze | `thread.archive` etc. | operate | works | small | settle needs empty queue |
 | 7 fork | `thread.fork` | operate | works; Codex works | small | shares the folder |
-| 7 roll back, talk only | `checkpoint.rollback` | operate | works; Codex not shown | medium | fails late |
+| 7 roll back, talk only | `checkpoint.rollback` | operate | works; Codex works | medium | fails late |
 | 7 roll back files too | same, `restoreFiles` | operate | works in own worktree | medium | often refused |
 | 8 context use | in the thread | read | works; Codex works | small | |
 | 8 rate limits | `server.getConfig` | read | works; Codex not shown | small | |
@@ -70,9 +70,9 @@ app-server built from codex 0.180.0's own schema, so it shows what T3 sends, not
 - **Fork**: `{sourceThreadId, targetThreadId (we make it), sourcePoint, title, sideChat?}`, point
   `{type: latest_stable}` or `{type: run, runId}`. Native fork at both, for Claude and Codex
 - **Rollback**: `{scopeId, checkpointId, restoreFiles}` from the thread's `checkpoints`. The
-  answer only means accepted: wait for the runs to say `rolled_back`. Files were refused while a
-  fork shared the folder, and in the project's own folder (tried there only with forks). Without
-  forks in a worktree the file came back
+  answer only means accepted: wait for the runs to say `rolled_back`. Files are refused in the
+  project's own folder; in a worktree T3 puts back the whole of it, other agents' work too.
+  Built, talk only: `t3-ui.md`
 - **Context**: `providerTurns[].tokenUsage {usedTokens, maxTokens, cachedInputTokens}`, also
   `providerThreads[].contextUsage`
 - **Limits**: `usageLimits.windows [{label, usedPercent, resetsAt}]` per provider; live from
@@ -147,7 +147,6 @@ Tried Claude, second Claude instance, third with its own home, Codex, back to Cl
 - Anything with a real Claude or Codex. For the one real trial thread: does Claude expand
   `@README.md`? T3 passes it on unchanged
 - Codex: subagents, background tasks, suggestions, limits (the fake showed "unsupported")
-  and rollback, where T3 accepted the command and the fake's `thread/read` was too poor for it
 - `subagent.stop`: T3 sent `stop_task`, the fake ignores it
 - Claude hooks, MCP and `/compact` beyond the text reaching the agent
 

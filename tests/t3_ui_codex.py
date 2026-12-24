@@ -1,6 +1,8 @@
 """The T3 UI with the real Codex, its model a script on loopback: no login, no network, no tokens.
 What only Codex tells T3 of a permission. python3 -B tests/t3_ui_codex.py, about 20s"""
+import json
 import os
+import time
 import unittest
 
 from t3_server import Case, Server, enter, wait_until
@@ -55,6 +57,47 @@ class Permissions(Case):
         u.until('↑↓ to move')
         u.send('1')
         self.assertTrue(wait_until(lambda: u.pump(.02) or t.thread['title'] == 'Named twice', 15))
+
+    def test_back_to_before_a_message_and_a_fork_from_there(self):
+        t = self.server.start('hello', 'Gears', codex=True, mode='approval-required')
+        self.assertTrue(wait_until(lambda: t.runs and not t.active() and not t.queued(), 30))
+        u = self.ui(t.id)
+        u.until('Echo: hello')
+        for text in ('second', 'third'):
+            u.send(text + '\r')
+            u.until('Echo: ' + text)
+            self.assertTrue(wait_until(lambda: u.pump(.02) or not t.active()))
+        log = self.server.home/'fake-openai.log'
+
+        def given():
+            """What the model had of these in its last request"""
+            asked = json.loads([x for x in log.read_text().splitlines() if '"users"' in x][-1])
+            return [x for x in asked['users'] if x.split()[0] in ('hello', 'second', 'third')]
+        self.assertEqual(given(), ['hello', 'second', 'third'])
+        v = self.ui(t.id)
+        v.until('Echo: third')
+        v.send('/rewind\r')
+        v.until('Go back')
+        v.send('\x1b[A\t')
+        v.until('@gears-2 is the fork')
+        v.until('❯ third')
+        time.sleep(.7)  # an enter right after the text came was meant for something else
+        v.send(' again\r')
+        v.until('Echo: third again')
+        self.assertEqual(given(), ['hello', 'second', 'third again'])
+        u.send('/rewind\r')
+        u.until('Go back')
+        u.send('\x1b[A\x1b[A\r')
+        u.until("2 of your messages and 2 of the agent's go")
+        time.sleep(.8)
+        u.send('\r')
+        u.until('Back to before that message')
+        u.until('❯ second')
+        self.assertNotIn('Echo: second', u.screen.text())
+        time.sleep(.7)
+        u.send(' try\r')
+        u.until('Echo: second try')
+        self.assertEqual(given(), ['hello', 'second try'])
 
 
 if __name__ == '__main__':

@@ -95,6 +95,9 @@ def cold(sid, driver, ran, home=None):
     return bool(sid) and driver == 'claudeAgent' and 0 < warm_until(sid, ran, home) <= time.time()
 
 
+COLD = 'cold: a message pays for its whole context again'
+
+
 def check(sid, driver, state, ran, home=None, allow_cold=False):
     """Raises Refused. `state` is the newest run's status, `ran` when it ended, an epoch"""
     if not sid:
@@ -108,7 +111,7 @@ def check(sid, driver, state, ran, home=None, allow_cold=False):
     if pid:
         raise Refused('held', f'open in a terminal (pid {pid}): talk to it there or close it')
     if not allow_cold and state not in BUSY and cold(sid, driver, ran, home):
-        raise Refused('cold', 'cold: a message pays for its whole context again')
+        raise Refused('cold', COLD)
 
 
 def guard(t, allow_cold=False):
@@ -116,11 +119,15 @@ def guard(t, allow_cold=False):
     move to another account it is not the session shown that gets the next turn. That one may
     still be on hold"""
     now, state, then = (t.sid(), t.driver()), t.last_status(), t.next_session()
+    # A new fork has no session yet, and its first turn reads all it has from its source
+    fork = bool(t.inherited) and not then[0]
 
     def run():
         if then[0] != now[0]:
             check(*now, state, 0, allow_cold=True)
         check(*then[:2], state, then[2], allow_cold=allow_cold)
+        if fork and not allow_cold and state not in BUSY and cold('fork', *then[1:]):
+            raise Refused('cold', COLD)
     return run
 
 

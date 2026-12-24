@@ -334,6 +334,31 @@ class T3(unittest.TestCase):
             self.assertIn('on hold', self.run_t3('send', 'a2', 'x', rc=1))
             (self.home/'.claude/fleet/hold'/held).unlink()
 
+    def test_going_back_makes_no_cold_thread_warm(self):
+        """T3 gives the turns that go the time of that"""
+        self.t3_says('Sent.\n')
+        for n, rolled in enumerate(((1,), (0, 1)), 1):
+            self.thread(n, f'a{n}', 'completed', 'completed', age=3700)
+            for i in rolled:
+                self.db.execute(f"update {P}_runs set status = 'rolled_back', completed_at = ? "
+                                'where run_id = ?', (iso(5), f'run{n}.{i}'))
+            self.db.commit()
+        self.assertIn('cold', self.run_t3('send', 'a1', 'x', rc=5))
+        self.run_t3('send', 'a2', 'x')  # nothing left to be read again
+
+    def test_a_fresh_fork_is_as_cold_as_its_source(self):
+        self.t3_says('Sent.\n')
+        for n, (age, driver, rc) in enumerate(((3700, 'claudeAgent', 5), (60, 'claudeAgent', 0),
+                                               (3700, 'codex', 0)), 1):
+            self.thread(n, f'a{n}', age=age, driver=driver, instance=driver)
+            self.db.execute(f'insert into {P}_threads values (?,?,?,?,?,?,?,?,?)', (
+                f'mcp:f{n}', 'p', f'fork{n}', None, iso(1), None, None,
+                json.dumps({'forkedFrom': {'type': 'run', 'runId': f'run{n}.0'}}), driver))
+            self.db.commit()
+            self.assertEqual('cold' in self.run_t3('send', f'fork{n}', 'x', rc=rc), bool(rc), n)
+            self.run_t3('send', f'fork{n}', 'x', '--force')
+        self.assertIn(['mcp:f1', '-', 'fork1', 'idle'], [r[:4] for r in self.rows()])
+
     def test_an_old_codex_session_is_not_cold(self):
         self.t3_says('Sent.\n')
         self.thread(1, 'a', driver='codex', instance='codex', age=9000)

@@ -707,6 +707,7 @@ class Thread:
         self.id = tid
         self.thread = {'title': ''}
         self.inherited = []
+        self.repositories = set()  # scopes of checkpoints that are not the thread's own
         self.loaded, self.ended = False, None
         self.sequence = -1
         self.timeline = None
@@ -724,6 +725,8 @@ class Thread:
             # A fork shows its source's history without owning the items
             self.inherited = [v['item'] for v in p.get('visibleTurnItems', [])
                               if v.get('sourceThreadId') != self.id]
+            self.repositories = {s['id'] for s in p.get('checkpointScopes') or []
+                                 if s.get('repositoryPath')}
             self.loaded, self.ended = True, None
         elif kind == 'event':
             if value['sequence'] <= self.sequence:
@@ -806,19 +809,30 @@ class Thread:
         return (self.provider().get('nativeThreadRef') or {}).get('nativeId')
 
     def driver(self):
-        return self.provider().get('driver') or 'claudeAgent'
+        return self.provider().get('driver') or next(
+            (i['nativeItemRef']['driver'] for i in reversed(self.inherited)
+             if i.get('nativeItemRef')), 'claudeAgent')
 
     def ran(self):
-        return max([epoch(r['completedAt']) for r in self.runs.values() if r.get('completedAt')],
-                   default=0)
+        """When the last turn it still knows ended. T3 gives those it went back over the time of
+        that, and a fork without a turn of its own is as old as what it has from its source"""
+        return self.ended_last(self.runs.values()) or max(
+            # Not T3's own note on the fork, which is of no turn
+            [epoch(i.get('completedAt') or i.get('updatedAt')) for i in self.inherited
+             if i.get('runId')], default=0)
+
+    @staticmethod
+    def ended_last(runs):
+        return max([epoch(r['completedAt']) for r in runs if r.get('completedAt') and
+                    r['status'] != 'rolled_back'], default=0)
 
     def had(self, instance):
         """(the session this thread has on that account, when its last turn there ended)"""
         there = [r for r in self.runs.values() if r.get('startedAt') and instance ==
                  (self.providerThreads.get(r.get('providerThreadId')) or {}).get('providerInstanceId')]
         newest = max(there, key=lambda r: r['ordinal'], default={})
-        return self.providerThreads.get(newest.get('providerThreadId')) or {}, max(
-            [epoch(r['completedAt']) for r in there if r.get('completedAt')], default=0)
+        return self.providerThreads.get(newest.get('providerThreadId')) or {}, \
+            self.ended_last(there)
 
     def next_session(self):
         """(sid, driver, when its last turn ended) of what the next turn resumes. After a move

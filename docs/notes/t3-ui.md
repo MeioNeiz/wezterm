@@ -57,6 +57,32 @@ t3_client.py, then this list.
 - T3 keeps the pictures of a message taken back from the queue. Codex leaves out one it cannot
   decode and says nothing
 
+## Going back, and a fork
+
+Esc esc in an empty box with nothing running, or `/rewind`: his messages that began a turn. Enter
+twice goes back to before one, tab forks there, `/branch` forks from now. In `t3_rewind.py`.
+
+- **Never with `restoreFiles`** (settled): in a thread's own worktree T3 put back the whole
+  folder and deleted another agent's file; in the project's folder it refuses
+- Nothing undoes it. So what he wrote is in `cleared` on disk before T3 is asked, and up finds it
+- T3 says yes also during a turn and fails a second later (`rollbackFailure`), so `busy()` is
+  asked again on the worker, of T3 itself
+- A point is the checkpoint after the last turn that stays. One that is `conversationOnly`, after
+  a cancelled turn, T3 refuses; a message given to a running turn has none
+- The same session goes on, and its next request begins byte for byte as before: no model call
+  and, by that, the cache still fits (not measured on the real API). Back to the very start,
+  Claude gets a new session
+- A fork from a turn that was stopped or failed is none: T3 starts a new session with the talk
+  pasted in as text (`Context handoff`). So ours starts from the last one that finished and says
+  what it leaves out. T3's own `latest_stable` does the same and says nothing
+- **Two ways a cold session looked warm.** T3 stamps the turns that go with the time of going
+  back; a fresh fork has no session to ask about. So rolled-back turns do not count for when it
+  last ran, and a fork without a turn is as old as its source. `Thread.ran()`, and the SQL in
+  `cc-t3`
+- Esc is also how he stops a turn, pressed more than once. So the first of the two comes after
+  0.8 s without any, and the second is the last. With vim keys the one that leaves insert is not
+  counted, as in Claude Code (tried: the third opens its list)
+
 ## Names
 
 - T3 writes the title from the first message, in about 4s. `titleSeed`, the first line cut at
@@ -144,6 +170,7 @@ not. It was 37/47 before a key redrew only the box. WezTerm's own drawing is not
 - The change itself in Claude's permission to change a file: T3 has only the name until it is
   done (`getTurnItem` too). Codex tells it before it asks, so there the diff is shown
 - An image in an answer to a question or in a message to an agent, or from a Mac's clipboard
-- Rollback, fork, putting a thread in the archive
+- Going back with the files, or to a message given to a running turn
+- Putting a thread in the archive
 - Stopping one subagent: T3 takes `subagent.stop`, whether it works was never seen
 - Ctrl-r over all threads: T3's search gives an excerpt of the best hit in each, not the messages

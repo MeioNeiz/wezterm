@@ -647,7 +647,7 @@ class Under(Case):
         # What was typed in it is still there
         u.send('\x10')
         u.until('└ mill')
-        u.send('\x1b[B\r')
+        u.send('mill\r')  # by name: whichever thread ran last is on top
         u.until(lambda s: '❯ do more' in s and 'I am at mill.' in s)
         self.assertEqual(u.screen.unknown, [])
 
@@ -664,7 +664,7 @@ class Under(Case):
         u.until('❯ 1')
         u.send('\x7f\x10')
         u.until(lambda s: re.search(r'\? Boss .*asking', s) and re.search(r'\? └ Approve .*asking', s))
-        u.send('\x1b[B\r')
+        u.send('approve\r')
         u.until(lambda s: 'touch danger' in s and 'Do you want to allow it?' in s and
                 '❯ 1. Allow once' in s)
         u.send('1')
@@ -674,13 +674,12 @@ class Under(Case):
         self.assertNotIn('asks', shown)
         self.assertEqual(u.screen.unknown, [])
 
-
     def test_a_question_goes_to_its_parent_and_he_may_answer_it(self):
         t = self.server.start('delegate ask', 'Chief')
         u = self.ui(t.id, size=(30, 100))
         shown = u.until(lambda s: '◌ Ask: asks its parent' in s and 'Delegated.' in s)
         self.assertNotIn('● asking', shown)
-        u.send('\x10\x1b[B\r')
+        u.send('\x10ask\r')
         # Its parent agent is the one asked, so he has to say that he answers
         u.until(lambda s: 'Which colour?' in s and 'tab to answer' in s)
         u.send('\t')
@@ -1027,6 +1026,7 @@ class Talking(Case):
             u.pump(wait)
             u.send('\x1b')
             u.until(lambda s: f'❯ held {n}' in s and '⎿  Queue held' in s, 15)
+            self.assertTrue(wait_until(lambda: u.pump(.02) or not t.active()), wait)
             u.pump(.7)
             self.assertIsNone(t.active())
             self.assertEqual([bool(r.get('queueHeld')) for r in t.queued()], [True])

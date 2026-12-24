@@ -31,6 +31,7 @@ from t3_accounts import (  # noqa: E402
 from t3_setup import ACCESS, COMMANDS, SURE, Setup, effort, is_command  # noqa: E402
 from t3_find import NO_ANSWER, Find  # noqa: E402
 from t3_lists import Lists  # noqa: E402
+from t3_rewind import Rewind  # noqa: E402
 from t3_read import REFUSALS, UNREAD, Reading, letters, row_after  # noqa: E402
 from t3_select import Select  # noqa: E402
 from t3_subagents import Subagents  # noqa: E402
@@ -86,6 +87,11 @@ HELP = '''**Sending**
 **Stopping and leaving**
 - esc: stop the running turn (twice while it is asking). Queued messages are held
 - vim keys, from editorMode in ~/.claude/settings.json: the first esc is vim's, the next stops
+- esc twice in an empty box with nothing running, or /rewind: your earlier messages. Enter
+  goes back to before one, once more to be sure. Only the talk: files stay as they are, and
+  nothing brings back what goes. With vim keys one more esc first, to leave insert
+- tab in that list, or /branch from now: a fork, a new thread that knows the talk up to there
+  and works in the same folder
 - ctrl-c: clear the box (up or ctrl-y brings it back); on an empty box, twice detaches
 - ctrl-d on an empty box: detach. The agent keeps running in T3 and the draft is kept
 
@@ -252,7 +258,7 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 ID = re.compile(rf'(\s*)[\'"`]?\b((?:[\w-]+:)*{UUID}(?::[\w-]+)*)[\'"`]?')
 
 
-class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
+class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents):
     def __init__(self, client, want=None, mail=None):
         self.client, self.want, self.mail = client, want, mail
         self.events = queue.SimpleQueue()
@@ -282,6 +288,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
         self.setup_select()
         self.setup_lists()
         self.setup_find()
+        self.setup_rewind()
         self.setup_reading()
         self.setup_update()
         self.setup_images()
@@ -773,7 +780,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
         if self.recipient:
             self.mail_send(text, self.recipient)
             return
-        if text.strip() in ('/help', '/id', '/copy', '/quit', '/exit', '/detach', '/restart') or \
+        if text.strip() in ('/help', '/id', '/copy', '/quit', '/exit', '/detach', '/restart',
+                            '/rewind', '/branch') or \
                 text.startswith('/mail ') and not self.subagent():
             self.slash(text.strip())
             return
@@ -790,6 +798,9 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
 
     def put_in(self, text, later=False):
         t = self.thread
+        if self.going:
+            self.say(self.going + ' then enter sends this')
+            return
         if t.ended:
             self.say(t.ended)
             return
@@ -996,6 +1007,10 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
             self.freeze()
         elif text == '/restart':
             self.ask_restart()
+        elif text == '/rewind':
+            self.open_back()
+        elif text == '/branch':
+            self.fork()
         elif text.startswith('/mail '):
             words = text.split(None, 2)
             if len(words) < 3 or not self.mail or self.starting:
@@ -1920,6 +1935,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
 
     def key(self, kind, value):
         self.dirty, self.touched = True, time.monotonic()
+        if kind not in ('wheel', 'press', 'drag', 'release'):
+            self.saw(kind, value)
         before, self.last_press = self.last_press, ((kind, value), self.touched)
         self.repeats = before[0] == (kind, value) and self.touched - before[1] < .3
         if kind != 'wheel':
@@ -1954,6 +1971,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
                 step = max(1, self.size[0] - 3)
                 self.id_scroll += {'up': -1, 'down': 1, 'pgup': -step,
                                    'pgdn': step}.get(value, 0)
+            return
+        if self.back_key(kind, value):
             return
         if (kind, value) == ('key', 'm-c'):
             self.freeze()
@@ -2037,7 +2056,13 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
         if self.list_key(kind, value):
             return
         e, empty = self.editor, not self.editor.text
+        if kind == 'key' and value in ('enter', 'c-enter', 'tab') and self.touched < self.brought:
+            self.brought = self.touched + SURE  # one held down goes on
+            self.say('This has only just come here: again to send it')
+            return
         if e.take(kind, value, self.key):
+            if (kind, value) == ('key', 'esc'):
+                self.vims_esc()
             return
         if self.recipient:
             if kind == 'key' and value in ('esc', 'c-c'):
@@ -2090,6 +2115,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
             elif self.thread and self.coming():
                 self.stop_next = set(self.given)
                 self.say('Stops as soon as it starts')
+            else:
+                self.idle_esc()
         elif value == 'tab' and self.starting:
             self.open_panel('new', self.editor.text)
         elif value == 'tab' and e.text.strip() and self.thread and self.reads_now():
@@ -2953,6 +2980,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
         elif self.panel:
             box, cursor = self.panel_box(h, w)
             panel, low = self.panel_offers(self.panel_rows(w, h), w, h, len(box)), []
+        elif self.rewind:
+            panel, self.listing = self.back_rows(w, h), True
         elif self.recipient:
             low = [self.to_line(w)]
         elif self.offering():
@@ -3295,6 +3324,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
             now = time.monotonic()
             self.poll_mail(now)
             self.look(now)
+            self.mind_back(now)
             self.changed()
             self.update(now)
             if self.pane_link:
@@ -3325,7 +3355,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images, Subagents):
                 else 0.25
             if self.dirty:
                 wait = min(wait, max(0, painted + 0.033 - time.monotonic()))
-            if self.pulling() or self.looking():
+            if self.pulling() or self.looking() or self.open_at:
                 wait = min(wait, 0.05)
             if not self.events.empty():
                 wait = 0

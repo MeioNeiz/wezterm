@@ -63,7 +63,7 @@ class Handler(BaseHTTPRequestHandler):
         done = items[-1].get('type', '').endswith('_output') if items else False
         images = [c['image_url'][:22] for i in items for c in i.get('content') or []
                   if isinstance(c, dict) and c.get('type') == 'input_image']
-        self.note(user=said, done=done, thread=ask.get('prompt_cache_key'), images=images)
+        self.note(user=said, users=users, done=done, thread=ask.get('prompt_cache_key'), images=images)
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Connection', 'close')

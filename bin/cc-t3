@@ -73,17 +73,22 @@ t3_db() {
 	arg=${arg//\'/\'\'}
 	case $1 in
 	rows) sql="
-		SELECT json_object('thread', t.thread_id, 'title', t.title, 'driver', pt.driver,
+		SELECT json_object('thread', t.thread_id, 'title', t.title,
+			'driver', coalesce(pt.driver, fp.driver),
 			'instance', t.provider_instance_id,
 			'sid', json_extract(pt.payload_json, '\$.nativeThreadRef.nativeId'),
 			'cwd', coalesce(json_extract(t.payload_json, '\$.worktreePath'), p.workspace_root),
 			'updated', CAST(strftime('%s', t.updated_at) AS INTEGER),
-			'ran', (SELECT CAST(strftime('%s', max(r.completed_at)) AS INTEGER)
-				FROM ${p}_runs r WHERE r.thread_id = t.thread_id),
+			-- Going back stamps the turns that go with its own time. A fork without a turn is
+			-- as old as the one it was made from
+			'ran', CAST(strftime('%s', coalesce((SELECT max(r.completed_at) FROM ${p}_runs r
+				WHERE r.thread_id = t.thread_id AND r.status <> 'rolled_back'),
+				fr.completed_at)) AS INTEGER),
 			'next_driver', nx.driver,
 			'next', json_extract(nx.payload_json, '\$.nativeThreadRef.nativeId'),
 			'next_ran', (SELECT CAST(strftime('%s', max(r.completed_at)) AS INTEGER)
-				FROM ${p}_runs r WHERE r.provider_thread_id = nx.provider_thread_id),
+				FROM ${p}_runs r WHERE r.provider_thread_id = nx.provider_thread_id
+					AND r.status <> 'rolled_back'),
 			'finished', EXISTS (SELECT 1 FROM ${p}_runs r
 				WHERE r.thread_id = t.thread_id AND r.status = 'completed'),
 			'state', CASE
@@ -105,6 +110,8 @@ t3_db() {
 				AND r.provider_instance_id = t.provider_instance_id
 				AND json_extract(r.payload_json, '\$.startedAt') IS NOT NULL
 			ORDER BY r.ordinal DESC LIMIT 1)
+		LEFT JOIN ${p}_runs fr ON fr.run_id = json_extract(t.payload_json, '\$.forkedFrom.runId')
+		LEFT JOIN ${p}_provider_threads fp ON fp.provider_thread_id = fr.provider_thread_id
 		WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL
 			AND coalesce(json_extract(t.payload_json, '\$.lineage.relationshipToParent'), '')
 				<> 'subagent'
