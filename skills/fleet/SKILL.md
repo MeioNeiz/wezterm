@@ -109,7 +109,8 @@ what he asked, what he said mid-turn, the branch, the open files and the session
 
 ```bash
 cc-handover --new                  # fresh session in a pane to the right, seeded
-cc-handover --new --t3             # a T3 thread takes over; end your turn after it
+cc-handover --new --t3             # a T3 thread takes over; end your turn after it. The default
+                                   # from T3; --native to leave it
 cc-handover --new --window         # also --down
 cc-handover --new --keep           # source stays open while Jacob types in it, closes 10 min after;
                                    # only when handing over unasked: when he asks, plain --new

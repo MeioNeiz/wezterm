@@ -269,8 +269,9 @@ class Disk(Base):
         self.assertEqual(self.cmd('cc-roster', '--provider', 'fix-the-board').strip(), 'codex')
         put(self.f.cc/f'fleet/t3-threads/{self.sid}.json', dict(
             thread=self.thread, sid=self.sid, driver='codex', name='x', cwd='/'))
-        self.cmd('cc-handover', 'fix-the-board', '--new', '--no-note', fail=True)
-        self.assertIn('goes to another T3 thread only: --new --t3', self.f.last_err)
+        for flag in ([], ['--native']):  # T3 does not run here
+            self.cmd('cc-handover', 'fix-the-board', '--new', '--no-note', *flag, fail=True)
+            self.assertIn('goes to another T3 thread only', self.f.last_err)
         self.assertFalse(self.f.log())
 
 

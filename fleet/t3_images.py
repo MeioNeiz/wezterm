@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ SUFFIXES = ('.png', '.jpg', '.jpeg', '.gif', '.webp')
 STARTS = ((b'\x89PNG\r\n\x1a\n', 'png'), (b'\xff\xd8\xff', 'jpeg'), (b'GIF8', 'gif'))
 # wsl/wezterm. It finds the Windows desktop's session: any other has a clipboard of its own
 WINDOWS = Path.home()/'.claude/bin/wezterm'
+ON_MAC = sys.platform == 'darwin'
 CLIPBOARD = '''$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $d = %s
@@ -42,6 +44,22 @@ elseif ($d.GetDataPresent('Bitmap', $true)) {
   say 'image' $m.ToArray() }
 elseif ($d.GetDataPresent('UnicodeText', $true)) { 'text' }
 else { 'none' }'''
+# The same lines from a Mac. Files first: beside a file Finder puts its icon, as a picture
+MAC = '''ObjC.import('AppKit')
+const p = $.%s, out = []
+const b64 = d => ObjC.unwrap(d.base64EncodedStringWithOptions(0))
+for (const i of ObjC.unwrap(p.pasteboardItems) || []) {
+  const u = ObjC.unwrap(i.stringForType('public.file-url'))
+  if (u) out.push('file ' + b64($($.NSURL.URLWithString(u).path).dataUsingEncoding(4))) }
+if (!out.length) {
+  let d = p.dataForType('public.png')
+  if (d.isNil()) {
+    const t = p.dataForType('public.tiff')
+    const m = t.isNil() ? t : $.NSBitmapImageRep.imageRepWithData(t)
+    if (!m.isNil()) d = m.representationUsingTypeProperties(4, $({})) }
+  out.push(!d.isNil() ? 'image ' + b64(d)
+    : p.stringForType('public.utf8-plain-text').isNil() ? 'none' : 'text') }
+out.join('\\n')'''
 
 
 def spelled(text, before=0, look='', end=''):
@@ -199,27 +217,34 @@ def from_file(path):
 
 def from_clipboard():
     """What ctrl-v takes, and never anything else: the clipboard may hold a password"""
-    if not WINDOWS.exists():
-        raise T3Error('ctrl-v takes an image from Windows only · drop its file or paste its path')
-    script = CLIPBOARD % '[Windows.Forms.Clipboard]::GetDataObject()'
+    if ON_MAC:
+        ask = ['/usr/bin/osascript', '-l', 'JavaScript', '-e',
+               MAC % 'NSPasteboard.generalPasteboard']
+    elif WINDOWS.exists():
+        script = CLIPBOARD % '[Windows.Forms.Clipboard]::GetDataObject()'
+        ask = [WINDOWS, '--desktop-toast', '-NoProfile', '-NonInteractive', '-STA',
+               '-EncodedCommand', base64.b64encode(script.encode('utf-16-le')).decode()]
+    else:
+        raise T3Error('ctrl-v takes an image from Windows or a Mac only · '
+                      'drop its file or paste its path')
     try:
-        got = subprocess.run(
-            [WINDOWS, '--desktop-toast', '-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand',
-             base64.b64encode(script.encode('utf-16-le')).decode()],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        got = subprocess.run(ask, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         got = None
     rows = [row.split(' ') for row in got.stdout.decode('ascii', 'ignore').splitlines() if row] \
         if got and not got.returncode else []
     if not rows:
-        raise T3Error('Windows did not give the clipboard, ctrl-v tries again')
+        raise T3Error(('The Mac' if ON_MAC else 'Windows') +
+                      ' did not give the clipboard, ctrl-v tries again')
     if rows[0][0] == 'file':
-        paths = [local(base64.b64decode(row[1]).decode()) for row in rows]
+        names = [base64.b64decode(row[1]).decode() for row in rows]
+        paths = [Path(n) if ON_MAC else local(n) for n in names]
         return [from_file(p) for p in paths if p.suffix.lower() in SUFFIXES] or \
             no_image(f'only {paths[0].name}')
     if rows[0][0] == 'image':
         return [(time.strftime('clipboard-%H%M%S.png'), base64.b64decode(rows[0][1]))]
-    no_image('only text: ctrl-shift-v pastes it' if rows[0][0] == 'text' else '')
+    paste = 'cmd-v' if ON_MAC else 'ctrl-shift-v'
+    no_image(f'only text: {paste} pastes it' if rows[0][0] == 'text' else '')
 
 
 def no_image(but):

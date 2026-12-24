@@ -240,9 +240,12 @@ class Duties(Agents):
         project.mkdir(parents=True, exist_ok=True)
         (project/f'{c.sid()}.jsonl').write_text('{"type":"user","message":{"content":"a task"}}\n')
         out = self.does(c, 'cc-handover --new --no-note --dry-run')
-        self.assertIn('--name notes-claude-next', out)
+        self.assertIn('T3 thread', out)
+        self.assertIn('titled notes-claude-next', out)
         self.assertIn('of pane 28', out)
-        out = self.does(x, 'cc-handover --new --no-note')
+        out = self.does(c, 'cc-handover --new --native --no-note --dry-run')
+        self.assertIn('--name notes-claude-next', out)
+        out = self.does(x, 'cc-handover --new --native --no-note')
         self.assertIn('goes to another T3 thread only: --new --t3', out)
         self.assertEqual(self.mux('notes-'), '')
 
@@ -450,11 +453,11 @@ class Handover(Agents):
                          ('codex', 'approval-required', 'gate'))
 
     def from_t3(self, title, codex, *more):
-        """It hands itself over from inside its own turn"""
+        """It hands itself over from inside its own turn, into T3 without being told"""
         t = self.agent(title, codex)
         ui = self.pane(35 + codex, t)
         self.addCleanup(lambda: ui.code is None and ui.close(signal.SIGKILL))
-        out = self.does(t, f'cc-handover --new --t3 --no-note {" ".join(more)}')
+        out = self.does(t, f'cc-handover --new --no-note {" ".join(more)}')
         self.assertIn('as soon as its turn ends', out)
         sid, name = t.sid(), title.lower()
         e, new, brief = self.accepted(sid)

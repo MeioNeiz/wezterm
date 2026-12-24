@@ -298,6 +298,48 @@ with unittest.mock.patch.object(codex_fleet, 'sandbox', return_value=False):
         self.assertNotIn('kill-pane',self.log())
         self.assertIn('pending',self.cmd('cc-codex','status'))
 
+    def test_one_in_t3_is_handed_over_there(self):
+        """Also one that no window has shown, by whatever calls cc-handover"""
+        (self.bin/'cc-t3').unlink()
+        put(self.bin/'cc-t3', f"#!/bin/bash\nprintf 'mcp:1\\t{self.claude}\\tgreen\\tidle\\twork"
+                              f"\\t{self.home}\\t1\\n'\n")
+        (self.bin/'cc-codex').unlink()
+        put(self.bin/'cc-codex', f'''#!/bin/bash
+[[ $1 != into-t3 ]] || {{ echo "$@" >>"$HOME/into"; exit 0; }}
+exec "{REPO}/bin/cc-codex" "$@"
+''')
+        for name in ('cc-t3', 'cc-codex'):
+            (self.bin/name).chmod(0o755)
+        self.add_claude(13, 'red')
+        into = self.home/'into'
+        for args in (['--tab', '--claude'], ['--keep'], ['--tab', '--codex'], ['--window', '--claude']):
+            self.cmd('cc-handover', 'green', '--new', *args, '--dry-run')
+            self.assertIn(self.claude, into.read_text(), args)
+            into.unlink()
+            # As if no window had shown it yet
+            (self.cc/f'fleet/t3-threads/{self.claude}.json').unlink()
+        self.cmd('cc-account', 'switch', 'green', '--to', 'codex', '--dry-run')
+        self.assertIn('--provider=codex', into.read_text())
+        into.unlink()
+        for args in (['green', '--new', '--native'], ['red', '--new'], ['green', '--to', 'red'],
+                     ['green', '--fork']):
+            self.cmd('cc-handover', *args, '--dry-run')
+            self.assertFalse(into.exists(), args)
+
+    def test_a_message_to_a_thread_no_window_has_shown(self):
+        real = REPO/'bin/cc-codex'
+        for name, does in (
+                ('cc-roster', f"printf '{self.claude}\\tgreen\\tbusy\\t\\t-\\t{self.home}\\t1\\t1\\t1\\n'"),
+                ('cc-t3', f"printf 'mcp:1\\t{self.claude}\\tgreen\\tbusy\\twork\\t{self.home}\\t1\\n'"),
+                ('cc-codex', f'[[ $2 != send ]] || {{ echo "$@" >"$HOME/sent"; exit 0; }}\n'
+                             f'exec "{real}" "$@"')):
+            (self.bin/name).unlink()
+            put(self.bin/name, f'#!/bin/bash\n{does}\n')
+            (self.bin/name).chmod(0o755)
+        self.cmd(REPO/'bin/wz', 'send', '--later', 'green', 'hello')
+        self.assertEqual((self.home/'sent').read_text(),
+                         f't3 send {self.claude} {self.claude} green later hello\n')
+
     def test_dry(self):
         self.add_claude(13,'red')
         for args in [('green','--to','red'),('green','red','--to','blue'),

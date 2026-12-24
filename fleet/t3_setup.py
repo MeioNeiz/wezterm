@@ -5,6 +5,7 @@ import itertools
 import json
 import re
 import time
+from pathlib import Path
 
 import t3_safety
 from t3_accounts import CODEX, live_names, naming
@@ -470,7 +471,10 @@ class Setup:
         if new:
             v, model = p['values'], self.chosen(p['values']['selection'])
             option = model and effort_option(model)
-            cells = dict(project=clean(self.shell.projects.get(v['project'], {}).get('title')),
+            place = clean(self.shell.projects.get(v['project'], {}).get('title'))
+            if v.get('folder'):  # one below it, or of no project: those are all in the home one
+                place = f"{clean(Path(v['folder']).name)} ({place})"
+            cells = dict(project=place,
                          account=self.accounts.of((v['selection'] or {}).get('instanceId'))
                          if self.settled() else 'account…' * (len(self.accounts.homes) > 1),
                          model=label(model) if model else

@@ -172,8 +172,21 @@ class Stopped(Case):
         v.send('next\r')
         v.until('Echo: next')
         self.assertTrue(wait_until(lambda: v.pump(.02) or not t.active()))
-        v.send('/branch\r')
-        v.until('@cut-3 is the fork')
+        said = []
+
+        def answered(screen):
+            said.append(screen.splitlines()[-1].strip())
+            return 'is the fork' in said[-1] or said[-1].startswith(('T3 has not confirmed', 'A turn is'))
+        for _ in range(5):  # refused until this window knows that the turn is over
+            v.send('/branch\r')
+            try:
+                v.until(answered)
+            except AssertionError:
+                self.fail(list(dict.fromkeys(said)))
+            if 'is the fork' in said[-1]:
+                break
+            time.sleep(1)
+        self.assertIn('@cut-3 is the fork', said[-1])
         v.send('more\r')
         v.until('Echo: more')
         said = self.asked()

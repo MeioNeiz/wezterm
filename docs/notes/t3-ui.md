@@ -57,6 +57,12 @@ t3_client.py, then this list.
 - T3 keeps the pictures of a message taken back from the queue. Codex leaves out one it cannot
   decode and says nothing
 
+## Times
+
+Jacob, 24 Dec: "the time of the last message sent like claude". `timed()` puts it at the right end of
+a message's last row, else below; where Working was stands how long the turn took and when it ended.
+An item in T3 says when it was read, its message when it was sent.
+
 ## Usage
 
 `/usage` is the window's own, in `t3_usage.py`: a panel over the box, no message and no turn, also
@@ -106,15 +112,19 @@ twice goes back to before one, tab forks there, `/branch` forks from now. In `t3
 
 `~/.config/wezterm/t3-default` is the switch, one line with any of `claude`, `codex`, `handover`.
 A provider's word sends its new agents to T3; `handover` beside it sends handovers there too.
+What is in T3 already is handed over in T3 without it, unless `--native`.
 No file is all native. It is Jacob's to change.
 `cc-spawn --t3` and `--native` override it for one agent.
 
 - **Order: empty thread, pane, prompt.** Nothing runs before the prompt, so a failure until then
   may end in a native agent. After it never: unconfirmed means "may be running"
 - Native instead, with the reason: `--resume --fork --replace --ask --fleet-ui`, no T3 server, no
-  project for the folder, no signed-in provider for the account, a model or effort T3 does not
+  signed-in provider for the account, a model or effort T3 does not
   offer, `--worktree` in a repo with `.worktreeinclude`. A toast too when the switch had asked for T3, but not
   for the flags: a restore of twenty would be twenty toasts
+- Every folder has a project (Jacob, 24 Dec), the nearest one: `added()` makes a project of a
+  repository T3 does not know. All else, in or outside the home folder, runs in the one on the
+  home folder. Its `~/t3.json` ignores `.`: T3 takes in every repository two folders down
 - A folder below the project's root, or a worktree, is where the thread runs
 - The starter is told when the first turn ends. One watcher does that for all launches, from
   notes in `~/.claude/fleet/t3-finish`; after a reboot the next launch starts it
@@ -185,7 +195,7 @@ all of them in 0.5 s.
 
 - The change itself in Claude's permission to change a file: T3 has only the name until it is
   done (`getTurnItem` too). Codex tells it before it asks, so there the diff is shown
-- An image in an answer to a question or in a message to an agent, or from a Mac's clipboard
+- An image in an answer to a question or in a message to an agent
 - Going back with the files, or to a message given to a running turn
 - Putting a thread in the archive
 - Stopping one subagent: T3 takes `subagent.stop`, whether it works was never seen

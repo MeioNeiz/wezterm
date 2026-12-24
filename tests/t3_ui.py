@@ -253,7 +253,7 @@ class Ids(Case):
         seen, feed = [], u.screen.feed
         u.screen.feed = lambda text: (seen.append(text), feed(text))
         y = next(i for i, r in enumerate(rows) if 'Echo:' in r)
-        last = next(i for i, r in enumerate(rows) if i > y and r.rstrip().endswith('wide'))
+        last = next(i for i, r in enumerate(rows) if i > y and 'wide  ' in r)  # its time is not copied
         u.send(f'\x1b[<0;1;{y + 1}M\x1b[<32;20;{y + 1}M\x1b[<32;40;{last + 1}M')
         u.pump(.3)
         self.assertNotIn(']52;', ''.join(seen), 'copied before the release')
@@ -540,14 +540,23 @@ class Starting(Case):
                 u.until(f'Echo: thought {i}', 20)
                 u.close(signal.SIGTERM)
 
+    def test_a_typed_claude_in_a_folder_of_no_project(self):
+        place = self.server.home/'letters'
+        place.mkdir()
+        u = self.typed('claude', folder=place)
+        self.assertIn('letters', u.until('Opus 5.6', 20))
+        u.send('dear all\r')
+        u.until('Echo: dear all', 20)
+        row, = self.made('dear all')
+        self.assertEqual(row['worktreePath'], str(place))
+
     def test_what_t3_cannot_take_is_left_to_a_native_one(self):
-        for args, folder, why in (
-                (('claude',), self.server.home, 'no T3 project for'),
-                (('codex',), None, 'Codex provider'),
-                (('claude', '--model', 'nope'), None, 'does not offer the model nope'),
-                (('claude', '--account', 'nobody'), None, 'no account nobody')):
+        for args, why in (
+                (('codex',), 'Codex provider'),
+                (('claude', '--model', 'nope'), 'does not offer the model nope'),
+                (('claude', '--account', 'nobody'), 'no account nobody')):
             with self.subTest(args):
-                u = self.typed(*args, folder=folder)
+                u = self.typed(*args)
                 self.assertIn(why, u.until('native, not T3', 20))
                 self.assertEqual(u.close(), 3)
 

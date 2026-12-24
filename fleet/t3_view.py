@@ -568,6 +568,12 @@ def epoch(text):
         return 0
 
 
+def when(at):
+    then, now = datetime.fromtimestamp(at), datetime.now()
+    far = abs((then.date() - now.date()).days)
+    return f'{then:%H:%M}' if not far else f'{then:%a %H:%M}' if far < 7 else f'{then:%-d %b %H:%M}'
+
+
 def fold(name):
     """cc-roster's fold"""
     return re.sub(r'\s+', '-', (name or '').strip().lower())
@@ -1164,6 +1170,33 @@ def subagent_block(item, limit, expanded):
     if expanded and not works or failed:
         out += body(item.get('result'), limit, expanded, RED if failed else DIM)
     return out
+
+
+PADDED = re.compile(r'(?:\x1b\[9003m)?( *)(?:\x1b\[9004m)?\x1b\[0m\Z')
+
+
+def timed(item, rows, limit, sent=None):
+    """A message with when it was said at the right end of its last row, or below that. Not
+    copied. A narrow pane has it only where there is room. sent: T3's item says when it was read"""
+    if item['type'] == 'user_message':
+        at = epoch(sent or item.get('startedAt') or item.get('completedAt'))
+    elif item['type'] == 'assistant_message' and item.get('status') not in ACTIVE:
+        at = epoch(item.get('completedAt') or item.get('updatedAt'))
+    else:
+        at = 0
+    if not rows or not at:
+        return rows
+    text, last = when(at) + ' ', rows[-1]
+    back = USER_BG if last.startswith((USER_BG, SKIP + USER_BG)) else ''
+    if back and (end := PADDED.search(last)):
+        last, room = last[:end.start()], len(end[1])
+    else:
+        room = limit - width(last)
+    if room > len(text) and COLUMN[:6] not in last:
+        return [*rows[:-1], f'{last}{RESET * (not back)}{aside(" " * (room - len(text)) + FAINT + text)}{RESET}']
+    if limit < 40:
+        return rows
+    return [*rows, f'{SKIP}{back}{" " * (limit - len(text))}{FAINT}{text}{RESET}']
 
 
 def draw(item, limit, expanded, previous=None, accent=TEXT, hue=lambda name: ''):

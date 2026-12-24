@@ -191,9 +191,7 @@ class Native(Spawn):
         self.assertIn('--resume cannot', err)
         self.assertEqual(len(self.native()), 1)
 
-    def test_no_project_model_effort_or_provider(self):
-        self.went_native('no T3 project for', '--t3', cwd=self.server.root)
-        self.setUp()
+    def test_no_model_effort_or_provider(self):
         self.went_native('does not offer the model', '--t3', '--model', 'claude-none-9')
         self.setUp()
         self.went_native('does not offer effort', '--t3', '--model', 'haiku-4-5'
@@ -208,7 +206,7 @@ class Native(Spawn):
 
     def test_a_fallback_from_the_default_is_a_toast(self):
         self.switch('claude')
-        self.went_native('no T3 project for', cwd=self.server.root)
+        self.went_native('does not offer the model', '--model', 'claude-none-9')
         self.assertIn(f'{self.n} is native', (self.home/'wz.log').read_text())
 
     def test_t3_down(self):
@@ -284,14 +282,54 @@ class CcT3(Spawn):
                                                   rc=1))
         self.assertEqual(self.threads(self.n + 'b'), [])
 
-    def test_no_provider_or_project(self):
+    def test_no_provider(self):
         (self.home/'.claude/accounts').write_text(
             'personal ~/.claude a@example.invalid *\nwork ~/.claude-work b@example.invalid\n')
         self.addCleanup((self.home/'.claude/accounts').unlink)
         self.assertIn('no T3 Claude provider logs in from',
                       self.cc_t3('--account', 'work', '--name', self.n, 'x', rc=1))
-        self.assertIn('t3 project add', self.cc_t3('--name', self.n, 'x', cwd=self.server.root, rc=1))
         self.assertEqual(self.threads(), [])
+
+
+class Folders(Spawn):
+    """All run in T3, in a project that is made when there is none"""
+
+    def where(self, name=None):
+        with t3_spawn.T3() as t3:
+            t, = [t for t in t3.shell.rows() if t['title'] == (name or self.n)]
+            return t3.shell.projects[t['projectId']]['workspaceRoot'], t.get('worktreePath')
+
+    def test_a_folder_at_home(self):
+        notes = self.home/'notes'
+        notes.mkdir()
+        self.spawn('--t3', cwd=notes, prompt='in the notes')
+        self.assertEqual(self.where(), (str(self.home), str(notes)))
+        self.assertTrue(wait_until(lambda: self.told('in the notes') == 1))
+        self.assertEqual(self.native(), [])
+
+    def test_a_folder_outside_home(self):
+        other = self.server.root/'drive/games'
+        other.mkdir(parents=True)
+        self.spawn('--t3', cwd=other, prompt='from out there')
+        self.assertEqual(self.where(), (str(self.home), str(other)))
+        self.assertTrue(wait_until(lambda: self.told('from out there') == 1))
+        self.assertEqual(self.native(), [])
+
+    def test_a_new_repository_and_two_at_once(self):
+        repo = self.home/'code/api'
+        repo.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', repo], check=True)
+        both = [self.start('--name', self.n + x, '--t3', prompt='to ' + self.n + x, cwd=repo)
+                for x in 'ab']
+        for p in both:
+            out, err = p.communicate(timeout=60)
+            self.assertEqual(p.returncode, 0, out + err)
+        for x in 'ab':
+            self.assertEqual(self.where(self.n + x)[0], str(repo))
+            self.assertTrue(wait_until(lambda: self.told('to ' + self.n + x) == 1))
+        with t3_spawn.T3() as t3:
+            self.assertEqual(1, [p['workspaceRoot'] for p in t3.shell.projects.values()]
+                             .count(str(repo)))
 
 
 class Choice(unittest.TestCase):
@@ -373,6 +411,7 @@ class Faults(Spawn):
             tid = self.make()
             with self.lose('message.dispatch', 2, before):
                 self.give(tid, f'again {before}')
+            self.assertTrue(wait_until(lambda: self.told(f'again {before}')))
             self.assertEqual(self.told(f'again {before}'), 1)
             self.setUp()
 
@@ -384,6 +423,7 @@ class Faults(Spawn):
             self.give(tid, 'maybe')
         self.assertEqual(no.exception.code, t3_spawn.MAYBE)
         self.assertFalse(t3_spawn.drop(self.t3, tid))
+        self.assertTrue(wait_until(lambda: self.told('maybe')))
         self.assertEqual(self.told('maybe'), 1)
 
     def test_a_refusal_after_a_lost_reply_is_a_maybe(self):

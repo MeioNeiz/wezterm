@@ -81,6 +81,23 @@ def known(sid):
     return load(THREADS/f'{sid}.json') if ID.fullmatch(sid) else None
 
 
+def owned(sid):
+    """As known(), also a thread that no UI has shown: one an agent started has no record yet"""
+    if not ID.fullmatch(sid) or known(sid):
+        return known(sid)
+    try:
+        rows = subprocess.run([BIN/'cc-t3', 'list'], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=10).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for thread, own, name, _, account, cwd, *_ in (r.split('\t') for r in rows if r.count('\t') > 5):
+        if own == sid:
+            save(THREADS/f'{sid}.json', dict(
+                thread=thread, sid=sid, name=name, cwd=cwd,
+                driver='codex' if account == 'codex' else 'claudeAgent'))
+    return known(sid)
+
+
 def t3_wrote(sid):
     """Whether T3's agent was the last to write the transcript. Also a thread no UI has shown,
     which known() cannot know"""
@@ -615,7 +632,8 @@ def main(op, *a):
     elif op == 'panes':
         found = links()
     else:
-        found = [r for r in [{'pane': at_pane, 'showing': showing, 'known': known}[op](*a)] if r]
+        look = {'pane': at_pane, 'showing': showing, 'known': known, 'owned': owned}[op]
+        found = [r for r in [look(*a)] if r]
     for r in found:
         print(r['thread'], r['sid'] or '-', r['driver'] or '-', r.get('pane', '-'), r['name'],
               r['cwd'] or '-', sep='\t')

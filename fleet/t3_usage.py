@@ -7,14 +7,13 @@ each window has the newest there is, and says how old when that is not now."""
 import heapq
 import json
 import time
-from datetime import datetime
 from pathlib import Path
 
 from t3_accounts import CODEX, instances, out
 from t3_limits import current
 from t3_view import (
     BOLD, DIM, FAINT, GREEN, MAUVE, RED, RESET, RULE, TEXT, YELLOW, age, clean, clip, epoch, fit,
-    width)
+    when, width)
 
 # Brings the files up to date from T3's logs, then the accounts there are
 FILES = r'''source "$HOME/.claude/bin/cc-account" --lib && acct_load || exit 1
@@ -118,12 +117,6 @@ def gather(config, homes):
     order = {'five_hour': 0, 'primary': 0, 'secondary': 1, 'seven_day': 1}
     return [(name, sorted(w.items(), key=lambda x: order.get(x[0], 2)))
             for name, w in rows.items() if w]
-
-
-def when(at):
-    then, now = datetime.fromtimestamp(at), datetime.now()
-    far = abs((then.date() - now.date()).days)
-    return f'{then:%H:%M}' if not far else f'{then:%a %H:%M}' if far < 7 else f'{then:%-d %b %H:%M}'
 
 
 def bar(used, size):

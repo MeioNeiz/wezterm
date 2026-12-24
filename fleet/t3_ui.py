@@ -39,11 +39,10 @@ from t3_update import BEFORE, HELD, SAID, Update, check  # noqa: E402
 from t3_usage import Usage  # noqa: E402
 from t3_vim import editor  # noqa: E402
 from t3_view import (  # noqa: E402
-    ANSI, BLUE, BOLD, DIM, FAINT, GREEN, JOIN, SKIP, MAUVE, PEACH, RED, RESET, RULE, Shell, TEAL,
-    TEXT, Thread, USER_BG, YELLOW, age, aside, clean, clip, cut, draw, epoch, fit, flow,
+    ANSI, BLUE, BOLD, DIM, DONE, FAINT, GREEN, JOIN, SKIP, MAUVE, PEACH, RED, RESET, RULE,
+    Shell, TEAL, TEXT, Thread, USER_BG, YELLOW, age, aside, clean, clip, cut, draw, epoch, fit, flow,
     fold, from_agent, heard_lines, is_subagent, message_out, result_tells, shell_state,
-    spell, tabs, trim, user_block,
-    width, wrap)
+    spell, tabs, timed, trim, user_block, when, width, wrap)
 
 # 1002: drags too, for t3_select
 CAPTURE = '\x1b[?1002h\x1b[?1006h'
@@ -324,7 +323,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         self.taking = None  # queued messages on their way back into the box
         self.ask_again = None  # what to do once T3 is there, as its answer about them was lost
         self.untaken = []  # those of last time
-        self.cache, self.bodies = {}, {}
+        self.cache, self.bodies, self.today = {}, {}, None
         self.partial = {}
         self.review = self.review_span = None
         self.previous = None
@@ -2336,6 +2335,9 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
     # the history: only what is on screen is ever drawn
 
     def lines(self, items, i, limit):
+        if self.today != (today := time.localtime().tm_yday):  # yesterday's get their day
+            self.today = today
+            self.cache.clear()
         item = self.followed(items[i])
         sending = not self.expanded and message_out(item)
         if item.get('outputOmitted') and (
@@ -2348,6 +2350,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         try:
             last = self.partial if i == len(items) - 1 else None
             out = draw(item, limit, self.expanded, last, self.accent(), self.hue)
+            message = self.thread.messages.get(item.get('messageId')) or {}
+            out = timed(item, out, limit, message.get('createdAt'))
         except (KeyError, TypeError, ValueError, AttributeError, IndexError):
             out = [f'{FAINT}({clean(item.get("type"))}: not shown, see T3){RESET}']
         if out and not self.compact(item):
@@ -2932,6 +2936,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             hint = '' if self.stopping or self.subagent() else ' · esc to stop'
             out.append(f'{YELLOW}{spin}{RESET} {DIM}{word} {for_}{FAINT}{hint}{RESET}')
         elif not out:
+            out += self.worked(w)
             last = max((cp for cp in t.checkpoints.values()
                         if cp.get('status') == 'ready' and cp.get('appRunOrdinal')),
                        key=lambda cp: cp['appRunOrdinal'], default=None)
@@ -2950,6 +2955,17 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                         text += more
                 out.append(text + RESET)
         return out
+
+    def worked(self, w):
+        """How long the last turn took and when it ended, where Working was"""
+        run = max((r for r in self.thread.runs.values() if r['status'] in DONE and
+                   r['status'] != 'rolled_back' and r.get('startedAt')),
+                  key=lambda r: r['ordinal'], default={})
+        a, b = epoch(run.get('startedAt')), epoch(run.get('completedAt'))
+        if not a or not b:
+            return []
+        word = {'completed': 'Worked', 'failed': 'Failed after'}.get(run['status'], 'Stopped after')
+        return [f'{FAINT}{fit(f"  {word} {spell(b - a)} · {when(b)}", w)}{RESET}']
 
     def background_rows(self, w):
         """What the agent has running in the background, during its turn and after"""

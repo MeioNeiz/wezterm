@@ -3,7 +3,7 @@ thread, on the project, account, model and effort that cc-spawn picks for the sa
 from pathlib import Path
 
 from t3_client import T3Error, wait_until
-from t3_spawn import No, defaults, instance, project, selection
+from t3_spawn import No, added, defaults, instance, planned, project, selection
 from t3_view import Shell
 
 NATIVE = 3  # exit code: T3 cannot take it and nothing was started, so a native one is safe
@@ -26,7 +26,7 @@ def shell(client):
 def values(client, accounts, projects, provider, cwd, account='', model='', effort=''):
     """What the panel starts on, and every model on offer. No when T3 cannot take it"""
     driver, cwd = 'codex' if provider == 'codex' else 'claudeAgent', Path(cwd).resolve()
-    place, root = project(projects, cwd)
+    place, root = planned(projects, cwd)
     home = ''
     if driver == 'claudeAgent':
         accounts.load([str(root)])
@@ -57,9 +57,13 @@ def values(client, accounts, projects, provider, cwd, account='', model='', effo
 def prepare(app, args):
     """Opens the box in `app`, not running yet. Says why not, else ''"""
     try:
-        first = shell(app.client)
-        found, offers = values(app.client, app.accounts, first, args.new, Path.cwd(),
+        first, cwd = shell(app.client), Path.cwd().resolve()
+        found, offers = values(app.client, app.accounts, first, args.new, cwd,
                                args.account, args.model, args.effort)
+        if not found['project']:  # last, as a native one needs none
+            first = added(app.client, lambda: shell(app.client), cwd)
+            place, root = project(first, cwd)
+            found.update(project=place['id'], folder='' if cwd == root else str(cwd))
     except (No, T3Error) as error:
         return str(error)
     app.shell.projects.update(first.projects)

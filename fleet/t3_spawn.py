@@ -146,15 +146,80 @@ def checkout(cwd):
     return Path(common).parent if common.endswith('/.git') else None
 
 
-def project(shell, cwd):
-    """The nearest project around the folder, or around the repository it is a worktree of"""
+def repository(cwd):
+    """The checkout a project would be made of: of a submodule the one it is part of. None for
+    one around the home folder too, or all there would be its project"""
+    main = checkout(cwd)
+    if not main and (above := git(cwd, 'rev-parse', '--show-superproject-working-tree')):
+        return repository(Path(above))
+    return None if main in Path.home().resolve().parents else main
+
+
+def nearest(shell, cwd):
+    """The project around this folder in its own checkout, then around the repository that is a
+    worktree of: worktrees lie anywhere, also in another project. The one on the home folder
+    also takes what is in no repository and no project"""
     roots = {Path(p['workspaceRoot']).resolve(): p for p in shell.projects.values()
              if p.get('workspaceRoot') and not p.get('archivedAt')}
-    for start in (cwd, checkout(cwd)):
-        for folder in (start, *start.parents) if start else ():
-            if folder in roots:
-                return roots[folder], folder
+    main, home = repository(cwd), Path.home().resolve()
+    around = [cwd, *cwd.parents]
+    if main:
+        top = Path(git(cwd, 'rev-parse', '--show-toplevel') or cwd)
+        around = [f for f in around if f == top or top in f.parents] + [main, *main.parents]
+    else:
+        around.append(home)
+    folder = next((f for f in around if f in roots), None)
+    return folder and (roots[folder], folder)
+
+
+def project(shell, cwd):
+    if found := nearest(shell, cwd):
+        return found
     raise No(f'no T3 project for {cwd} (t3 project add {checkout(cwd) or cwd})')
+
+
+def missing(shell, cwd):
+    """The folder to add so that `cwd` can run in T3, None when nothing is. A repository is a
+    project of its own, all else is in the one on the home folder: a project takes in every
+    repository two folders down, eight of them for a Windows profile, over /mnt/c"""
+    home, main, found = Path.home().resolve(), repository(cwd), nearest(shell, cwd)
+    if found and (found[1] != home or main in (None, home)):
+        return None
+    return main or home
+
+
+def planned(shell, cwd):
+    """project(), without an id while added() still has to make it"""
+    want = missing(shell, cwd)
+    return ({'id': ''}, want) if want else project(shell, cwd)
+
+
+def added(client, read, cwd):
+    """The projects read() gives, with one for `cwd`"""
+    shell = read()
+    want = missing(shell, cwd)
+    if not want:
+        return shell
+    try:
+        if want == Path.home().resolve() and not (want/'t3.json').exists():
+            # T3 takes every repository two folders down into a project, and on macOS its look
+            # into Documents and the like asks for permission. '.' is none of them
+            (want/'t3.json').write_text('{\n  "ignoreRepositories": ["."]\n}\n')
+        done = subprocess.run([client.t3, 'project', 'add', '--base-dir', client.base, str(want)],
+                              capture_output=True, text=True, timeout=30,
+                              stdin=subprocess.DEVNULL)
+        why = (done.stderr or done.stdout).strip().splitlines()[-1:] if done.returncode else ''
+    except (OSError, subprocess.TimeoutExpired) as error:
+        why = [str(error)]
+
+    def there():
+        nonlocal shell
+        shell = read()
+        return missing(shell, cwd) is None
+    # Refused also when another start was first with it
+    if not wait_until(there, 1 if why else 10, 0.2) and not nearest(shell, cwd):
+        raise No(f'T3 did not add {want}: {(why or ["no answer"])[0]}')
+    return shell
 
 
 def instance(config, driver, home):
@@ -273,7 +338,7 @@ def make(t3, a, dry=False):
     driver = 'codex' if a.provider == 'codex' else 'claudeAgent'
     cwd = Path(a.cwd).resolve()
     usual = defaults(driver, a.home, cwd)
-    place, root = project(t3.shell, cwd)
+    place, root = planned(t3.shell, cwd)
     if a.name:
         # Of a launch T3 went away in: about to be removed, so its name is free
         left = [note.get('drop') for _, note in notes()]
@@ -297,7 +362,13 @@ def make(t3, a, dry=False):
     tid, branch, folder = new_id('thread:'), '', cwd
     title = a.name or f'{a.provider}-{tid[-6:]}'
     if a.worktree is not None:
-        folder, branch = worktree(cwd, a.worktree or fold(title), dry, a.base)
+        folder, branch = worktree(cwd, a.worktree or fold(title), True, a.base)
+    if not dry:
+        # Last, so that a start that ends in none or a native one leaves no project
+        if not place['id']:
+            place, root = project(added(t3.client, lambda: t3.shell, cwd), cwd)
+        if a.worktree is not None:
+            folder, branch = worktree(cwd, a.worktree or fold(title), False, a.base)
     level = next((o['value'] for o in chosen['options'] if o['id'] in EFFORTS), '')
     made = types.SimpleNamespace(id=tid, folder=str(folder), branch=branch, title=title,
                                  model=chosen['model'], effort=level)

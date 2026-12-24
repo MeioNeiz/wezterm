@@ -24,8 +24,9 @@ import context_budget
 from blocked import missed, only_blocked
 from codex_fleet import (BIN, CC, ID, RECORDS, ROOT, TRANSFERS, atomic, brief, check, data, lock,
                          frozen_at, offline, read, role_context, row_for, run, verify)
+import t3_safety
 from t3_client import T3Error, Uncertain, Unsent
-from t3_link import THREADS, asking, find, known, links, load, named, save
+from t3_link import THREADS, asking, find, known, links, load, named, owned, save
 from t3_setup import ACCESS
 from t3_view import clean, fold
 
@@ -52,22 +53,23 @@ class Look:
 
     def __init__(self, sid, given=None):
         self.sid, self.thread, self.pid = sid, None, ''
-        owned = known(sid) or next((r for r in links() if r['sid'] == sid), None)
-        if owned:
-            self.of_t3(owned)
+        there = owned(sid) or next((r for r in links() if r['sid'] == sid), None)
+        # A terminal that has it open is where it works: T3 calls the thread idle meanwhile
+        if there and not t3_safety.holder(sid):
+            self.of_t3(there)
         else:
             self.native(given)
 
-    def of_t3(self, owned):
+    def of_t3(self, there):
         with asking() as t3:
-            t = find(t3, owned['thread'])
+            t = find(t3, there['thread'])
             check(t.sid() == self.sid, 'the thread has moved to another session')
             where = t.thread.get('worktreePath') or (t3.shell.projects.get(
                 t.thread.get('projectId')) or {}).get('workspaceRoot')
         newest = max(t.runs.values(), key=lambda r: r['ordinal'], default={})
         self.thread = t.id
         self.provider = 'codex' if t.driver() == 'codex' else 'claude'
-        self.name, self.cwd = fold(named(t.thread)), where or owned['cwd']
+        self.name, self.cwd = fold(named(t.thread)), where or there['cwd']
         self.stopped = t.state() in STOPPED and not t.queued()
         self.state = t.state()
         self.stamp = f"t3 {newest.get('ordinal', 0)} {newest.get('status', '')}"
@@ -353,9 +355,9 @@ def start(o):
     sid = o['sid']
     check(not (TRANSFERS/sid).exists(), 'already transferred or pending. See cc-codex status')
     check(not held(sid), 'source held')
-    src = Look(sid, o['row'])
-    lead = leader(src)
     try:
+        src = Look(sid, o['row'])
+        lead = leader(src)
         name = o['name'] or free(src.name, names())
     except (T3Error, OSError) as error:
         raise NotT3(str(error)) from None

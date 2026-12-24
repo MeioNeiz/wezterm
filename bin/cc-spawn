@@ -57,9 +57,11 @@ cc-spawn - start a Claude session in a new pane, with a task
   --ask              request permission prompts explicitly
   --t3               as a T3 Code thread shown in cc-t3-ui, in full access. The default for
                      the providers named in ~/.config/wezterm/t3-default, one line:
-                     claude, codex or both. What T3 cannot do (no server, no project for
-                     the folder, no provider on the account; --resume, --fork, --replace,
-                     --ask, --fleet-ui) starts native and says why
+                     claude, codex or both. A repository T3 does not know
+                     becomes a project, any other folder runs in the one on the home
+                     folder. What T3 cannot do (no server, no provider on the account;
+                     --resume, --fork, --replace, --ask, --fleet-ui) starts native and
+                     says why
   --native           in its own terminal UI, whatever that file says
   --managed          no effect, accepted for older commands: --codex already gives it
   --fleet-ui         use the WezTerm Fleet footer for this Codex launch

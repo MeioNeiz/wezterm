@@ -285,11 +285,12 @@ cmd_last() {
 		target=$(resolve .) || exit 1
 	fi
 
-	IFS=$'\x1f' read -r sid cwd name state seen < <(
+	local at
+	IFS=$'\x1f' read -r sid cwd name state seen at < <(
 		"$ROSTER" --row "$target" |
-			awk -F'\t' '{ printf "%s\x1f%s\x1f%s\x1f%s\x1f%s", $1, $6, $2, $3, $8 }'
+			awk -F'\t' '{ printf "%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s", $1, $6, $2, $3, $8, $5 }'
 	)
-	if [[ -z ${sid:-} ]] && t3_only "" "$target" || { [[ -n ${sid:-} ]] && t3_owned "$sid"; }; then
+	if [[ -z ${sid:-} ]] && t3_only "" "$target" || { [[ -n ${sid:-} ]] && t3_owned "$sid" "$at"; }; then
 		$json && reply=--json || reply=""
 		"$HOME/.claude/bin/cc-codex" t3 last "${sid:-$target}" ${reply:+"$reply"}
 		return
@@ -510,9 +511,11 @@ t3_only() { # $1: its words, $2: target, $3: sid when it had a row
 }
 
 # T3 says what a thread of its own said, in a pane or not
-t3_owned() { # $1: sid
+t3_owned() { # $1: sid, $2: its pane. One without a pane may be a thread no window has shown
+	local op=known
+	[[ ${2:-} != - ]] || op=owned
 	[[ ! -r $HOME/.codex/fleet/records/$1.json ]] &&
-		"$HOME/.claude/bin/cc-codex" t3 known "$1" >/dev/null 2>&1
+		"$HOME/.claude/bin/cc-codex" t3 "$op" "$1" >/dev/null 2>&1
 }
 
 cmd_send() {
@@ -568,7 +571,7 @@ cmd_send() {
 		die "refused: unverified receiver"
 	else
 		IFS=$'\x1f' read -r sid name _ _ pane _ <<<"${row//$'\t'/$'\x1f'}"
-		[[ $pane == - ]] && t3_owned "$sid" && thread=$sid
+		[[ $pane == - ]] && t3_owned "$sid" - && thread=$sid
 	fi
 	rm -f "$said"
 	if [[ -n $thread ]] || { [[ $pane =~ ^[0-9]+$ ]] || die "refused: receiver has no pane"
@@ -1374,7 +1377,7 @@ cmd_wait() {
 	if row=$("$ROSTER" --row "$target" 2>&1); then
 		sid=${row##*$'\n'}
 		sid=${sid%%$'\t'*}
-		! t3_owned "$sid" || { "$HOME/.claude/bin/cc-codex" t3 wait "$sid" "$state" "$timeout"; return; }
+		! t3_owned "$sid" "$(cut -f5 <<<"${row##*$'\n'}")" || { "$HOME/.claude/bin/cc-codex" t3 wait "$sid" "$state" "$timeout"; return; }
 	elif t3_only "$row" "$target" && "$HOME/.claude/bin/cc-codex" t3 find "$target" >/dev/null 2>&1; then
 		"$HOME/.claude/bin/cc-codex" t3 wait "$target" "$state" "$timeout"
 		return

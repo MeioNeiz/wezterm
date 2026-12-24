@@ -20,6 +20,7 @@ from t3_vim import Vim  # noqa: E402
 
 # Never the clipboard of whoever runs this
 t3_images.WINDOWS = Path(os.devnull)/'none'
+t3_images.ON_MAC = False
 FAMILY = '👩\u200d👧'
 
 

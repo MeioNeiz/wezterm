@@ -12,12 +12,14 @@ import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 from unittest.mock import Mock, patch
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO/'fleet'))
 import t3_client  # noqa: E402
+import t3_handover  # noqa: E402
 import t3_images  # noqa: E402
 import t3_input  # noqa: E402
 import t3_link  # noqa: E402
@@ -40,6 +42,7 @@ from t3_view import (  # noqa: E402
 t3_vim.SETTINGS = Path(os.devnull)
 # Nor their clipboard
 t3_images.WINDOWS = Path(os.devnull)/'none'
+t3_images.ON_MAC = False
 SID = '00000001-0000-4000-8000-000000000000'
 
 
@@ -7886,6 +7889,106 @@ class SendNow(unittest.TestCase):
                          ('queued as its next turn', None, [], 'm2'))
 
 
+class Times(Pointer):
+    """When each message was said, and when the last turn ended"""
+
+    def at(self, hour, minute, days=0):
+        there = datetime.now().replace(hour=hour, minute=minute, second=0, microsecond=0)
+        return (there - timedelta(days=days)).astimezone(timezone.utc).isoformat()
+
+    def talk(self, *items):
+        """(type, text, when it was said)"""
+        app = self.app()
+        t = app.thread
+        run = next(iter(t.runs.values()))
+        t.turnItems.clear()
+        for n, (kind, text, at) in enumerate(items):
+            t.turnItems[f'i{n}'] = dict(
+                id=f'i{n}', type=kind, text=text, ordinal=n, runId=run['id'], createdBy='user',
+                status='completed', completedAt=at, updatedAt=at)
+        app.cache.clear()
+        t.timeline = None
+        return app, run
+
+    def test_at_the_end_of_each_message(self):
+        app, _ = self.talk(('user_message', 'hello', self.at(9, 5)),
+                           ('assistant_message', 'One line.\n\nAnd the end.', self.at(9, 7)),
+                           ('user_message', 'words ' * 60, self.at(23, 10, 1)))
+        rows = [r.rstrip() for r in self.paint(app)]
+        said = next(r for r in rows if '❯ hello' in r)
+        self.assertRegex(said, r'hello +09:05$')
+        self.assertRegex(next(r for r in rows if 'And the end.' in r), r'end\. +09:07$')
+        self.assertNotRegex(next(r for r in rows if 'One line.' in r), r'\d\d:\d\d')
+        day = (datetime.now() - timedelta(days=1)).strftime('%a')
+        self.assertEqual(1, sum(r.endswith(f'{day} 23:10') for r in rows))
+
+    def test_one_that_fills_its_last_row(self):
+        for kind, text in (('user_message', 'x' * 70), ('assistant_message', 'x' * 72)):
+            app, _ = self.talk((kind, text, self.at(9, 5)))
+            rows = [r for r in app.lines(app.chat_items(), 0, 74) if r]
+            plain = [ANSI.sub('', r) for r in rows]
+            self.assertEqual('09:05', plain[-1].strip(), text)
+            self.assertTrue(all(width(r) <= 74 for r in rows))
+            app.cache.clear()
+            narrow = [ANSI.sub('', r) for r in app.lines(app.chat_items(), 0, 36) if r]
+            self.assertFalse(any(r.strip() == '09:05' for r in narrow))
+
+    def test_not_on_one_still_being_written(self):
+        app, _ = self.talk(('assistant_message', 'so far', self.at(9, 5)))
+        app.thread.turnItems['i0'].update(status='running', streaming=True, completedAt=None)
+        self.assertNotIn('09:05', '\n'.join(self.paint(app)))
+
+    def test_not_copied(self):
+        for kind, text in (
+                ('user_message', 'hello there'), ('assistant_message', 'hello there'),
+                ('user_message', 'x' * 116), ('assistant_message', 'x' * 118),
+                ('user_message', 'words ' * 60), ('assistant_message', 'words ' * 60),
+                ('assistant_message', 'See:\n\n```\n  a  =  1\n```'),
+                ('assistant_message', '- one\n- two'),
+                ('assistant_message', '| a | b |\n|---|---|\n| 1 | 2 |')):
+            got = []
+            for at in (self.at(9, 5), None):
+                app, _ = self.talk((kind, text, at))
+                self.assertEqual('09:05' in '\n'.join(self.paint(app)), bool(at))
+                end = app.size[1] - 1, len(app.body['rows'])
+                got.append(self.mouse(app, ('press', (0, 1)), ('drag', end), ('release', end)))
+            self.assertTrue(got[1])
+            self.assertEqual(*got)
+
+    def test_one_that_waited_has_when_it_was_sent(self):
+        app, _ = self.talk(('user_message', 'hello', self.at(9, 5)))
+        app.thread.turnItems['i0']['messageId'] = 'm'
+        app.thread.messages['m'] = dict(id='m', createdAt=self.at(9, 1))
+        self.assertIn('09:01', '\n'.join(self.paint(app)))
+
+    def test_a_day_later(self):
+        app, _ = self.talk(('user_message', 'hello', self.at(9, 5)))
+        self.paint(app)
+        app.today, kept = 'another', app.cache
+        kept['i0'] = (*kept['i0'][:2], ['old'])
+        self.assertIn('hello', '\n'.join(self.paint(app)))
+
+    def test_the_last_turn(self):
+        app, run = self.talk(('user_message', 'hello', self.at(9, 5)))
+        app.thread.checkpoints.clear()
+        for status, words in (('completed', 'Worked 2m10s · 11:54'),
+                              ('interrupted', 'Stopped after 2m10s · 11:54'),
+                              ('failed', 'Failed after 2m10s · 11:54')):
+            end = datetime.fromisoformat(self.at(11, 54))
+            run.update(status=status, completedAt=end.isoformat(),
+                       startedAt=(end - timedelta(seconds=130)).isoformat())
+            self.assertIn(words, '\n'.join(self.paint(app)))
+        # One taken back out of the queue was no turn
+        app.thread.runs['back'] = dict(run, id='back', ordinal=run['ordinal'] + 1, startedAt=None,
+                                       status='cancelled')
+        self.assertIn('Failed after 2m10s', '\n'.join(self.paint(app)))
+        del app.thread.runs['back']
+        run.update(status='running', completedAt=None)
+        page = '\n'.join(self.paint(app))
+        self.assertIn('Working', page)
+        self.assertNotIn('Worked', page)
+
+
 class UsagePanel(Pointer):
     """/usage: the newest figure of each window, and nothing to the agent"""
 
@@ -8093,6 +8196,17 @@ class UsagePanel(Pointer):
         app.listed = lambda key, fetch: [dict(name='usage', hint='', about='theirs', put='/usage')]
         found = [r for r in app.commands() if r['name'] == 'usage']
         self.assertEqual([True], [r.get('ours') for r in found])
+
+
+class HandoverSource(unittest.TestCase):
+    def test_a_t3_thread_open_in_a_terminal_is_judged_there(self):
+        for pid, want in ((None, 'of_t3'), (42, 'native')):
+            with mock.patch.object(t3_handover, 'owned', return_value={'thread': 't:1'}), \
+                    mock.patch.object(t3_handover.t3_safety, 'holder', return_value=pid), \
+                    mock.patch.object(t3_handover.Look, 'of_t3') as of_t3, \
+                    mock.patch.object(t3_handover.Look, 'native') as native:
+                t3_handover.Look('a' * 8)
+            self.assertEqual((of_t3.called, native.called), (want == 'of_t3', want == 'native'))
 
 
 if __name__ == '__main__':

@@ -71,7 +71,7 @@ cc-handover - hand a session's work to a fresh one
                                      the fresh one is a T3 thread, from any source. It
                                      accepts the work by name, then the old one closes
                                      (one in T3 is archived) and it takes the name.
-                                     --native: not, whatever t3-default says
+                                     The default for a source in T3. --native: not
   cc-handover [T] --new --keep       the source stays open while Jacob types in it, and
                                      closes 10 min after he last did (!ccx in the new
                                      one closes it sooner)
@@ -567,7 +567,8 @@ bridge=false
 [[ $account != codex ]] || { account=""; provider=codex; }
 [[ -n $provider ]] && bridge=true
 [[ -z $account || $provider != codex ]] || die "cannot combine Codex with a Claude account"
-# Into T3 when asked, or when t3-default says `handover` beside the provider
+# Into T3 when asked, when the source is there, or when t3-default says `handover` beside
+# the provider
 if [[ $action != new ]] || $gather; then
 	[[ $t3 != true ]] || die "--t3 goes with --new and one session"
 	t3=false
@@ -576,7 +577,10 @@ elif [[ -z $t3 ]]; then
 	kind=$provider
 	[[ -n $kind ]] || kind=$(cc-roster --provider "${rows[0]%%$'\t'*}" 2>/dev/null)
 	switch=" $(tr 'A-Z,\r\n' 'a-z   ' 2>/dev/null <"$HOME/.config/wezterm/t3-default") "
-	[[ $switch == *" handover "* && $switch == *" ${kind:-claude} "* ]] && t3=true t3_auto=--auto
+	if [[ $switch == *" handover "* && $switch == *" ${kind:-claude} "* ]] ||
+		"$HOME/.claude/bin/cc-codex" t3 owned "${rows[0]%%$'\t'*}" >/dev/null 2>&1; then
+		t3=true t3_auto=--auto
+	fi
 fi
 for row in "${rows[@]}"; do
 	source_id=${row%%$'\t'*}
@@ -585,7 +589,7 @@ for row in "${rows[@]}"; do
 	if [[ $action == new || $action == to ]]; then
 		[[ ! -e $HOME/.codex/fleet/transfers/$source_id ]] || die "transfer recorded, check cc-codex status"
 		if IFS=$'\t' read -r _ _ t3_driver _ \
-			< <("$HOME/.claude/bin/cc-codex" t3 known "$source_id" 2>/dev/null) &&
+			< <("$HOME/.claude/bin/cc-codex" t3 owned "$source_id" 2>/dev/null) &&
 			[[ $t3_driver == codex ]] && ! $t3; then
 			die "a Codex thread in T3 goes to another T3 thread only: --new --t3"
 		fi
@@ -636,7 +640,7 @@ into_t3() {
 self=${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}
 if $t3 && { [[ -n $hand_note ]] || ! $ask_note || $dry || [[ ${rows[0]%%$'\t'*} != "$self" ]]; }; then
 	into_t3
-	[[ ${t3_driver:-} != codex ]] || exit 1
+	[[ ${t3_driver:-} != codex ]] || die "a Codex thread in T3 goes to another T3 thread only"
 	t3=false
 fi
 [[ -z $model$effort ]] || $t3 || die "--model and --effort go with --t3"

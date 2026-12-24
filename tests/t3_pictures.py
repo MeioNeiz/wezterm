@@ -3,9 +3,11 @@ The clipboard is a script of the test's own, never the one of whoever runs this.
 import base64
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -130,6 +132,55 @@ class Boxes(unittest.TestCase):
                 self.assertEqual((e.text, e.at), (f'see {new} now', want))
 
 
+@unittest.skipUnless(sys.platform == 'darwin', 'a Mac')
+class MacClipboard(unittest.TestCase):
+    """On a pasteboard of its own: Jacob's is neither read nor changed"""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.board = f"NSPasteboard.pasteboardWithName('t3-test-{os.getpid()}')"
+        script = t3_images.MAC.replace('$.%s', f'$.{self.board}') + '//%s'
+        for name, value in (('MAC', script), ('ON_MAC', True)):
+            p = patch.object(t3_images, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, script):
+        subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', "ObjC.import('AppKit');"
+                        f'const p = $.{self.board}; p.clearContents; {script}'],
+                       check=True, capture_output=True)
+
+    def file(self, name):
+        (self.home/name).write_bytes(PNG)
+        return json.dumps(str(self.home/name))
+
+    def test_a_picture_as_png_or_tiff(self):
+        path = self.file('a.png')
+        self.put(f"p.setDataForType($.NSData.dataWithContentsOfFile({path}), 'public.png')")
+        [(name, data)] = t3_images.from_clipboard()
+        self.assertRegex(name, r'^clipboard-\d{6}\.png$')
+        self.assertEqual(data, PNG)
+        self.put(f"p.setDataForType($.NSImage.alloc.initWithContentsOfFile({path})"
+                 ".TIFFRepresentation, 'public.tiff')")
+        self.assertTrue(t3_images.from_clipboard()[0][1].startswith(b'\x89PNG'))
+
+    def test_files_from_finder(self):
+        urls = ','.join(f'$.NSURL.fileURLWithPath({self.file(n)})' for n in ('a b.png', 'é.png'))
+        self.put(f'p.writeObjects($([{urls}]))')
+        names = [unicodedata.normalize('NFC', n) for n, _ in t3_images.from_clipboard()]
+        self.assertEqual(names, ['a b.png', 'é.png'])
+
+    def test_no_picture_says_no_more_than_its_kind(self):
+        for script, words in (("p.setStringForType($('secret'), 'public.utf8-plain-text')",
+                               'only text: cmd-v pastes it'), ('', 'no image on the clipboard')):
+            self.put(script)
+            with self.assertRaises(T3Error) as why:
+                t3_images.from_clipboard()
+            self.assertIn(words, str(why.exception))
+            self.assertNotIn('secret', str(why.exception))
+
+
 class Box(Started):
     def app(self, tid='claude'):
         app = super().app(tid)
@@ -142,9 +193,10 @@ class Box(Started):
         return app
 
     def windows(self, *rows, **kw):
-        p = patch.object(t3_images, 'WINDOWS', fake(self.home, *rows, **kw))
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (patch.object(t3_images, 'WINDOWS', fake(self.home, *rows, **kw)),
+                  patch.object(t3_images, 'ON_MAC', False)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def process(self, app):
         while not app.events.empty():
@@ -271,7 +323,7 @@ class Box(Started):
         with patch.object(t3_images, 'WINDOWS', self.home/'none'):
             app.key('key', 'c-v')
             self.read(app)
-            self.assertIn('from Windows only', app.footer(120))
+            self.assertIn('from Windows or a Mac only', app.footer(120))
 
     def test_a_message_without_the_image_it_was_for_is_not_sent(self):
         app = self.app()
