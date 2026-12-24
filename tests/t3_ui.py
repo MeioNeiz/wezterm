@@ -9,7 +9,7 @@ import time
 import unittest
 
 from t3_server import REPO, Case, Server, enter, new_id, wait_until
-from t3_client import T3Error  # noqa: E402
+from t3_client import GONE_IN, T3Error  # noqa: E402
 
 TEXTS = ('user_message', 'assistant_message')
 
@@ -936,6 +936,32 @@ class Talking(Case):
                     with self.assertRaises(T3Error):
                         client.command('queued-run.cancel', cid, threadId=t.id, runId=run)
 
+    def test_what_t3_says_to_moving_a_message_up(self):
+        """After the one no it is in a turn, after the other it still waits"""
+        t = self.server.start('hello', 'Moved up')
+        self.assertTrue(settled(t))
+        client, ended = self.server.client, t.ordered()[-1]['id']
+        send = lambda text: client.command(
+            'message.dispatch', threadId=t.id, messageId=new_id(), text=text, attachments=[],
+            dispatchMode={'type': 'queue_after_active'}, createdBy='user', creationSource='web')
+        send('slower')
+        self.assertTrue(wait_until(lambda: 'slower' in self.server.prompts(t.sid()), 15))
+        send('later')
+        self.assertTrue(wait_until(t.queued))
+        run, now = t.queued()[0]['id'], t.active()['id']
+        up = lambda target: client.command('queued-message.promote-to-steer', threadId=t.id,
+                                           queuedRunId=run, targetRunId=target)
+        with self.assertRaises(T3Error) as no:
+            up(ended)
+        self.assertFalse(str(no.exception).endswith(GONE_IN), no.exception)
+        self.assertEqual([r['id'] for r in t.queued()], [run])
+        up(now)
+        with self.assertRaises(T3Error) as no:
+            up(now)
+        self.assertTrue(str(no.exception).endswith(GONE_IN), no.exception)
+        self.assertTrue(wait_until(lambda: 'later' in self.server.prompts(t.sid())))
+        self.assertEqual(self.server.prompts(t.sid()).count('later'), 1)
+
     def test_a_message_sends_the_held_ones_too(self):
         t = self.server.start('hello', 'Held too')
         self.assertTrue(settled(t))
@@ -951,6 +977,34 @@ class Talking(Case):
         u.send('and this\r')
         u.until('Echo: and this')
         u.until('Echo: first held')
+
+    def test_held_ones_go_in_before_what_is_sent_after_them(self):
+        for keys, more in (('one more\rand another\r', ['one more', 'and another']),
+                           ('\x1bq', [])):
+            t = self.server.start('hello', 'Held first')
+            self.assertTrue(settled(t))
+            u = self.ui(t.id)
+            u.until('Echo: hello')
+            u.send('slow\r')
+            self.assertTrue(wait_until(lambda: 'slow' in self.server.prompts(t.sid()), 15))
+            u.until('Working')
+            held = ['slower held', 'second held', 'third held']
+            for text in held:
+                u.send(text + '\t')
+                u.until(f'❯ {text}')
+            self.assertTrue(wait_until(lambda: len(t.queued()) == 3))
+            u.send('\x1b')
+            u.until('Queue held · alt-q or a new message sends it')
+            u.until(lambda s: '● idle' in s)
+            u.send(keys)
+            read = lambda: self.server.prompts(t.sid())[2:]
+            for _ in range(100):
+                u.pump(.05)
+                if len(read()) >= len(held + more):
+                    break
+            self.assertEqual(read(), held + more)
+            self.assertEqual(len([r for r in t.runs.values() if r['status'] == 'running']), 1)
+            u.close(signal.SIGTERM)
 
     def test_the_lists_over_the_box(self):
         skill = self.server.repo/'.claude/skills/deploy/SKILL.md'
@@ -1084,6 +1138,19 @@ class Talking(Case):
             u.send('\x1b')
             # The fake answers what it had not read before the stop
             u.until(lambda s: f'Echo: turn {n}' in s and '● idle' in s)
+
+    def test_several_in_a_row_are_read_in_the_order_typed(self):
+        """From before the turn runs until it does, which is when T3 takes them in two ways"""
+        t, u = self.open('In a row')
+        u.until('Echo: hello')
+        said = [f'm{n}' for n in range(6)]
+        for text in ('slower', *said):
+            u.send(text + '\r')
+            u.pump(.05)
+        got = lambda: [p for p in self.server.prompts(t.sid()) if p in said]
+        wait_until(lambda: len(got()) >= len(said), 20)
+        self.assertEqual(got(), said)
+        self.assertEqual(len([r for r in t.runs.values() if r['status'] != 'cancelled']), 2)
 
     def test_a_message_moves_a_running_command_to_the_background(self):
         t, u = self.open('Moved')

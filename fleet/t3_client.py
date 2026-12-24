@@ -25,6 +25,7 @@ LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 MAX_FRAME = 256 * 1024 * 1024
 RUNTIME = ('approval-required', 'auto-accept-edits', 'auto', 'full-access')
 INTERACTION = ('default', 'plan')
+GONE_IN = 'is not queued.'  # the end of T3's no to moving up a message a turn already has
 
 
 class T3Error(Exception):

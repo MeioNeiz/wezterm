@@ -2742,7 +2742,8 @@ class Recall(Busy):
         for status, ago, cuts in (('starting', None, False), ('running', 0, False),
                                   ('running', 5, True)):
             app = self.running()
-            app.thread.turnItems = {}
+            app.thread.turnItems = {'n': dict(id='n', ordinal=9, runId='run', status='completed',
+                                              type='notification')}
             app.thread.runs['run'].update(status=status, startedAt=ago is not None and (
                 now - timedelta(seconds=ago)).isoformat() or None)
             app.key('text', 'now')
@@ -2794,6 +2795,197 @@ class Recall(Busy):
                    if c.args[0] == 'queued-message.promote-to-steer']
             self.assertEqual([(c.kwargs['queuedRunId'], c.kwargs['targetRunId']) for c in got],
                              [('q', run) for run in asks], key)
+
+    def in_a_row(self, answers=()):
+        """Three sent one after the other, and what T3 was told: a queue row by its message"""
+        app, told = self.running(), []
+        app.do = lambda run, done: done(self.tried(run))
+        app.guard = lambda *a: lambda: None
+        answers = list(answers)
+
+        def command(kind, *a, **k):
+            told.append((k.get('text') or k['queuedRunId'], k.get('deliveryIntent', '')
+                         if kind == 'message.dispatch' else kind.partition('-to-')[2]))
+            if kind != 'message.dispatch' and answers and (answer := answers.pop(0)):
+                raise answer
+        app.client.command = command
+        for text in ('one', 'two', 'three'):
+            app.key('text', text)
+            app.key('key', 'enter')
+        self.mids = list(app.eager)
+        return app, told
+
+    @staticmethod
+    def tried(run):
+        try:
+            return run()
+        except Exception as error:
+            return error
+
+    def in_t3(self, app, kind, **payload):
+        app.on_t3(app.stream(app.thread), dict(
+            kind='event', sequence=app.thread.sequence + 1, event=dict(
+                type=kind + '.updated', payload=payload)))
+
+    def queued_in_t3(self, app, n, status='queued'):
+        self.in_t3(app, 'run', id=f'q{n}', ordinal=20 + n, queuePosition=n, status=status,
+                   userMessageId=self.mids[n])
+
+    def test_no_message_passes_one_that_still_waits(self):
+        app, told = self.in_a_row()
+        # Whether T3 steered or queued the first is not known yet
+        self.assertEqual(told, [('one', 'auto'), ('two', ''), ('three', '')])
+        del told[:]
+        for n in range(3):
+            self.queued_in_t3(app, n)
+        # Its yes is no proof that it has gone in. That it left the queue is
+        for n in range(3):
+            self.assertEqual([row for row, _ in told], [f'q{i}' for i in range(n + 1)])
+            self.queued_in_t3(app, n, 'cancelled')
+        del told[:]
+        app.key('text', 'four')
+        app.key('key', 'enter')
+        self.assertEqual(told, [('four', 'auto')])
+
+    def three_queued(self, *answers):
+        app, told = self.in_a_row(answers)
+        app.thread.messages.update({mid: dict(id=mid, text=text, createdBy='user')
+                                    for mid, text in zip(self.mids, ('one', 'two', 'three'))})
+        app.thread.runs.update({f'q{n}': dict(id=f'q{n}', ordinal=20 + n, queuePosition=n,
+                                              status='queued', userMessageId=self.mids[n])
+                                for n in range(3)})
+        del told[:]
+        app.hurry()
+        self.assertEqual([row for row, _ in told], ['q0'])
+        del told[:]
+        return app, told
+
+    @staticmethod
+    def waiting(app):
+        app.size = 35, 100
+        return [ANSI.sub('', row).rstrip() for row in app.waiting_rows(100)]
+
+    def test_what_t3_does_not_move_up_stays_queued_and_in_order(self):
+        for answer, again in ((t3_client.Uncertain('no answer'), ['q0']),
+                              (t3_client.Unsent('not connected to T3'), ['q0']),
+                              (t3_client.T3Error('Target run r cannot be steered.'), [])):
+            app, told = self.three_queued(answer)
+            self.assertEqual(self.waiting(app), ['❯ one', '❯ two', '❯ three',
+                                                 '  ⎿  Queued · ctrl-enter to send now'], answer)
+            app.hurry()
+            self.assertEqual([row for row, _ in told], again, answer)
+            # The next turn starts with the first, and is given the others
+            del told[:]
+            app.thread.runs['run']['status'] = 'completed'
+            app.thread.runs['q0']['status'] = 'running'
+            for n in (1, 2):
+                app.hurry()
+                self.assertEqual([row for row, _ in told], [f'q{i + 1}' for i in range(n)], answer)
+                self.assertEqual(self.waiting(app), ['❯ two', '❯ three'][n - 1:], answer)
+                app.thread.runs[f'q{n}']['status'] = 'cancelled'
+
+    def test_moved_up_as_typed_whatever_order_t3_queues_them_in(self):
+        app, told = self.three_queued()
+        app.thread.runs['q0']['status'] = 'cancelled'
+        app.thread.runs['run']['status'] = 'completed'
+        app.thread.runs['next'] = dict(id='next', ordinal=15, status='starting')
+        # Too late for the turn that ended: T3 puts it behind the others
+        app.thread.runs['again'] = dict(app.thread.runs['q0'], id='again', queuePosition=9,
+                                        ordinal=30, status='queued')
+        for want in ('again', 'q1', 'q2'):
+            app.hurry()
+            self.assertEqual(told[-1][0], want)
+            app.thread.runs[want]['status'] = 'cancelled'
+
+    def test_what_is_held_goes_first_and_in_the_same_turn(self):
+        now = [('queue.resume', None), ('message.dispatch', 'and this')]
+        for key, want in (('enter', now), ('m-q', now[:1])):
+            app = self.queue('one', '/compact', 'two', queueHeld=True)
+            app.thread.runs['run']['status'] = 'completed'
+            app.do = lambda run, done: done(run())
+            app.guard = lambda *a: lambda: told.append(('guard', None))
+            told, app.client.command = [], Mock(side_effect=lambda kind, *a, **kw: told.append(
+                (kind, kw.get('text'))))
+            if key != 'm-q':
+                app.key('text', 'and this')
+            app.key('key', key)
+            self.assertEqual([x for x in told if x[0] != 'guard'], want, key)
+            self.assertEqual(told[0][0] == 'guard', key != 'm-q')
+            self.assertEqual(list(app.eager)[:2], ['m0', 'm2'], key)
+            self.assertEqual(len(app.eager), 2 + (key == 'enter'), key)
+            if key == 'enter':
+                self.assertNotIn('deliveryIntent', app.client.command.call_args.kwargs)
+
+    def test_a_held_queue_puts_nothing_into_a_turn_that_asks_or_stops(self):
+        for state, intent in (('asks', None), ('stops', None), ('runs', 'auto')):
+            app = self.queue('/compact', queueHeld=True)
+            app.guard = lambda *a: lambda: None
+            app.do = lambda run, done: done(run())
+            app.client.command = Mock()
+            if state == 'asks':
+                app.thread.pending = lambda: [(dict(id='r', status='pending'), {})]
+            app.stopping = 'run' if state == 'stops' else None
+            app.put_in('new')
+            [sent] = [c for c in app.client.command.call_args_list if c.args[0] == 'message.dispatch']
+            self.assertEqual(sent.kwargs.get('deliveryIntent'), intent, state)
+
+    def test_a_held_queue_t3_does_not_let_go_of_loses_nothing(self):
+        for error, sent in ((t3_client.T3Error('Continue the limited thread first.'), 1),
+                            (t3_client.Unsent('not connected to T3'), 0)):
+            app = self.queue('one', queueHeld=True)
+            app.thread.runs['run']['status'] = 'completed'
+            app.guard = lambda *a: lambda: None
+
+            def do(run, done):
+                try:
+                    done(run())
+                except t3_client.T3Error as e:
+                    done(e)
+            app.do = do
+            told = []
+
+            def command(kind, *a, **kw):
+                if kind == 'queue.resume':
+                    raise error
+                told.append(kind)
+            app.client.command = command
+            app.key('text', 'and this')
+            app.key('key', 'enter')
+            self.assertEqual(len(told), sent)
+            self.assertEqual(app.editor.text, '' if sent else 'and this')
+
+    def test_one_sent_between_two_turns_is_for_the_next(self):
+        app = self.queue('one')
+        app.thread.runs['run']['status'] = 'completed'
+        self.assertEqual(self.sent(app, 'enter'), [True])
+        self.assertEqual(len(app.eager), 1)
+
+    def test_a_new_one_or_ctrl_enter_asks_for_a_refused_one_again(self):
+        no = t3_client.T3Error('Target run r cannot be steered.')
+        app, told = self.three_queued(no)
+        app.thread.turnItems['tool'] = dict(id='tool', ordinal=98, type='command_execution',
+                                            runId='run', status='running')
+        app.key('key', 'c-enter')
+        self.assertEqual([row for row, _ in told], ['q0'])
+        app, told = self.three_queued(no)
+        app.key('text', 'four')
+        app.key('key', 'enter')
+        self.assertEqual(told, [('four', '')])
+        self.mids.append(list(app.eager)[-1])
+        self.queued_in_t3(app, 3)
+        self.assertEqual([row for row, _ in told[1:]], ['q0'])
+
+    def test_one_that_has_gone_in_is_not_shown_as_queued(self):
+        app, _ = self.three_queued(t3_client.T3Error('Queued run q0 is not queued.'))
+        self.assertEqual(self.waiting(app), ['❯ one', '❯ two', '❯ three'])
+
+    def test_leaving_the_thread_asks_for_all_that_wait(self):
+        gone, no = (t3_client.T3Error(text) for text in (
+            'Queued run q0 is not queued.', 'Target run r cannot be steered.'))
+        for answer, asked in ((None, ['q0', 'q1', 'q2']), (gone, ['q0', 'q1', 'q2']), (no, ['q0'])):
+            app, told = self.three_queued(None, answer)
+            app.open(demo_id('codex'))
+            self.assertEqual([row for row, _ in told], asked)
 
     def test_a_stopping_turn_is_given_nothing(self):
         app = self.running()
