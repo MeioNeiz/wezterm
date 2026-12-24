@@ -8,8 +8,9 @@ import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
-from t3_agents import Agents
+from t3_agents import Agents, Both
 from t3_server import Terminal, enter, new_id, wait_until
 
 NATIVE = r'''#!/bin/bash
@@ -428,19 +429,18 @@ def main():
     tests = [cls(name) for cls in (Round, New, Replies, Presence, Lead, Down)
              for name in unittest.defaultTestLoader.getTestCaseNames(cls)
              if not words or any(w in f'{cls.__name__}.{name}' for w in words)]
-    Coord.begin()
 
     def run(test):
         began, result = time.time(), unittest.TestResult()
         test.run(result)
         print(f'{test.id()} {time.time() - began:.0f}s', flush=True)
         return result
-    try:
+
+    with closing(Both()) as Agents.server:
+        Coord.begin()
         with ThreadPoolExecutor(5) as pool:
             results = list(pool.map(run, [t for t in tests if not isinstance(t, Down)]))
         results += [run(t) for t in tests if isinstance(t, Down)]
-    finally:
-        Agents.server.close()
     bad = [x for r in results for x in r.errors + r.failures]
     for test, text in bad:
         print(f'FAIL: {test}\n{text}')

@@ -387,7 +387,14 @@ class Safe(Base):
         put(self.f.cc/'fleet/gathered/12', f'13\t{self.sid}\tfix-the-board\t{int(time.time())}\n')
         put(self.f.cc/'fleet/gathered/12.receiver', self.f.claude)
         put(self.f.cc/'fleet/gathered/12.confirmed', self.f.claude)
+        left = ('import sys; sys.path.insert(0, sys.argv[1]); import agent_mail as m\n'
+                'who = lambda kind, i: dict(kind=kind, id=i, name=i, host=m.host())\n'
+                'm.put(dict(v=1, id=sys.argv[2], at=1, to=who("claude", sys.argv[3]), reply_to=None,\n'
+                '           text="left for you", **{"from": who("user", "user")}))')
+        subprocess.run([sys.executable, '-B', '-c', left, REPO/'fleet', str(uuid.uuid4()), self.sid],
+                       env=self.f.env, check=True)
         self.assertIn('ccx closed 1: fix-the-board', self.cmd('ccx', WEZTERM_PANE='12'))
+        self.assertIn('left for you', self.cmd('cc-mail', 'read', '--all', CLAUDE_CODE_SESSION_ID=self.f.claude))
         self.assertEqual(self.f.log().strip(), 'kill-pane --pane-id 13')
 
     def test_mail_goes_to_the_thread(self):
@@ -397,6 +404,36 @@ class Safe(Base):
 
 
 @unittest.skipUnless(Path('/usr/bin/wezterm').exists(), 'needs Linux WezTerm')
+class Switch(unittest.TestCase):
+    def test_what_the_file_says(self):
+        import contextlib
+        import importlib.util
+        import io
+        import tempfile
+        from unittest import mock
+
+        # By path: this file has the same name
+        spec = importlib.util.spec_from_file_location('link', REPO/'fleet/t3_link.py')
+        t3_link = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(t3_link)
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home)/'t3-send'
+            for text, want, said in (
+                    (None, 'step', ''), ('', 'step', ''), ('# bundle\n\n', 'step', ''),
+                    ('bundle', 'bundle', ''), ('Bundle  Anna ben # tonight', 'bundle', ''),
+                    ('turn thread:1', 'turn', ''), ('bundle ben', 'step', ''),
+                    ('turn anna\nbundle', 'turn', ''), ('bundle\nturn anna', 'turn', ''),
+                    ('soon anna\nturn', 'turn', "'soon' is none of"), (b'\xff\xfe', 'step', 'so step')):
+                if text is not None:
+                    path.write_bytes(text if isinstance(text, bytes) else text.encode())
+                err = io.StringIO()
+                with self.subTest(text), mock.patch.object(t3_link, 'SWITCH', path), \
+                        contextlib.redirect_stderr(err):
+                    self.assertEqual(t3_link.how('thread:1', 'anna'), want)
+                    self.assertEqual(bool(err.getvalue()), bool(said))
+                    self.assertIn(said, err.getvalue())
+
+
 class Lua(Base):
     def test_saved_and_restored_as_the_ui(self):
         self.ui()
@@ -600,12 +637,13 @@ def live():
             self.assertIn('as a turn', self.sh('wz', 'send', '--now', t.id, 'slower'))
             self.assertTrue(wait_until(lambda: any(
                 'part 1.' in (i.get('text') or '') for i in t.items()), 15))
-            self.assertIn('the turn it is on', self.sh('wz', 'send', '--now', t.id, 'stop that'))
+            self.assertIn('the turn it is on', self.sh('wz', 'send', '--now', '--receipt', t.id,
+                                                         'stop that'))
             self.assertTrue(wait_until(lambda: any(
                 'stop that' in p for p in self.server.prompts()), 5))
             self.assertEqual((t.active()['ordinal'], t.queued()), (2, []))
             for other in ('--idle', '--force', '--paste'):
-                self.assertIn('no other option',
+                self.assertIn('no other option but --receipt',
                               self.sh('wz', 'send', '--now', other, t.id, 'no', rc=1))
 
         def test_now_is_read_by_a_turn_that_only_just_began(self):

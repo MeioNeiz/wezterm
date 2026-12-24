@@ -232,6 +232,24 @@ class T3(unittest.TestCase):
                                        '--model', 'opus', '--json', '--title', 'N', '--worktree', 'main'])
         self.assertEqual((self.home/'t3.stdin').read_text(), 'do it')
 
+    def test_start_takes_claudes_spelling_of_the_long_context(self):
+        self.thread(1, 'x', 'running')
+        self.t3_says({'threadId': 'mcp:1'})
+        (self.home/'.claude/settings.json').write_text('{"model": "opus[1m]"}')
+        self.run_t3('start', 'x')
+        self.assertEqual(self.sent()[6:], ['--model', 'opus', '--json'])
+        self.run_t3('start', '--model', 'claude-opus-4-6[1m]', 'x')
+        self.assertEqual(self.sent()[6:], ['--model', 'claude-opus-4-6', '--json', '--option',
+                                           'contextWindow=1m'])
+
+    def test_start_takes_the_accounts_own_model(self):
+        self.thread(1, 'x', 'running')
+        self.t3_says({'threadId': 'mcp:1'})
+        (self.home/'.claude-home').mkdir()
+        (self.home/'.claude-home/settings.json').write_text('{"model": "sonnet"}')
+        self.run_t3('start', '--account', 'home', 'x')
+        self.assertEqual(self.sent()[5:8], ['mine', '--model', 'sonnet'])
+
     def test_start_account_by_folder(self):
         self.thread(1, 'x', 'running')
         self.t3_says({'threadId': 'mcp:1'})
@@ -280,6 +298,27 @@ class T3(unittest.TestCase):
         self.register(1, 'cli')
         self.assertIn('open in', self.run_t3('send', 'a', 'x', rc=3))
         self.assertIn('open in', self.run_t3('send', 'a', 'x', '--force', rc=3))
+        self.assertIsNone(self.sent())
+
+    def test_send_refuses_a_codex_in_a_terminal(self):
+        self.thread(1, 'cx', driver='codex', instance='codex')
+        live = self.home/'.codex/fleet/live'
+        live.mkdir(parents=True)
+        (live/'5.json').write_text(json.dumps({'pid': os.getpid(), 'sessionId': sid(1)}))
+        self.assertIn('open in', self.run_t3('send', 'cx', 'x', '--force', rc=3))
+        self.assertIsNone(self.sent())
+        # One without our hooks is only a command line
+        (live/'5.json').unlink()
+        self.t3_says('Sent.\n')
+        self.script('ps', f'#!/bin/bash\n[[ $1 == -axo ]] && echo "4242 pts/3 codex resume {sid(1)}"\n')
+        self.run_t3('send', 'cx', 'x', rc=3)
+        self.script('ps', '#!/bin/bash\necho "4242 pts/3 codex app-server"\n')
+        self.run_t3('send', 'cx', 'x')
+
+    def test_send_stops_when_the_check_itself_fails(self):
+        self.thread(1, 'a')
+        self.script('python3', '#!/bin/bash\nexit 1\n')
+        self.assertIn('cannot tell', self.run_t3('send', 'a', 'x', rc=1))
         self.assertIsNone(self.sent())
 
     def test_a_half_written_registry_file_hides_nobody(self):

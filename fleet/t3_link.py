@@ -21,6 +21,8 @@ from t3_view import clean, fold
 
 PANES = CC/'fleet/t3-panes'  # <pane>.json, there while a UI shows a thread in that pane
 THREADS = CC/'fleet/t3-threads'  # <sid>.json, kept: a session T3 owns is not resumed natively
+SWITCH = Path.home()/'.config/wezterm/t3-send'  # what a plain wz send does, see docs/tools.md
+HOWS = ('step', 'turn', 'bundle')
 BEAT = 20
 OLD = 3 * BEAT + 15
 # T3's words to the registry's
@@ -395,40 +397,82 @@ def promise_running(t3, tid, mid, name):
         return t3_spawn.promise(tid, first, name)
 
 
-def deliver(want, sid, text, allow_cold=False, mid=None, idle=False, t3=None, now=False):
-    """One turn, queued by T3. Never keys: the box may hold Jacob's draft. With a `mid` of the
-    caller's the same message may be sent again: T3 takes it once. With `now` a running
-    turn is given it"""
+def how(thread, name):
+    """Read at each send, so that a trial needs no release. A line is a word of HOWS and whom it
+    is for, by name or thread id; nobody means everyone, and a line that names wins"""
+    try:
+        lines = [x.split('#')[0].lower().split() for x in SWITCH.read_text().splitlines()]
+    except FileNotFoundError:
+        return HOWS[0]
+    except (OSError, ValueError) as error:
+        print(f'{SWITCH}: {error}, so {HOWS[0]}', file=sys.stderr)
+        return HOWS[0]
+    all_, mine = HOWS[0], None
+    for word, *who in filter(None, lines):
+        if word not in HOWS:
+            print(f"{SWITCH}: '{word}' is none of {', '.join(HOWS)}, line ignored", file=sys.stderr)
+        elif not who:
+            all_ = word
+        elif {thread.lower(), name.lower()} & set(who):
+            mine = word
+    return mine or all_
+
+
+def deliver(want, sid, text, allow_cold=False, mid=None, idle=False, t3=None, now=False,
+            plain=False):
+    """One turn, queued by T3, or part of the one that waits. Never keys: the box may hold
+    Jacob's draft. With a `mid` of the caller's the same message may be sent again: T3 takes
+    it once, as a turn of its own. With `now` a running turn is given it. A `plain` one goes
+    as the switch says"""
     import t3_safety
     import t3_spawn
     from messaging import attributed
     from t3_client import Uncertain, Unsent, new_id
     check(text.strip(), 'empty message')
-    text, mid = attributed(text), mid or new_id()
+    text = attributed(text)
     with contextlib.nullcontext(t3) if t3 else asking() as t3:
         t, client = find(t3, want), t3.client
         thread, name = t.id, fold(named(t.thread))
         check(sid in ('', '-', t.sid()), 'the thread has moved to another session, try again')
         t3_safety.check(t.sid(), t.driver(), t.last_status(), t.ran(), allow_cold=allow_cold)
         check(not idle or t.state() == 'idle' and not t.queued(), f'{name} is not idle')
+        # Unsigned is Jacob at a shell, or the Mac: never held back or joined for a trial
+        way = (how(thread, name) if text.startswith('[from ') else HOWS[0]) if plain else ''
+        now = now or way == HOWS[0]
+        joins = not mid and way != 'turn'
+        # Its id tells later ones whether they may join it
+        mid = mid or new_id(t3_spawn.PLAIN[0] if joins else 'one-')
         # A command is only one at the start of a turn
         now = bool(now and t.active() and not t.pending() and not t.compacting()
                    and not text.startswith('/') and not handing_over(thread, t.sid() or '-'))
+        unsure = 'T3 has not confirmed it, check the thread before resending'
         promised = None if now else t3_spawn.promise(thread, mid, name)
-        deadline, sent = time.monotonic() + 20, False
-        while not sent:
+        with t3_spawn.alone(thread) if joins and not now else contextlib.nullcontext():
             try:
-                # The same command id each time, so T3 takes it once
-                client.command('message.dispatch', 'wz:' + mid, threadId=thread, messageId=mid,
-                               text=text, attachments=[],
-                               dispatchMode={'type': 'queue_after_active'},
-                               createdBy='agent', creationSource='web',
-                               **({'deliveryIntent': 'auto'} if now else {}))
-                sent = True
-            except (Uncertain, Unsent):
-                check(time.monotonic() < deadline,
-                      'T3 has not confirmed it, check the thread before resending')
-                time.sleep(0.5)
+                into = joins and not now and t3_spawn.add(t3, thread, mid, text)
+            except Uncertain:
+                raise ValueError(unsure) from None
+            if into:
+                if promised:
+                    # The turn has one end, told of once
+                    promised.unlink(missing_ok=True)
+                    if not (t3_spawn.pending()/f'{into}.json').exists():
+                        t3_spawn.promise(thread, into, name)
+                    t3_spawn.start_watch()
+                return name + ': added to the message that waits as its next turn'
+            deadline, sent = time.monotonic() + 20, False
+            while not sent:
+                try:
+                    # The same command id each time, so T3 takes it once
+                    client.command('message.dispatch', 'wz:' + mid, threadId=thread, messageId=mid,
+                                   text=text, attachments=[],
+                                   dispatchMode={'type': 'queue_after_active'},
+                                   createdBy='agent', creationSource='web',
+                                   **({'deliveryIntent': 'auto'} if now else {}))
+                    sent = True
+                except (Uncertain, Unsent):
+                    check(time.monotonic() < deadline, unsure)
+                    time.sleep(0.5)
         if now:
             if handed_over(t3, thread, mid):
                 if promise_running(t3, thread, mid, name):
@@ -488,18 +532,22 @@ def wait(want, state, seconds):
 
 def main(op, *a):
     """For the scripts, through `cc-codex t3`. Prints thread, sid, driver, pane, name, cwd"""
-    if op in ('send', 'last', 'wait'):
+    if op in ('send', 'stop', 'last', 'wait'):
         from t3_client import T3Error
         from t3_safety import Refused
         try:
             if op == 'send':
-                print(deliver(a[0], a[1], a[4], a[3] == 'force', now=a[3] == 'now'))
+                print(deliver(a[0], a[1], a[4], a[3] == 'force', now=a[3] == 'now',
+                              plain=a[3] == 'message'))
+            elif op == 'stop':
+                from t3_stop import stop
+                print(stop(a[0], a[1], a[3], a[4]))
             elif op == 'last':
                 last(a[0], a[1:] == ('--json',))
             else:
                 print(wait(*a))
         except (T3Error, Refused, ValueError, OSError, subprocess.CalledProcessError) as error:
-            said = f'refused, nothing typed into {a[2]}: ' if op == 'send' else ''
+            said = f'refused, nothing typed into {a[2]}: ' if op in ('send', 'stop') else ''
             raise ValueError(f'{said}{error}') from None
         return
     if op == 'find':

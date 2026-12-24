@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -14,6 +15,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO/'fleet'))
 import t3_client  # noqa: E402
+import t3_input  # noqa: E402
 import t3_link  # noqa: E402
 import t3_safety  # noqa: E402
 import t3_setup  # noqa: E402
@@ -23,7 +25,9 @@ from t3_demo import demo_id, sample_id  # noqa: E402
 from t3_input import Editor, Keys  # noqa: E402
 from t3_select import CHOSEN, invert  # noqa: E402
 from t3_setup import title_of  # noqa: E402
-from t3_view import ANSI, SOURCE, Shell, Thread, clean, cut, draw, fit, markdown, width, wrap  # noqa: E402
+from t3_read import letters  # noqa: E402
+from t3_view import (  # noqa: E402
+    ANSI, BOLD, RESET, SOURCE, Shell, Thread, clean, cut, draw, fit, markdown, width, wrap)
 
 # Not whoever runs this: their editorMode would turn typing into commands
 t3_vim.SETTINGS = Path(os.devnull)
@@ -122,6 +126,99 @@ class View(unittest.TestCase):
                         (28, 'one\n```sh\n  ok\nnext\n```\n**done**'),
                         (28, 'one\nreplacement'), (14, 'one\nreplacement')]:
             self.assertEqual(markdown(text, w, cache), markdown(text, w))
+
+    TABLE = """| Check | State | Took | Notes |
+|:---|:---:|---:|---|
+| **unit** | pass | 12.8s | all 310 of them, run with `python3 -B tests/t3_ui_unit.py` on a quiet machine |
+| 指輪 | | 3s | `a \\| b` and [notes](https://example.com/n) |"""
+
+    def plain(self, text, limit, **how):
+        return [ANSI.sub('', row).rstrip() for row in markdown(text, limit, **how)]
+
+    def test_a_table_in_columns(self):
+        self.assertEqual(self.plain(self.TABLE, 72), [
+            '┌───────┬───────┬───────┬──────────────────────────────────────────────┐',
+            '│ Check │ State │ Took  │                    Notes                     │',
+            '├───────┼───────┼───────┼──────────────────────────────────────────────┤',
+            '│ unit  │ pass  │ 12.8s │ all 310 of them, run with python3 -B         │',
+            '│       │       │       │ tests/t3_ui_unit.py on a quiet machine       │',
+            '├───────┼───────┼───────┼──────────────────────────────────────────────┤',
+            '│ 指輪  │       │    3s │ a | b and notes                              │',
+            '└───────┴───────┴───────┴──────────────────────────────────────────────┘'])
+        head, unit = markdown(self.TABLE, 72)[1:4:2]
+        self.assertIn(f'{BOLD}Check{RESET}', head)
+        self.assertIn(f'{BOLD}unit{RESET}', unit)
+        # In a list it stands under its item
+        inside = '- so:\n' + '\n'.join('  ' + line for line in self.TABLE.split('\n'))
+        self.assertEqual(self.plain(inside, 74)[1:], ['  ' + r for r in self.plain(self.TABLE, 72)])
+
+    def test_a_table_with_no_room_for_columns(self):
+        bar = '─' * 40
+        self.assertEqual(self.plain(self.TABLE, 44), [
+            bar, 'Check: unit', 'State: pass', 'Took: 12.8s',
+            'Notes: all 310 of them, run with python3', '  -B tests/t3_ui_unit.py on a quiet machine',
+            bar, 'Check: 指輪', 'State:', 'Took: 3s', 'Notes: a | b and notes', bar])
+        for limit in range(12, 140):
+            rows = markdown(self.TABLE, limit)
+            self.assertLessEqual(max(map(width, rows)), limit)
+            # Letters are how the place that is read survives a new width
+            self.assertEqual(sum(map(letters, rows)), sum(map(letters, markdown(self.TABLE, 200))))
+
+    def test_a_bar_alone_is_no_table(self):
+        for text in ('a | b', 'ls | wc\n| sort', 'a | b\n---', '```\n| a |\n|---|\n```',
+                     '| a | b |\n|---|', 'one | two\n\n|---|---|'):
+            self.assertNotIn('┌', ''.join(self.plain(text, 60)), text)
+            for word in re.findall(r'\w+', text):
+                self.assertIn(word, ' '.join(self.plain(text, 60)))
+
+    def test_a_table_with_rows_of_other_lengths(self):
+        text = '| a | b |\n|---|---|\n| 1 |\n| `x | y` | 2 |\n| 1 | 2 | 3 | 4 |\nAfter'
+        rows = self.plain(text, 60)
+        self.assertRegex(rows[3], r'^│ 1 +│ +│$')
+        self.assertRegex(rows[5], r'^│ x \| y │ 2 +│$')
+        self.assertRegex(rows[7], r'^│ 1 +│ 2 \| 3 \| 4 │$')
+        self.assertEqual(rows[-1], 'After')
+        self.assertEqual(self.plain('| a | b |\n|---|---|\n| 1 | 2 |\n- c | d', 60)[-1], '• c | d')
+        # Only a head yet, and no room for it
+        head = '| ' + ' | '.join(f'title{i}' for i in range(9)) + ' |'
+        for limit in (20, 34, 120):
+            rows = ' '.join(self.plain(head + '\n|' + '---|' * 9, limit))
+            for i in range(9):
+                self.assertIn(f'title{i}', rows)
+
+    def test_a_table_while_it_is_written(self):
+        text, shown = f'Before.\n\n{self.TABLE}\n\nAfter | that', []
+        for limit in (44, 72):
+            cache = {}
+            for end in range(1, len(text) + 1):
+                rows = markdown(text[:end], limit, cache, writing=True)
+                self.assertEqual(rows, markdown(text[:end], limit, writing=True))
+                self.assertEqual(markdown(text[:end], limit, cache), markdown(text[:end], limit))
+                plain = [ANSI.sub('', row).rstrip() for row in rows]
+                if plain != shown:
+                    shown = plain
+                    # No half row, and nothing of the table as it was typed
+                    self.assertNotRegex('\n'.join(plain), r'(?m)^\||:?---')
+                    self.assertNotIn('12.8s │ all 310 of them, │', '\n'.join(plain))
+            self.assertEqual(shown, self.plain(text, limit))
+        # What was held back is there when no more of it comes
+        self.assertIn('| Check | St', self.plain('| Check | St', 72))
+        item = self.item('assistant_message', text='| Check | St', streaming=True, status='running')
+        self.assertEqual(draw(item, 72, False), [])
+        for over in (dict(streaming=False), dict(status='interrupted')):
+            self.assertIn('Check', ''.join(draw({**item, **over}, 72, False)))
+
+    def test_quotes(self):
+        rows = self.plain('> one\n>\n> - two\n> > three\n>four\n\nfive', 60)
+        self.assertEqual(rows, ['▎ one', '▎', '▎ • two', '▎ ▎ three', '▎ four', '', 'five'])
+        self.assertEqual(self.plain('- so\n  > said', 60), ['• so', '  ▎ said'])
+        for text in ('>' * 3000 + ' deep', '> ' * 3000 + 'deep'):
+            for limit in (12, 80):
+                rows = markdown(text, limit)
+                self.assertLessEqual(max(map(width, rows)), limit)
+                self.assertIn('deep', ''.join(self.plain(text, limit)))
+        quoted = '\n'.join('> ' + line for line in self.TABLE.split('\n'))
+        self.assertEqual(self.plain(quoted, 74), ['▎ ' + r for r in self.plain(self.TABLE, 72)])
 
     def test_wrap_and_fit(self):
         self.assertEqual([ANSI.sub('', r) for r in wrap('aa bb cc', 5)], ['aa bb', 'cc'])
@@ -311,11 +408,14 @@ class Safety(unittest.TestCase):
         self.assertEqual(self.refused(allow_cold=True), 'hold')
 
 
+# wake_w of an App stays open: a thread that outlives its test still writes to it, and would
+# write into whatever file got the number
+
+
 class Composer(unittest.TestCase):
     def setUp(self):
         app = self.app = t3_ui.App(Mock())
         self.addCleanup(os.close, app.wake_r)
-        self.addCleanup(os.close, app.wake_w)
         app.thread, app.drafts, app.link = Mock(loaded=True, ended=False), Mock(), True
         app.thread.active.return_value = None
         app.thread.queued.return_value = []
@@ -366,7 +466,6 @@ class Sample(unittest.TestCase):
         app.size = (35, 120)
         app.guard = lambda *a: lambda: None
         self.addCleanup(os.close, app.wake_r)
-        self.addCleanup(os.close, app.wake_w)
         self.addCleanup(app.leave)
         app.client.subscribe('shell', '', {})
         self.process(app)
@@ -816,6 +915,49 @@ class Selecting(Pointer):
         for app, rows, w in self.both(self.message(text)):
             self.assertEqual(self.everything(app), text)
 
+    CHECKS = '| Check | Took | Notes |\n|---|--:|---|\n| unit | 12.8s | all 310 of them, run with ' \
+        'python3 -B tests/t3_ui_unit.py on a quiet machine |\n| live | 3s | ls \\| wc |'
+
+    def test_all_of_a_table_and_its_rows(self):
+        for w in (40, 60, 110):
+            app = self.app()
+            rows = self.show(app, self.message(f'So:\n\n{self.CHECKS}\n\nDone.'), w=w)
+            self.assertEqual(any('┌' in row for row in rows), w > 40)
+            self.assertEqual(self.everything(app), f'So:\n\n{self.CHECKS}\n\nDone.')
+            # Three clicks take the row, wherever they are in it
+            at, app.pressed = self.spot(rows, 'quiet'), None
+            got = [self.mouse(app, ('press', at), ('release', at)) for _ in range(3)]
+            self.assertEqual(got, [None, 'quiet', self.CHECKS.split('\n')[2]])
+
+    def test_inside_one_cell_of_a_table(self):
+        note = self.CHECKS.split('\n')[2].split('|')[3].strip()
+        for w in (40, 60, 110):
+            app = self.app()
+            rows = self.show(app, self.message(self.CHECKS), w=w)
+            a, b = self.spot(rows, 'all 310'), self.spot(rows, 'machine', True)
+            self.assertEqual(self.drag(app, a, b), note)
+            self.assertEqual(self.drag(app, b, a), note, 'dragged upwards')
+            # As far as the border, or over the name of the column, is still that cell
+            self.assertEqual(self.drag(app, a, (w - 1, b[1])), note)
+            self.assertEqual(self.drag(app, self.spot(rows, '12.8s'), self.spot(rows, '12.8s', True)),
+                             '12.8s')
+            # A bar is written as \\| only where it would end a cell
+            self.assertEqual(self.drag(app, self.spot(rows, 'ls |'), self.spot(rows, '| wc', True)),
+                             'ls | wc')
+            self.assertEqual(self.drag(app, self.spot(rows, '12.8s'), b), f'12.8s | {note}')
+
+    def test_only_that_cell_is_marked(self):
+        app = self.app()
+        rows = self.show(app, self.message(self.CHECKS), w=60)
+        a, b = self.spot(rows, 'all 310'), self.spot(rows, 'machine', True)
+        self.assertGreater(b[1], a[1])
+        self.drag(app, a, b)
+        self.show(app, self.message(self.CHECKS), w=60)
+        marked = [re.findall(r'48;2;88;91;112m(.*?)\x1b\[49m', row) for row in app.screen[a[1]:b[1] + 1]]
+        text = ' '.join(ANSI.sub('', part) for row in marked for part in row)
+        self.assertNotRegex(text, 'unit |12.8s|│')
+        self.assertIn('machine', text)
+
     COMMAND = "find . -name '*.py'  -print0 | xargs -0 grep -n 'a  b' " + '--include=x ' * 12 + '| head'
 
     def tool(self, command, output=''):
@@ -1250,6 +1392,9 @@ of lines of each file. Tell me when both are checked."""
         self.assertIn('an agent · queued', text)
         self.assertIn('Look here second line', text)
         self.assertIn('ctrl-p threads', text)
+        app.shell.threads['thread:test'] = dict(title='night-review')
+        app.thread.messages['m']['senderThreadId'] = 'thread:test'
+        self.assertIn('night-review · queued Look here', '\n'.join(self.plain(app)))
         app.editor.set('/he')
         self.assertIn('Look here second line', '\n'.join(self.plain(app)))
         app.editor.set('draft')
@@ -1266,7 +1411,7 @@ of lines of each file. Tell me when both are checked."""
         run['queueHeld'] = False
         app.editor.set('')
         app.thread.messages['m'] = dict(text='mine')
-        self.assertIn('queued mine', '\n'.join(self.plain(app)))
+        self.assertIn('❯ mine', '\n'.join(self.plain(app)))
 
     def test_each_name_in_its_colour(self):
         from unittest.mock import patch
@@ -2000,7 +2145,6 @@ class Starting(Started):
         again.cache_root, again.link, again.demo = app.cache_root, True, True
         again.remember = Path(app.cache_root)/'cc-t3-ui/last-x'
         self.addCleanup(os.close, again.wake_r)
-        self.addCleanup(os.close, again.wake_w)
         self.addCleanup(again.leave)
         again.guard = app.guard
         again.client.subscribe('shell', '', {})
@@ -2331,14 +2475,27 @@ class Later(Started):
         self.assertFalse(app.later)
 
 
-class Recall(Sample):
-    LINE = 'earlier message · esc or down goes back'
-    ASKED = 'Why does the gear search put the same unique ring on both hands?'
-
+class Busy(Sample):
     def running(self):
         app = self.app()
         app.thread.runs['run'].update(status='running')
         return app
+
+    def queue(self, *texts, app=None, **fields):
+        """A turn that runs, and these behind it"""
+        app = app or self.running()
+        for n, text in enumerate(texts):
+            app.thread.runs[f'q{n}'] = dict(id=f'q{n}', ordinal=n + 2, status='queued',
+                                            queuePosition=n, userMessageId=f'm{n}', **fields)
+            app.thread.messages[f'm{n}'] = dict(id=f'm{n}', text=text, createdBy='user')
+        while not app.jobs.empty():
+            app.jobs.get()
+        return app
+
+
+class Recall(Busy):
+    LINE = 'earlier message · esc or down goes back'
+    ASKED = 'Why does the gear search put the same unique ring on both hands?'
 
     def test_an_earlier_message_says_what_it_is(self):
         for key in ('esc', 'down'):
@@ -2406,8 +2563,18 @@ class Recall(Sample):
         app.thread.messages['m'] = dict(id='m', text='do that next', createdBy='user')
         app.key('text', 'not yet')
         app.key('key', 'c-c')
+        self.assertNotIn('Press up', '\n'.join(self.plain(app)))
         app.key('key', 'up')
         self.assertEqual(app.editor.text, 'not yet')
+
+    def test_what_is_queued_after_a_clearing_comes_first(self):
+        app = self.queue('first')
+        app.key('text', 'not yet')
+        app.key('key', 'c-c')
+        self.queue('first', 'second', app=app)
+        self.assertIn('Press up to edit queued messages', '\n'.join(self.plain(app)))
+        self.up(app)
+        self.assertEqual(app.editor.text, 'first\nsecond')
 
     def test_a_draft_hidden_by_a_message_that_is_sent_is_not_lost(self):
         app = self.running()
@@ -2567,33 +2734,239 @@ class Recall(Sample):
                                              messageId=mid, inputIntent=intent, text='turn left')
             self.assertEqual(app.coming(), left)
 
-    def queued(self):
-        app = self.running()
-        app.thread.runs['q'] = dict(id='q', ordinal=2, status='queued', userMessageId='m')
-        app.thread.messages['m'] = dict(id='m', text='do that next', createdBy='user')
+    def up(self, app, refuse=()):
+        """What T3 was asked to let go of"""
+        asked = []
+
+        def command(kind, command_id, threadId, runId):
+            asked.append(runId)
+            if runId in refuse:
+                raise t3_client.T3Error('it has started')
+            del app.thread.runs[runId]
+        app.client.command = command
+        app.key('key', 'up')
+        while not app.jobs.empty():
+            run, done = app.jobs.get()
+            done(run())
+        return asked
+
+    def test_up_takes_back_all_that_is_queued(self):
+        app = self.queue('first', '/compact', 'two\nlines')
+        self.assertEqual(self.up(app), ['q2', 'q1', 'q0'])
+        self.assertEqual(app.editor.text, 'first\n/compact\ntwo\nlines')
+        self.assertIn('taken out of the queue · enter sends it · tab queues it again',
+                      app.footer(90))
+        app.key('key', 'tab')
+        self.assertEqual([(m['text'], m['now']) for m in app.sending],
+                         [('first\n/compact\ntwo\nlines', False)])
+
+    def test_taken_back_ahead_of_the_draft(self):
+        app = self.queue('first', 'second')
+        app.key('text', 'a draft')
+        for _ in range(3):
+            app.key('key', 'left')
+        self.up(app)
+        app.key('text', 'X')
+        self.assertEqual(app.editor.text, 'first\nsecond\na drXaft')
+
+    def test_up_inside_a_draft_only_moves(self):
+        app = self.queue('first')
+        app.key('paste', 'two\nlines')
+        self.assertEqual((self.up(app), app.editor.text), ([], 'two\nlines'))
+        self.assertEqual((self.up(app), app.editor.text), (['q0'], 'first\ntwo\nlines'))
+
+    def test_what_is_not_taken_back(self):
+        app = self.queue('first', 'second', '[from anna-w2] hello', 'a picture')
+        app.thread.messages['m3']['attachments'] = [{'id': 'x'}]
+        self.assertEqual(self.up(app, refuse=['q0']), ['q1', 'q0'])
+        self.assertEqual((app.editor.text, app.notice),
+                         ('second', 'not taken back: it has started'))
+        self.assertEqual(sorted(app.thread.runs), ['q0', 'q2', 'q3', 'run'])
+
+    def test_one_still_on_its_way_is_taken_back_too(self):
+        from unittest.mock import patch
+        app = self.queue('first')
+        app.key('text', 'second')
+        app.key('key', 'tab')
         while not app.jobs.empty():
             app.jobs.get()
-        app.key('key', 'up')
+        # T3 has it, the screen has not heard so
+        known = self.queue('first', 'second').thread
+        app.thread.runs = known.runs
+        app.client.projection = Mock()
+        with patch.object(app, 'queued_by_me', side_effect=lambda t=None: [
+                (known.runs[q], known.messages[m]) for q, m in (('q0', 'm0'), ('q1', 'm1'))
+                if t or q == 'q0']), patch.object(Thread, 'apply'):
+            self.assertEqual(self.up(app), ['q1', 'q0'])
+        self.assertEqual(app.editor.text, 'first\nsecond')
+
+    def test_nothing_goes_wrong_while_they_come_back(self):
+        app = self.queue('first')
+        here = app.thread
+        for key in ('up', 'up'):
+            app.key('key', key)
+        self.assertEqual((app.jobs.qsize(), app.editor.text), (1, ''))
+        app.open(demo_id('codex'))
+        self.assertIs(app.thread, here)
         _, done = app.jobs.get()
-        done(None)
-        del app.thread.runs['q']
-        self.assertEqual(app.editor.text, 'do that next')
-        return app
+        done(t3_client.Unsent('gone'))
+        self.assertEqual((app.taking, app.notice), (None, 'not taken back: gone'))
 
-    def test_taken_from_the_queue_goes_back_with_esc(self):
-        app = self.queued()
-        self.assertIn('taken out of the queue · esc puts it back', app.footer(80))
+    def answered(self, app, answers):
+        """The commands of the jobs there are now, with these answers: None is yes"""
+        app.client.command = Mock(side_effect=answers)
+        for _ in range(app.jobs.qsize()):
+            run, done = app.jobs.get()
+            try:
+                done(run())
+            except t3_client.T3Error as error:
+                done(error)
+        return [(call.args[1], call.kwargs['runId']) for call in app.client.command.call_args_list]
+
+    def test_an_answer_that_was_lost_is_asked_for_again(self):
+        gone, off = t3_client.Uncertain('dropped'), t3_client.Unsent('not connected')
+        no = t3_client.T3Error('it has started')
+        for answers, box in (([[None, gone], [off], [None]], 'first\nsecond'),
+                             ([[gone], [None, None]], 'first\nsecond'),
+                             ([[None, gone], [no]], 'second'), ([[gone], [no, no]], '')):
+            app = self.queue('first', 'second')
+            app.client.link_up = Mock(is_set=lambda: False)
+            app.key('key', 'up')
+            asked = []
+            for n, answer in enumerate(answers):
+                asked += self.answered(app, answer)
+                if n < len(answers) - 1:
+                    # In no box yet, so it has to be on disk, and up asks nothing twice
+                    self.assertEqual([q['text'] for q in app.record()['taking']], ['first', 'second'])
+                    app.key('key', 'up')
+                    self.assertEqual((app.editor.text, app.jobs.qsize()), ('', 0))
+                    app.on_t3('link', True)
+                    self.assertEqual(app.jobs.qsize(), 1)
+            self.assertEqual((app.editor.text, app.record()['taking']), (box, []))
+            # A command with an id of its own for each message, whatever T3 was asked again
+            self.assertEqual(len(set(asked)), 2)
+            self.assertEqual({run for _, run in asked}, {'q0', 'q1'})
+
+    def test_a_thread_can_be_left_while_t3_is_away(self):
+        app = self.queue('first')
+        app.client.link_up = Mock(is_set=lambda: False)
+        app.key('key', 'up')
+        app.open(demo_id('codex'))
+        self.assertIn('Still taking back', app.notice)
+        self.answered(app, [t3_client.Uncertain('dropped')])
+        t = app.thread
+        app.leave()
+        self.assertEqual(self.reopened(app, t, q0='cancelled').editor.text, 'first')
+
+    def reopened(self, app, t, **runs):
+        """A new window on what the last one saved, with the turns as T3 has them by then"""
+        record = json.loads(app.drafts.path.read_text())
+        app.drafts.close()
+        for run, status in runs.items():
+            t.runs[run]['status'] = status
+        again = self.app()
+        again.put_up(t, again.drafts, record)
+        again.settle()
+        return again
+
+    def test_nothing_is_lost_when_the_window_ends_in_the_middle(self):
+        # Ctrl-d, a kill, and /new, which leaves the thread
+        for end in (lambda app: app.key('key', 'c-d'), lambda app: None, lambda app: app.leave()):
+            for runs, box in ((dict(q0='cancelled', q1='cancelled'), 'first\nsecond\nx'),
+                              (dict(q1='cancelled'), 'second\nx'), ({}, 'x'),
+                              (dict(q0='running', q1='cancelled'), 'second\nx')):
+                app = self.queue('first', 'second')
+                app.editor.set('x')
+                app.save()
+                app.editor.set('')
+                app.key('text', 'x')
+                app.key('key', 'up')
+                # On disk before T3 is asked anything
+                self.assertEqual(app.jobs.qsize(), 1)
+                t = app.thread
+                end(app)
+                self.assertEqual(self.reopened(app, t, **runs).editor.text, box)
+
+    def test_one_given_to_the_turn_meanwhile_does_not_come_back(self):
+        app = self.queue('first')
+        app.key('key', 'up')
+        app.thread.turnItems['s'] = dict(id='s', type='user_message', messageId='m0',
+                                         inputIntent='steer', ordinal=99, status='completed')
+        self.assertEqual(self.reopened(app, app.thread, q0='cancelled').editor.text, '')
+
+    def test_esc_stops_the_turn_with_what_was_taken_back(self):
+        app = self.queue('first')
+        self.up(app)
         app.key('key', 'esc')
-        self.assertEqual((app.editor.text, app.stopping), ('', None))
-        self.assertEqual([(m['text'], m['mode']['type']) for m in app.sending],
-                         [('do that next', 'queue_after_active')])
+        self.assertEqual((app.editor.text, app.stopping, app.sending), ('first', 'run', []))
 
-    def test_with_the_turn_over_esc_starts_nothing(self):
-        app = self.queued()
+    def test_with_the_turn_over_enter_sends_it(self):
+        app = self.queue('first')
+        self.up(app)
         app.thread.runs['run']['status'] = 'completed'
-        self.assertIn('taken out of the queue · enter sends it', app.footer(80))
-        app.key('key', 'esc')
-        self.assertEqual((app.editor.text, app.sending), ('do that next', []))
+        self.assertEqual(app.footer(90).count('tab queues'), 0)
+        self.assertIn('taken out of the queue · enter sends it', app.footer(90))
+
+
+class Waiting(Busy):
+    """The rows of what is queued, as Claude Code has them"""
+
+    def rows(self, app, h=35, w=100):
+        """Those between the talk and the line of the turn that runs"""
+        app.size = h, w
+        return [ANSI.sub('', row).rstrip() for row in app.waiting_rows(w)]
+
+    def test_as_sent_messages_and_one_line_for_all(self):
+        app = self.queue('first', 'line a\nline b')
+        self.assertEqual(self.rows(app), ['❯ first', '❯ line a', '  line b',
+                                          '  ⎿  Queued · ctrl-enter to send now'])
+        screen = self.plain(app)
+        at = next(i for i, row in enumerate(screen) if '⎿  Queued' in row)
+        self.assertIn('Working', screen[at + 1])
+        self.assertIn('❯ Press up to edit queued messages', '\n'.join(screen))
+        app.key('text', 'x')
+        self.assertNotIn('Press up', '\n'.join(self.plain(app)))
+
+    def test_grey_until_it_is_read(self):
+        app = self.queue('first')
+        app.size = 35, 100
+        self.assertIn(t3_ui.USER_BG, app.waiting_rows(100)[0])
+        self.assertNotIn(t3_ui.TEXT, app.waiting_rows(100)[0])
+
+    def test_when_it_will_go(self):
+        app = self.queue('/compact')
+        self.assertEqual(self.rows(app)[-1], '  ⎿  Queued · sent after this turn')
+        app = self.queue('first')
+        app.stopping = 'run'
+        self.assertEqual(self.rows(app)[-1], '  ⎿  Queued · sent after this turn')
+        app = self.queue('first', queueHeld=True)
+        self.assertEqual(self.rows(app)[-1],
+                         '  ⎿  Queue held · alt-q or a new message sends it')
+        # On its way into the turn that starts: nothing to press
+        app = self.queue('first')
+        app.eager = {'m0': 'run'}
+        self.assertEqual(self.rows(app), ['❯ first'])
+
+    def test_one_not_confirmed(self):
+        app = self.running()
+        app.sending = [dict(text='first', state='sending', mid='a', cid='a'),
+                       dict(text='second', state='unconfirmed', mid='b', cid='b')]
+        self.assertEqual(self.rows(app),
+                         ['❯ first', '❯ second', '  ⎿  Not confirmed by T3 yet'])
+
+    def test_only_an_agents_has_nothing_to_edit(self):
+        app = self.queue('[from anna-w2] hello')
+        self.assertEqual(self.rows(app), ['← @anna-w2 · queued hello'])
+        self.assertNotIn('Press up', '\n'.join(self.plain(app)))
+
+    def test_many_leave_room_for_the_talk(self):
+        app = self.queue(*(f'message {n} ' + 'long ' * 40 for n in range(12)))
+        for h, w in ((40, 100), (24, 80), (16, 40), (10, 30)):
+            rows = self.rows(app, h, w)
+            self.assertEqual(len(rows), max(h // 4, 4) + 1)
+            self.assertRegex(rows[-2], r'^  … \d+ more lines$')
+            for row in self.plain(app, h, w):
+                self.assertLessEqual(width(row), w)
 
 
 class Listing(Sample):
@@ -3105,6 +3478,381 @@ class Approving(Pointer):
             self.assertEqual(ANSI.sub('', ''.join(draw(tool, w, True))).count('THE END'), 1)
 
 
+    def allowing(self, words, h, w):
+        app, _ = self.asking(words, h, w)
+        app.reply = Mock()
+        app.key('key', 'tab')
+        self.assertIsNotNone(app.focus)
+        return app, self.paint(app, h, w)
+
+    def refused(self, app):
+        for keys in ('1', '2', ('up', 'up', 'enter')):
+            for key in keys:
+                app.key('text' if len(key) == 1 else 'key', key)
+            app.reply.assert_not_called()
+            self.assertEqual(app.notice, t3_ui.UNREAD)
+            app.move_to(0)
+
+    def test_nothing_is_allowed_before_all_of_it_was_on_the_screen(self):
+        for h, w in ((24, 60), (16, 40), (12, 100)):
+            for step in (('key', 'pgdn'), ('wheel', 1)):
+                app, rows = self.allowing(self.COMMAND, h, w)
+                pages, top = 0, (app.top, app.follow)
+                while app.unread(app.had[0]):
+                    self.assertNotIn('THE END', ' '.join(' '.join(rows).split()))
+                    self.assertIn('pgdn for more', '\n'.join(rows))
+                    self.assertIn('pgdn', rows[-1])
+                    self.refused(app)
+                    app.key(*step)
+                    rows, pages = self.paint(app, h, w), pages + 1
+                    self.assertLess(pages, 200)
+                self.assertGreater(pages, 0)
+                rows = self.paint(app, h, w)
+                self.assertIn('↑↓ to move · enter to select'[:w - 3], rows[-1])
+                self.assertIn('THE END', ' '.join(' '.join(rows).split()))
+                self.assertEqual((app.top[1:], app.follow), (top[0][1:], top[1]))
+                self.assertNotIn('pgdn for more', '\n'.join(self.paint(app, h, w)))
+                app.key('text', '1')
+                app.reply.assert_called_once_with(decision='accept')
+
+    def test_it_can_be_declined_unread_and_a_short_one_allowed_at_once(self):
+        app, _ = self.allowing(self.COMMAND, 24, 60)
+        app.key('text', '3')
+        app.reply.assert_called_once_with(decision='decline')
+        app, rows = self.allowing('ls -la', 24, 60)
+        self.assertNotIn('pgdn', '\n'.join(rows))
+        app.key('text', '1')
+        app.reply.assert_called_once_with(decision='accept')
+
+    def test_keys_read_together_skip_nothing(self):
+        app, rows = self.allowing(self.COMMAND, 16, 40)
+        for _ in range(50):
+            app.key('key', 'pgdn')
+        self.refused(app)
+        seen = [r[2:].strip() for r in rows]
+        while app.unread(app.had[0]):
+            app.key('key', 'pgdn')
+            app.key('key', 'pgdn')
+            seen += [r[2:].strip() for r in self.paint(app, 16, 40)]
+        for word in self.COMMAND.replace('"', ' ').split():
+            self.assertIn(word, ' '.join(seen))
+
+    def test_another_width_halfway_skips_nothing(self):
+        app, rows = self.allowing(self.COMMAND, 16, 90)
+        seen, sizes = [], [(16, 40), (20, 110), (14, 50), (16, 90), (12, 100), (30, 34)]
+        for n in range(200):
+            seen += [r[2:].strip() for r in rows]
+            if not app.unread(app.had[0]):
+                break
+            self.refused(app)
+            app.key('key', 'pgdn')
+            seen += [r[2:].strip() for r in self.paint(app, *app.size)]
+            rows = self.paint(app, *sizes[n % len(sizes)])
+        for word in self.COMMAND.replace('"', ' ').split():
+            self.assertIn(word, ' '.join(seen))
+        app.key('text', '1')
+        app.reply.assert_called_once_with(decision='accept')
+
+    def test_what_a_small_window_or_another_screen_hid_is_unread(self):
+        app, _ = self.asking('echo hello world', 5, 60)
+        app.reply = Mock()
+        app.key('key', 'tab')
+        app.size = 40, 100
+        self.refused(app)
+        self.paint(app, 40, 100)
+        app.key('text', '1')
+        app.reply.assert_called_once_with(decision='accept')
+        for name, value in dict(help=True, show_mail=True, picker=True,
+                                search=dict(filter=Editor(), at=0, texts=['x'])).items():
+            app = self.app('permission')
+            setattr(app, name, value)
+            self.paint(app, 40, 100)
+            self.assertIsNone(app.had[0], name)
+
+    def test_a_command_that_comes_after_its_question_has_to_be_seen(self):
+        app, _ = self.allowing('Clean up', 24, 60)
+        request = next(iter(app.thread.runtimeRequests.values()))
+        request['nativeRequestRef'] = dict(nativeId='tool')
+        app.thread.turnItems['c'] = dict(id='c', type='command_execution', input='rm -rf x',
+                                         nativeItemRef=dict(nativeId='tool'))
+        self.refused(app)
+        self.assertIn('rm -rf x', '\n'.join(self.paint(app, 24, 60)))
+        app.key('text', '1')
+        app.reply.assert_called_once_with(decision='accept')
+
+    def test_a_choice_that_does_not_fit_is_not_taken(self):
+        app, _ = self.allowing('ls', 14, 40)
+        for item in app.thread.turnItems.values():
+            if item['type'] == 'approval_request':
+                item['options'] = [
+                    dict(label='Always allow ' + 'word ' * 90 + 'LAST', decision='always'),
+                    dict(label='No', decision='decline')]
+        self.assertNotIn('LAST', '\n'.join(self.paint(app, 14, 40)))
+        app.key('text', '1')
+        app.reply.assert_not_called()
+        self.assertIn('too small', app.notice)
+        self.assertIn('LAST', '\n'.join(self.paint(app, 40, 100)))
+        app.key('text', '1')
+        app.reply.assert_called_once_with(decision='always')
+
+
+class Shortcuts(Pointer):
+    TITLE = 'cc-t3-ui'
+
+    def shows(self, app, h=35, w=120):
+        rows = self.paint(app, h, w)
+        self.assertEqual(rows[0].strip() == self.TITLE, app.help)
+        return app.help
+
+    def test_a_question_mark_in_an_empty_box(self):
+        app = self.app()
+        for closes in (('text', '?'), ('text', ' '), ('key', 'esc'), ('key', 'enter')):
+            app.key('text', '?')
+            self.assertTrue(self.shows(app))
+            app.key(*closes)
+            self.assertFalse(self.shows(app), closes)
+            self.assertEqual(app.editor.text, '')
+        app.key('text', 'why')
+        app.key('text', '?')
+        self.assertEqual((app.editor.text, self.shows(app)), ('why?', False))
+        for kind, value in (('text', '?what'), ('paste', '?')):
+            app.editor.set('')
+            app.key(kind, value)
+            self.assertEqual((app.editor.text, self.shows(app)), (value, False))
+
+    def test_what_is_typed_over_them_is_kept(self):
+        for wait, want in ((0, '?what'), (2, 'what')):
+            app = self.app()
+            app.key('text', '?')
+            app.help_at -= wait
+            for ch in 'what':
+                app.key('text', ch)
+            self.assertEqual((app.editor.text, self.shows(app)), (want, False))
+        app = self.app()
+        app.key('text', '?')
+        app.key('paste', 'pasted')
+        self.assertEqual((app.editor.text, self.shows(app)), ('pasted', False))
+        # Keys read together come as one text
+        for kind in ('text', 'paste'):
+            app = self.app()
+            app.key('text', '?')
+            app.key(kind, 'up')
+            self.assertIn('up', app.editor.text)
+            self.assertFalse(self.shows(app))
+
+    def test_vim(self):
+        app = self.app()
+        app.editor = t3_vim.Vim()
+        app.key('text', '?')
+        self.assertTrue(self.shows(app))
+        app.key('key', 'esc')
+        self.assertEqual((self.shows(app), app.editor.mode), (False, 'INSERT'))
+        app.key('text', 'a?b')
+        app.key('key', 'esc')
+        app.key('text', '?')
+        self.assertTrue(self.shows(app))
+        app.key('text', 'x')
+        self.assertEqual((app.editor.text, self.shows(app)), ('a?b', False))
+        for ch in '0f?x':
+            app.key('text', ch)
+        self.assertEqual((app.editor.text, self.shows(app)), ('ab', False))
+
+    def test_the_box_of_a_new_thread(self):
+        for vim in (False, True):
+            app = self.app()
+            app.open_panel('new')
+            if vim:
+                app.panel['text'] = t3_vim.Vim()
+            app.key('text', '?')
+            self.assertTrue(self.shows(app))
+            app.key('key', 'esc')
+            self.assertFalse(self.shows(app))
+            self.assertEqual(app.panel['text'].text, '')
+            app.key('text', 'so')
+            app.key('text', '?')
+            self.assertEqual((app.panel['text'].text, self.shows(app)), ('so?', False))
+            if vim:
+                app.key('key', 'esc')
+                app.key('text', '?')
+                self.assertTrue(self.shows(app))
+                app.key('text', 'x')
+                self.assertEqual(app.panel['text'].text, 'so?')
+
+    def test_elsewhere_it_is_a_letter(self):
+        app = self.app()
+        app.key('key', 'c-p')
+        app.key('text', '?')
+        self.assertEqual((app.filter.text, app.help), ('?', False))
+        app = self.app()
+        app.start_search()
+        app.key('text', '?')
+        self.assertEqual((app.search['filter'].text, app.help), ('?', False))
+        app = self.app()
+        app.open_panel('new')
+        app.enter_field('model')
+        app.key('text', '?')
+        self.assertEqual((app.panel['filter'].text, app.help), ('?', False))
+        app = self.app('permission')
+        request, item = app.thread.pending()[0]
+        request['kind'] = 'user_input'
+        item['questions'] = [dict(id='q', question='Which?', options=[dict(label='Red')])]
+        app.key('key', 'tab')
+        app.key('key', 'down')
+        app.key('text', '?')
+        self.assertEqual((app.focus['typing'].text, app.help), ('?', False))
+
+    def test_all_of_it_can_be_read(self):
+        app = self.app()
+        app.key('text', '?')
+        for step in (('key', 'pgdn'), ('wheel', 1), ('key', 'down')):
+            app.help_top, seen = 0, []
+            for _ in range(120):
+                rows = self.paint(app, 12, 70)
+                self.assertIn('any key goes back', rows[-1])
+                seen += rows[:-1]
+                app.key(*step)
+            for row in markdown(t3_ui.HELP, 68):
+                self.assertIn(ANSI.sub('', ' ' + row), seen)
+        app.key('key', 'esc')
+        self.assertEqual((app.help, app.help_top), (False, 0))
+
+
+class Clicking(Pointer):
+    TEXTS = ('one line', '', 'wrapped ' * 40 + 'end', 'first\n\nthird line\n', '日本語 の 指輪 ' * 15,
+             '\ttab\tand日本', 'e\u0301a\u0308 👩\u200d👧 🇬🇧🇫🇷 👍🏽 ok', 'x' * 300)
+
+    def boxes(self):
+        """(an app, its kind of vim, whether it is a new thread's)"""
+        for vim in (None, 'INSERT', 'NORMAL'):
+            for new in (False, True):
+                app = self.app()
+                if new:
+                    app.open_panel('new')
+                yield app, vim, new
+
+    def fill(self, app, vim, new, text):
+        e = t3_vim.Vim(text) if vim else Editor(text)
+        if vim == 'NORMAL':
+            e._normal()
+        if new:
+            app.panel['text'] = e
+        else:
+            app.editor = e
+        return e
+
+    def test_the_cursor_goes_to_every_cell(self):
+        for app, vim, new in self.boxes():
+            for text in self.TEXTS:
+                e = self.fill(app, vim, new, text)
+                self.paint(app, 40, 44)
+                (box, _, places, start), top = app.boxed, app.box_y
+                draw_box = app.panel_box if new else app.composer
+                for n in range(len(box)):
+                    a, b = places[n + start]
+                    for x in range(0, 44, 1 if len(text) < 60 else 3):
+                        self.click(app, x, top + n)
+                        now, (y, at) = draw_box(40, 44)
+                        self.assertEqual((now, y), (box, n), (text, x))
+                        self.assertTrue(a <= e.at <= b, (text, x, e.at))
+                        line = width(e.shown(a, b))
+                        if x - 2 < line:
+                            # On the very character, also from its second half
+                            size = max(width(e.shown(e.at, t3_input.after(text, e.at))), 1)
+                            self.assertTrue(at <= max(x, 2) < at + size, (text, x, at))
+                        else:
+                            self.assertGreaterEqual(at + 2, min(line + 2, 44) - (vim is not None))
+                self.assertEqual(e.text, text)
+
+    def test_typing_goes_on_there(self):
+        app = self.app()
+        app.editor.set('one three')
+        self.paint(app)
+        self.click(app, 6, app.box_y)
+        app.key('text', 'two ')
+        self.assertEqual(app.editor.text, 'one two three')
+        self.paint(app)
+        self.click(app, 90, app.box_y)
+        app.key('text', '!')
+        self.assertEqual(app.editor.text, 'one two three!')
+
+    def test_beside_the_thread_list(self):
+        app = self.app()
+        app.editor.set('one three')
+        app.sidebar = True
+        self.paint(app, 35, 130)
+        self.assertTrue(app.inset)
+        self.click(app, app.inset + 6, app.box_y)
+        self.assertEqual(app.editor.at, 4)
+        self.click(app, 3, app.box_y)
+        self.assertEqual(app.editor.at, 4)
+
+    def test_a_long_draft_stays_where_it_is(self):
+        app = self.app()
+        app.editor.set('\n'.join(f'line {n} word{n}' for n in range(60)))
+        rows = self.paint(app, 30, 60)
+        self.assertIn('line 59 word59', rows[-3])
+        y = app.box_y + 1
+        said = rows[y].split()[-1]
+        moves = ('press', (12, y)), ('release', (12, y))
+        self.assertIsNone(self.mouse(app, *moves))
+        self.assertEqual(self.paint(app, 30, 60)[app.box_y:-1], rows[app.box_y:-1])
+        self.assertEqual(self.mouse(app, *moves), said)
+        for _ in range(3):
+            app.key('key', 'up')
+        self.assertNotIn(said, self.paint(app, 30, 60)[-3])
+        self.assertEqual(app.cursor[0], app.box_y)
+
+    def test_a_drag_still_selects(self):
+        for app, vim, new in self.boxes():
+            e = self.fill(app, vim, new, 'one two three')
+            self.paint(app)
+            at, y = e.at, app.box_y
+            got = self.mouse(app, ('press', (6, y)), ('drag', (8, y)), ('release', (8, y)))
+            self.assertEqual((got, e.at, e.text), ('two', at, 'one two three'))
+
+    def test_vim(self):
+        app = self.app()
+        e = self.fill(app, 'NORMAL', False, 'one two three')
+        self.paint(app)
+        for ch in '0v':
+            app.key('text', ch)
+        self.click(app, 6, app.box_y)
+        self.assertEqual((e.mode, e.at), ('NORMAL', 4))
+        for ch in 'dw':
+            app.key('text', ch)
+        self.assertEqual(e.text, 'one three')
+        app.key('text', 'd')
+        self.paint(app)
+        self.click(app, 2, app.box_y)
+        app.key('text', 'w')
+        self.assertEqual((e.text, e.at), ('one three', 4))
+
+    def test_it_leaves_a_question_for_the_draft_and_answers_nothing(self):
+        app = self.app('permission')
+        app.answer = Mock()
+        app.editor.set('a draft')
+        app.key('key', 'tab')
+        self.assertIsNotNone(app.focus)
+        self.paint(app)
+        self.click(app, 4, app.box_y)
+        self.assertEqual((app.focus, app.editor.at), (None, 2))
+        app.answer.assert_not_called()
+
+    def test_no_box_no_click(self):
+        for name, value in dict(help=True, picker=True, addressing=None, show_mail=True,
+                                search=dict(filter=Editor(), at=0, texts=['x'])).items():
+            app = self.app()
+            if name == 'addressing':
+                app.key('text', '@')
+            else:
+                setattr(app, name, value)
+            app.editor.set('a draft')
+            self.paint(app)
+            for y in range(35):
+                self.click(app, 3, y)
+            self.assertEqual(app.editor.at, 7, name)
+
+
 class Meant(Pointer):
     """A message typed while something is asked must never answer it"""
     SENTENCE = '1. fix 2 bugs and 1 typo'
@@ -3213,6 +3961,7 @@ class Meant(Pointer):
         app.ask()[0]['responseCapability'] = {'type': 'live', 'supportsFeedback': able}
         app.reply = Mock()
         del app.answer
+        self.paint(app, 40, 100)
         self.later(app)
         return app
 
@@ -3571,6 +4320,41 @@ class Form(Sample):
             self.assertIn('Fruit?', self.press(app, 'tab'))
             app.forms.clear()
 
+    def taken_over(self, first, second):
+        """The second window's form, once the first has ended. Each a list of keys"""
+        one, two = self.form(), self.form()
+        self.press(one, *first)
+        self.press(two, *second)
+        two.last_key = 0
+        del two.sent  # the stand-in from form()
+        two.drafts.close()
+        two.drafts = Mock(mine=False)
+        two.drafts.load.return_value = json.loads(json.dumps(one.record()))
+        two.client.subscribe = Mock()
+        two.take_drafts()
+        return two
+
+    def test_answers_go_to_a_window_that_only_shows_the_question(self):
+        two = self.taken_over(['tab', 'down', 'down', *'half an answer'], ['tab'])
+        self.assertIn('❯ 3. [✓] half an answer', '\n'.join(self.plain(two)))
+        two = self.taken_over(['tab', '2', 'right', 'down'], ['tab', 'down'])
+        self.assertEqual((two.focus['index'], two.focus['answers']), (1, {'Fruit?': ['Pear']}))
+        self.assertIn('❯ 2. Large', '\n'.join(self.plain(two)))
+
+    def test_answers_in_both_windows_are_both_kept(self):
+        two = self.taken_over(['tab', '2', 'right', 'down', 'down', *'huge'],
+                              ['tab', 'right', 'down', 'down', *'tiny'])
+        self.assertEqual(two.focus['answers'], {'Fruit?': ['Pear']})
+        self.assertEqual(two.half['r', 1], 'tiny')
+        self.assertEqual([text for _, text in two.cleared], ['huge'])
+
+    def test_nothing_is_taken_over_under_his_fingers(self):
+        two = self.form()
+        two.drafts.close()
+        two.drafts, two.last_key = Mock(mine=False), time.monotonic()
+        two.take_drafts()
+        two.drafts.take.assert_not_called()
+
     def test_a_message_started_on_a_form_keeps_it(self):
         app = self.form()
         self.press(app, 'tab', ' ', 'right', 'x')
@@ -3645,6 +4429,34 @@ class Words(Sample):
 
 
 class Resize(Sample):
+    def test_a_queued_message_read_in_full_keeps_its_place_when_it_starts(self):
+        for ends in ('starts', 'starts, and its item comes later', 'is taken back'):
+            app = self.app()
+            t = app.thread
+            text = '[from ann] ' + '\n'.join(f'line {i}' for i in range(80))
+            t.messages['q'] = dict(id='q', text=text, createdBy='agent')
+            t.runs['q'] = dict(id='q', ordinal=999, status='queued', userMessageId='q',
+                               requestedAt='2026-12-24T03:00:00Z')
+            t.timeline, app.expanded, app.cache = None, True, {}
+            app.frame(20, 80)
+            app.key('wheel', -5)
+            app.frame(20, 80)
+            place = app.top
+            self.assertEqual(place[0], 'queued:q')
+            if ends == 'is taken back':
+                del t.runs['q']
+            else:
+                t.runs['q']['status'] = 'running'
+            if ends == 'starts':
+                t.turnItems['qi'] = dict(id='qi', ordinal=99999, runId='q', type='user_message',
+                                         text=text, createdBy='agent')
+            t.timeline = None
+            items = app.chat_items()
+            app.frame(20, 80)
+            i, off = app.locate(items)
+            self.assertEqual(i, len(items) - 1, ends)
+            self.assertEqual(off, place[1] if ends == 'starts' else off, ends)
+
     def reply(self, text):
         app = self.app()
         app.thread.turnItems = {n: dict(id=n, type='assistant_message', text=body, ordinal=i,
@@ -3671,6 +4483,24 @@ class Resize(Sample):
             self.top(app, w)
         self.assertEqual(self.top(app, 100), first)
 
+    def test_the_same_words_stay_under_a_table(self):
+        table = '\n'.join(['| Check | State | Notes |', '|---|:-:|---|'] + [
+            f'| `t{i}` | pass | {"a note with \\\\| and more words " * 3}|' for i in range(12)])
+        app = self.reply(f'{table}\n\n' + ' '.join(f'w{i}' for i in range(400)) + f'\n\n{table}')
+        self.plain(app, 20, 100)
+        for back in range(20, 70, 9):
+            app.follow = True
+            self.plain(app, 20, 100)
+            app.scroll(-back)
+            first = self.top(app, 100)
+            at = next((word for word in first if re.fullmatch(r'[tw]\d+', word)), None)
+            for w in (60, 44, 75, 140, 33, 100):
+                shown = self.top(app, w)
+                if at:
+                    self.assertIn(at, shown, (back, w))
+            # A border holds no text to come back to
+            self.assertEqual(first, shown if at else first, back)
+
     def test_scrolling_after_it_starts_from_there(self):
         app = self.reply(' '.join(f'w{i}' for i in range(900)))
         self.plain(app, 20, 100)
@@ -3681,6 +4511,63 @@ class Resize(Sample):
         above = self.top(app, 50)
         app.scroll(1)
         self.assertEqual(int(self.top(app, 50)[0][1:]), int(above[-1][1:]) + 1)
+
+    def test_a_larger_window_near_the_end_and_back(self):
+        for h, w in ((20, 200), (45, 100), (60, 220)):
+            app = self.reply(' '.join(f'w{i}' for i in range(900)))
+            self.plain(app, 20, 100)
+            app.scroll(-10)
+            first = self.top(app, 100)
+            rows = '\n'.join(self.plain(app, h, w))
+            self.assertIn('w899', rows)
+            self.assertNotIn('scrolled back', rows)
+            self.assertEqual(self.top(app, 100), first)
+            self.assertFalse(app.follow)
+
+    def test_scrolling_in_the_larger_one_starts_from_what_it_shows(self):
+        app = self.reply(' '.join(f'w{i}' for i in range(900)))
+        self.plain(app, 20, 100)
+        app.scroll(-10)
+        self.top(app, 100)
+        shown = self.plain(app, 40, 100)
+        app.scroll(-3)
+        self.assertEqual(self.plain(app, 40, 100)[4:8], shown[1:5])
+        app.scroll(-3)
+        self.plain(app, 60, 100)
+        app.scroll(3)
+        self.plain(app, 60, 100)
+        self.assertTrue(app.follow)
+
+    def test_what_comes_in_a_larger_one_moves_the_place_no_further_than_the_top(self):
+        app = self.reply(' '.join(f'w{i}' for i in range(900)))
+        self.plain(app, 20, 100)
+        app.scroll(-10)
+        first = self.top(app, 100)
+        self.plain(app, 40, 100)
+        for n in range(5):
+            app.thread.turnItems[f'n{n}'] = dict(
+                id=f'n{n}', type='assistant_message', ordinal=9 + n, status='completed',
+                text='\n\n'.join(f'new{n} {m}' for m in range(6)))
+            app.thread.timeline = None
+            rows = self.plain(app, 40, 100)
+        self.assertEqual(rows[1].split(), first)
+
+    def test_rows_cut_to_the_width(self):
+        words = lambda k: ' '.join(f'{k}x{i}' for i in range(25))
+        for fields in (dict(type='file_change', fileName='f.py',
+                            diffStr='\n'.join('+' + words(f'd{j}') for j in range(60))),
+                       dict(type='command_execution', input=words('in'),
+                            output='\n'.join(words(f'd{j}') for j in range(60)))):
+            app = self.app()
+            app.expanded = True
+            app.thread.turnItems = {str(n): dict(fields, id=str(n), ordinal=n, status='completed')
+                                    for n in range(3)}
+            app.thread.timeline = None
+            self.plain(app, 20, 100)
+            app.scroll(-60)
+            first = re.search(r'd\d+x', self.plain(app, 20, 100)[1])[0]
+            for w in (60, 140, 45, 100, 180):
+                self.assertIn(first, self.plain(app, 20, w)[1], w)
 
     def test_each_thread_has_its_own_width(self):
         app = self.reply(' '.join(f'w{i}' for i in range(900)))
@@ -3835,7 +4722,6 @@ class MessageIds(Sample):
             again = t3_ui.App(self.ui.client, mail=True)
             again.cache_root, again.link = self.ui.cache_root, True
             self.addCleanup(os.close, again.wake_r)
-            self.addCleanup(os.close, again.wake_w)
             self.addCleanup(again.leave)
             self.ui.leave()
             again.client.subscribe('shell', '', {})
@@ -3867,7 +4753,6 @@ class MessageIds(Sample):
 
 class Workspace(Sample):
     def test_draft_writer(self):
-        import threading
         with tempfile.TemporaryDirectory() as d:
             drafts = t3_ui.Drafts('test', 'a', d)
             entered, release = threading.Event(), threading.Event()
@@ -3887,6 +4772,107 @@ class Workspace(Sample):
             later.join(2)
             drafts.close()
             self.assertEqual(json.loads(drafts.path.read_text())['draft'], 'latest')
+
+    def two(self, first, second, **kept):
+        """The second window on a thread, once the first, with those words in it, has ended"""
+        one, two = self.app(), self.app()
+        for app in (one, two):
+            app.cache_root = one.cache_root
+            app.open(demo_id('codex'))
+            self.process(app)
+        self.assertEqual((one.drafts.mine, two.drafts.mine), (True, False))
+        one.editor.set(first)
+        two.editor.set(second)
+        for name, value in kept.items():
+            setattr(one, name, value)
+        with patch.object(t3_ui.Drafts, 'FREE', 0.05):
+            two.take_drafts()
+            self.assertFalse(two.drafts.mine)
+            record = one.record()
+            one.leave()
+            self.assertEqual(json.loads(two.drafts.path.read_text()), record)
+            two.take_drafts()
+            self.assertFalse(two.drafts.mine)  # it may only be starting again
+            time.sleep(0.06)
+            two.take_drafts()
+        self.assertTrue(two.drafts.mine)
+        self.process(two)
+        return two
+
+    def test_the_second_window_keeps_the_draft_once_the_first_has_ended(self):
+        two = self.two('old words', '')
+        self.assertEqual(two.editor.text, 'old words')
+        two.key('text', '!')
+        path = two.drafts.path
+        two.leave()
+        self.assertEqual(json.loads(path.read_text())['draft'], 'old words!')
+
+    def test_words_in_both_windows_are_both_kept(self):
+        two = self.two('old words', 'new words', stash='aside', cleared=[[0, 'older']])
+        self.assertEqual((two.editor.text, two.stash), ('new words', 'aside'))
+        saved = json.loads(two.drafts.path.read_text())
+        self.assertEqual(saved['draft'], 'new words')
+        self.assertEqual([text for _, text in saved['cleared']], ['older', 'old words'])
+        two.key('key', 'up')
+        self.assertEqual(two.editor.text, 'old words')
+
+    def test_what_the_first_was_sending_is_looked_up(self):
+        two = self.two('', 'new', lost=[dict(cid='c', mid='never-there', text='on its way')])
+        self.assertEqual((two.editor.text, two.lost), ('on its way\n\nnew', []))
+
+    def test_a_window_that_restarts_itself_keeps_its_draft(self):
+        with tempfile.TemporaryDirectory() as d:
+            one, two = (t3_ui.Drafts('test', 'a', d) for _ in range(2))
+            one.close()
+            self.assertFalse(two.take())
+            again = t3_ui.Drafts('test', 'a', d)
+            self.assertTrue(again.mine)
+            self.assertFalse(two.take())
+            self.assertIsNone(two.free_since)
+            for x in (again, two):
+                x.close()
+
+    def test_a_slow_restart_never_lets_go_of_its_draft(self):
+        again = '''import os, sys, time
+sys.path.insert(0, os.environ['FLEET'])
+import t3_ui, t3_update
+from types import SimpleNamespace as Some
+if os.environ.pop(t3_update.SAID, ''):
+    print('starting', flush=True)
+    time.sleep(0.5)
+    other = t3_ui.Drafts('test', 'b', os.environ['CACHE'])
+    drafts = t3_ui.Drafts('test', 'a', os.environ['CACHE'])
+    print(drafts.mine, os.get_inheritable(drafts.lock.fileno()), flush=True)
+    sys.stdin.read()
+else:
+    drafts = t3_ui.Drafts('test', 'a', os.environ['CACHE'])
+    print(drafts.mine, flush=True)
+    sys.stdin.readline()
+    t3_update.Update.replace(Some(thread=Some(id='a'), remember='', drafts=drafts))
+'''
+        with tempfile.TemporaryDirectory() as d, patch.object(t3_ui.Drafts, 'FREE', 0):
+            script = Path(d)/'again.py'
+            script.write_text(again)
+            env = dict(os.environ, CACHE=d, FLEET=str(Path(t3_ui.__file__).parent))
+            with subprocess.Popen([sys.executable, '-B', script], env=env, text=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+                self.assertEqual(p.stdout.readline(), 'True\n')
+                two = t3_ui.Drafts('test', 'a', d)
+                p.stdin.write('\n')
+                p.stdin.flush()
+                taken, said = [], []
+                reader = threading.Thread(target=lambda: said.extend(p.stdout.readline()
+                                                                     for _ in range(2)))
+                reader.start()
+                while reader.is_alive():
+                    taken.append(two.take())
+                    time.sleep(0.002)
+                self.assertEqual(said, ['starting\n', 'True False\n'])
+                self.assertFalse(any(taken))
+                p.stdin.close()
+                p.wait(5)
+            self.assertTrue(two.take())
+            two.close()
 
     def test_select_before_answer(self):
         app = self.app('permission')
@@ -4022,7 +5008,6 @@ class Workspace(Sample):
         app.leave()
         reopened = t3_ui.App(app.client, 'claude', mail=True)
         self.addCleanup(os.close, reopened.wake_r)
-        self.addCleanup(os.close, reopened.wake_w)
         self.addCleanup(reopened.leave)
         reopened.cache_root = app.cache_root
         reopened.open(demo_id('claude'))

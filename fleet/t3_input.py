@@ -159,6 +159,7 @@ def flat(text):
 class Editor:
     STEP, PAUSE, UNDOS = 20, 1, 500
     mode = status = ''
+    top = 0  # the first row the box shows
 
     def take(self, kind, value, again):
         """True when the key needs nothing more. t3_vim has more of its own"""
@@ -282,19 +283,26 @@ class Editor:
             return False
         if self.column is None:
             self.column = width(drawn(self.text[rows[i][0]:self.at]))
-        a, b = rows[i + step]
+        self.at = self.under(rows, i + step, self.column)
+        return True
+
+    def under(self, rows, i, column):
+        """The place in the text at a column of a row"""
+        a, b = rows[i]
         used, at = 0, a
         while at < b:
             to = after(self.text, at)
             used += width(drawn(self.text[at:to]))
-            if used > self.column:
+            if used > column:
                 break
             at = to
         # The end of a wrapped row is the start of the next one
-        if at == b and i + step + 1 < len(rows) and rows[i + step + 1][0] == b and b > a:
+        if at == b and i + 1 < len(rows) and rows[i + 1][0] == b and b > a:
             at = before(self.text, at)
-        self.at = at
-        return True
+        return at
+
+    def click(self, at):
+        self.at, self.column = at, None
 
     def key(self, name):
         """True when the key was an editing one"""

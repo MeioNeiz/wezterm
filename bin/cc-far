@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""cc-far - the other machine's T3 agents in this WezTerm, laid out as they are there
+
+  cc-far [--dry-run]    a tab for each T3 agent that has a window there, a window for each
+                        workspace. One that has a tab here already keeps it, so running it
+                        again opens only what is missing. Closes nothing
+  cc-far open THREAD    that one's tab, opened if need be. Prints the pane
+  cc-far show THREAD    what such a tab runs. Comes back by itself after a lost connection
+
+Its workspace "x" is "<name>-x" here, apart from this machine's own "x". The agents run on
+over there: closing a tab here stops nothing. Unsent text is kept over there, apart from
+what is unsent in that machine's own window on the same agent. Which machine:
+~/.config/wezterm/t3-far, one line, "<name> <ssh host>".
+"""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+WZCLI = Path.home()/'.claude/bin/wzcli'
+ASK = ('~/.claude/bin/cc-codex t3 panes; echo "rc $?"; '
+       '~/.claude/bin/wzcli list --format json')
+# A second window on a thread keeps no draft, and that machine's own window is often open.
+# With a cache of its own this one is the first
+UI = 'XDG_CACHE_HOME=~/.cache/cc-far ~/.local/bin/cc-t3-ui '
+THREAD = re.compile(r'[A-Za-z0-9][A-Za-z0-9:._-]*')
+APART = 0.7  # s between tabs: each starts a T3 login there
+TURN = Path.home()/'.cache/cc-far.turn'
+LOST = 255  # ssh's own exit code; what it ran gives any other
+# All go through the one connection that connected() makes, or log in by themselves without it.
+# ~/.ssh as a socket's path has room for about 100 characters. cc-board looks for the same one
+SSH = ['ssh', '-o', 'ControlPath=~/.ssh/far-%C', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+       '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3']
+# What the UI had switched on and could not take back: screen, mouse, paste, keys, cursor
+PLAIN = ('\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l'
+         '\x1b[<u\x1b[>4;0m\x1b[?25h\x1b[0m')
+
+
+def run(*command, seconds=30):
+    r = subprocess.run([str(c) for c in command], capture_output=True, text=True, timeout=seconds,
+                       stdin=subprocess.DEVNULL)
+    if r.returncode:
+        said = r.stderr.strip().split('\n')[-1]
+        raise ValueError(said or f'{command[0]} failed ({r.returncode})')
+    return r.stdout
+
+
+def machine():
+    try:
+        name, host = (Path.home()/'.config/wezterm/t3-far').read_text().split()[:2]
+    except (OSError, ValueError):
+        raise ValueError('no ~/.config/wezterm/t3-far with "<name> <ssh host>"') from None
+    # A leading - would be an option to ssh
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._@-]*', host):
+        raise ValueError(f'odd ssh host: {host}')
+    return name, host
+
+
+def connected(host, turn, since):
+    """Makes the shared connection unless it is there. All tabs come back in the same second
+    and `turn` lets in one at a time, so one that waited while another failed does not try too.
+    Returns why not"""
+    quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    if not subprocess.run([*SSH, '-O', 'check', host], stderr=subprocess.DEVNULL,
+                          **quiet).returncode:
+        return ''
+    turn.seek(0)
+    failed, _, why = turn.read().partition(' ')
+    if failed and float(failed) > since:
+        return why
+    # It outlives this tab, so: a session of its own, and a file, as it would hold a pipe open
+    with tempfile.TemporaryFile('w+') as said:
+        if not subprocess.run([*SSH, '-fN', '-o', 'ControlMaster=yes', '-o', 'ControlPersist=60',
+                               host], stderr=said, start_new_session=True, **quiet).returncode:
+            return ''
+        said.seek(0)
+        why = (said.read().strip().split('\n')[-1] or 'no connection').strip()
+    turn.seek(0)
+    turn.truncate()
+    turn.write(f'{time.time()} {why}')
+    turn.flush()
+    return why
+
+
+def my_turn():
+    TURN.parent.mkdir(parents=True, exist_ok=True)
+    turn = open(TURN, 'a+')
+    fcntl.flock(turn, fcntl.LOCK_EX)
+    return turn
+
+
+def there(host):
+    """(workspace, thread, name) of each window with a T3 agent, in the order of its tabs"""
+    since = time.time()
+    with my_turn() as turn:
+        why = connected(host, turn, since)
+    if why:
+        raise ValueError(why)
+    said = run(*SSH, host, ASK)
+    links, mark, panes = said.partition('rc 0\n')
+    if not mark:
+        raise ValueError('the other machine did not list its T3 windows')
+    at = {str(p['pane_id']): (p['workspace'], p['window_id'], p['tab_id'], p['top_row'],
+                              p['left_col']) for p in json.loads(panes)}
+    rows = {}
+    for line in links.splitlines():
+        thread, _, _, pane, name = line.split('\t')[:5]
+        if pane in at and THREAD.fullmatch(thread):
+            rows[thread] = min(rows.get(thread, (at[pane], name)), (at[pane], name))
+    return [(place[0], thread, name)
+            for (place, name), thread in sorted((v, k) for k, v in rows.items())]
+
+
+def panes():
+    return json.loads(run(WZCLI, 'list', '--format', 'json'))
+
+
+def here(listed):
+    """thread -> pane of the tabs that show one"""
+    at = {p.get('tty_name'): p['pane_id'] for p in listed if p.get('tty_name')}
+    found = {}
+    for line in run('ps', '-axww', '-o', 'tty=,command=').splitlines():
+        m = re.fullmatch(r'(\S+)\s.*/cc-far show (\S+)\s*', line)
+        if m and '/dev/' + m[1] in at:
+            found[m[2]] = at['/dev/' + m[1]]
+    return found
+
+
+def spawn(thread, *where):
+    return run(WZCLI, 'spawn', *where, '--', sys.executable, Path(__file__).absolute(), 'show',
+               thread).strip()
+
+
+def everything(dry):
+    name, host = machine()
+    rows, listed = there(host), panes()
+    known = here(listed)
+    new = [r for r in rows if r[1] not in known]
+    first = {}
+    for p in listed:
+        first.setdefault(p['workspace'], p['pane_id'])
+    for i, (workspace, thread, title) in enumerate(new):
+        mine = f'{name}-{workspace}'
+        print(f'{mine}\t{title}', flush=True)
+        if dry:
+            continue
+        if i:
+            time.sleep(APART)
+        pane = spawn(thread, *(['--pane-id', first[mine]] if mine in first else
+                               ['--new-window', '--workspace', mine]))
+        first.setdefault(mine, pane)
+    print(f'{len(new)} {"to open" if dry else "opened"}, {len(rows) - len(new)} open already')
+
+
+def one(thread):
+    machine()
+    pane = here(panes()).get(thread)
+    me = os.getenv('CC_BOARD_ORIGIN') or os.getenv('WEZTERM_PANE')
+    print(pane if pane is not None else spawn(thread, *(['--pane-id', me] if me else [])))
+
+
+def window(host, thread):
+    """Runs one until it ends. (exit code, why there was no connection)"""
+    since = time.time()
+    with my_turn() as turn:
+        why = connected(host, turn, since)
+        if why:
+            return LOST, why
+        ui = subprocess.Popen([*SSH, '-t', host, UI + thread])
+        time.sleep(APART)
+    while True:
+        try:
+            return ui.wait(), ''
+        except KeyboardInterrupt:
+            pass  # ssh has it too, and ends first
+
+
+def show(thread):
+    _, host = machine()
+    before = termios.tcgetattr(0) if sys.stdin.isatty() else None
+    wait = 2
+    while True:
+        began = time.monotonic()
+        code, why = window(host, thread)
+        if code != LOST:
+            return code
+        if time.monotonic() - began > 60:
+            wait = 2
+        print(f'{PLAIN}\r\nConnection lost{why and f" ({why})"}. The agent runs on. Trying again '
+              f'in {wait}s, ctrl-c closes this. What you type now is not kept.', flush=True)
+        try:
+            if before:
+                silent = [*before]
+                silent[3] &= ~termios.ECHO
+                termios.tcsetattr(0, termios.TCSAFLUSH, silent)
+            time.sleep(wait)
+        finally:
+            if before:
+                termios.tcsetattr(0, termios.TCSAFLUSH, before)
+        wait = min(wait * 2, 30)
+
+
+def main(args):
+    if args in ([], ['--dry-run']):
+        return everything(bool(args))
+    if len(args) == 2 and args[0] in ('open', 'show') and THREAD.fullmatch(args[1]):
+        return {'open': one, 'show': show}[args[0]](args[1])
+    print(__doc__.strip())
+    return 0 if args in (['-h'], ['--help']) else 2
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        sys.exit(f'cc-far: {error}')

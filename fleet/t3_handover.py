@@ -21,8 +21,9 @@ import uuid
 from pathlib import Path
 
 import context_budget
+from blocked import missed, only_blocked
 from codex_fleet import (BIN, CC, ID, RECORDS, ROOT, TRANSFERS, atomic, brief, check, data, lock,
-                         offline, read, role_context, row_for, run, verify)
+                         frozen_at, offline, read, role_context, row_for, run, verify)
 from t3_client import T3Error, Uncertain, Unsent
 from t3_link import THREADS, asking, find, known, links, load, named, save
 from t3_setup import ACCESS
@@ -36,6 +37,8 @@ WAIT = 3600  # for a source's turn to end
 UNSEEN = 60  # for a prompt T3 did not confirm to show up
 KEEP_IDLE = 600  # cc-handover's
 SHELL_GRACE = 900  # ccx's
+NUDGE = 300  # of a source held up by its own background commands
+REMEMBER = 86400  # a failure, in cc-codex status
 NOT_T3 = 3  # exit: nothing reserved, cc-handover may go the native way
 
 
@@ -48,7 +51,7 @@ class Look:
     activity changes"""
 
     def __init__(self, sid, given=None):
-        self.sid, self.thread = sid, None
+        self.sid, self.thread, self.pid = sid, None, ''
         owned = known(sid) or next((r for r in links() if r['sid'] == sid), None)
         if owned:
             self.of_t3(owned)
@@ -87,7 +90,7 @@ class Look:
             self.state, self.stamp = 'closed', str(record.get('statusUpdatedAt', ''))
             self.stopped, self.access = True, ACCESS
             return
-        self.stopped, self.stamp = self.state in STOPPED, row[7]
+        self.stopped, self.stamp, self.pid = self.state in STOPPED, row[7], row[6]
         args = subprocess.run(['ps', '-ww', '-o', 'args=', '-p', row[6]], capture_output=True,
                               text=True).stdout.split(' -- ')[0]
         self.access = ACCESS if re.search(
@@ -120,6 +123,60 @@ def tell(title, text):
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
         subprocess.run([BIN/'wz', 'notify', '--rank', '0.8', '--', title, text], timeout=30,
                        stdin=subprocess.DEVNULL, capture_output=True)
+
+
+def failed(sid, name, why):
+    # A toast is all Jacob gets, and the source itself never hears
+    with contextlib.suppress(OSError):
+        atomic(QUEUE/f'{sid}.failed', dict(name=name, why=why, at=time.time()))
+
+
+def ago(at):
+    minutes = int(max(0, time.time() - at) // 60)
+    return f'{minutes // 60}h{minutes % 60:02}m' if minutes > 59 else f'{minutes}m'
+
+
+def holdup(src):
+    """What a handover that waits is waiting for"""
+    if src.stopped:
+        return 'it has stopped, so the new thread is about to start'
+    if src.state != 'shell':
+        return 'its turn has not ended' if src.state == 'busy' else f'it is {src.state}'
+    tasks = []
+    if src.pid:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            tasks = [line.split('\t') for line in run('ccx', '--tasks', src.pid).splitlines()]
+    what = '; '.join(f"pid {t[0]} {' '.join(clean(t[-1]).split())[:80]}" for t in tasks[:3])
+    return 'its turn is over but a background command still runs' + (f': {what}' if what else '')
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except (OSError, TypeError):
+        return False
+    return True
+
+
+def waits():
+    """For cc-codex status"""
+    for path in sorted(QUEUE.glob('*.json')):
+        o = load(path) or {}
+        name, since = o.get('name_now') or path.stem, o.get('since') or 0
+        if 'waiter' in o and not alive(o['waiter']) or 'waiter' not in o and time.time() - since > WAIT:
+            yield (f'{path.stem} {name} was to go to T3, but nothing waits for it any more. '
+                   'Run its cc-handover again')
+            continue
+        try:
+            why = holdup(Look(path.stem, o.get('row')))
+        except (T3Error, ValueError, OSError, subprocess.SubprocessError) as error:
+            why = f'its state is unknown ({error})'
+        yield f'{path.stem} {name} goes to T3 once it stops, waiting {ago(since)}: {why}'
+    for path in sorted(QUEUE.glob('*.failed')):
+        f = load(path) or {}
+        at = f.get('at') or 0
+        if time.time() - at < REMEMBER and not (TRANSFERS/path.stem).exists():
+            yield f"{path.stem} {f.get('name')} was not handed over, {ago(at)} ago: {f.get('why')}"
 
 
 def detached(*args):
@@ -158,15 +215,19 @@ def free(name, taken):
 
 # the launch
 
-def command(o, src, name, token=''):
+def command(o, src, name, lead, token=''):
     where = o['where'] or '--right'
+    beside = src.pane != '-' and not o['anchor']
+    if beside and where == '--tab':
+        where = '--right'  # in its source's place, as cc-handover's native ones: not at the end
     cmd = ['cc-spawn', '--t3', '--cwd', src.cwd, '--name', name, '--access', src.access,
            '--transfer-id', token or str(uuid.UUID(int=0)), where]
     anchor = o['anchor'] or (src.pane if src.pane != '-' else '')
     if anchor:
         cmd += ['--from', anchor]
-        # Beside what it replaces, whose width it gets back
-        cmd += ['--squeeze'] if not o['anchor'] and where in ('--right', '--left') else []
+        # Beside what it replaces, whose width it gets back. One that stays needs room for both
+        cmd += ['--squeeze'] if beside and where in ('--right', '--left') \
+            and not stays(src, lead) else []
     if o['ws'] or not anchor:
         cmd += ['--workspace', o['ws'] or 'auto']
     if (o['provider'] or src.provider) == 'codex':
@@ -264,7 +325,7 @@ def launch(o, src):
         check(now.stopped and now.stamp == src.stamp, 'source changed')
         name = o['name'] or free(src.name, names())
         store(e)
-        rc, out, why = spawn(command(o, src, name, token), prompt)
+        rc, out, why = spawn(command(o, src, name, lead, token), prompt)
         thread = out[3] if len(out) == 4 else ''
         if thread:
             # Unconfirmed is as good as launched here: only a turn that runs can accept
@@ -293,17 +354,18 @@ def start(o):
     check(not (TRANSFERS/sid).exists(), 'already transferred or pending. See cc-codex status')
     check(not held(sid), 'source held')
     src = Look(sid, o['row'])
-    leader(src)
+    lead = leader(src)
     try:
         name = o['name'] or free(src.name, names())
     except (T3Error, OSError) as error:
         raise NotT3(str(error)) from None
-    rc, out, why = spawn(command(o, src, name), 'handover brief', '--dry-run')
+    rc, out, why = spawn(command(o, src, name, lead), 'handover brief', '--dry-run')
     if rc:
         raise NotT3(why)
     if o['dry']:
         print('\n'.join(out))
         return
+    (QUEUE/f'{sid}.failed').unlink(missing_ok=True)
     if src.stopped:
         return launch(o, src)
     path = QUEUE/f'{sid}.json'
@@ -323,8 +385,9 @@ def queued(sid):
         o = load(path)
         if not mine or not o:
             return
-        end, before = time.monotonic() + WAIT, None
+        begun, before, nudged = time.monotonic(), None, False
         try:
+            atomic(path, dict(o, waiter=os.getpid()))
             while True:
                 try:
                     src = Look(sid, o['row'])
@@ -333,11 +396,17 @@ def queued(sid):
                 if src and src.stopped and src.stamp == before:
                     return launch(o, src)
                 before = src.stamp if src and src.stopped else None
-                check(time.monotonic() < end, 'its turn has not ended in an hour')
+                waited = time.monotonic() - begun
+                check(waited < WAIT, 'it has not stopped in an hour: '
+                      + (holdup(src) if src else 'its state is unknown'))
+                if src and src.state == 'shell' and waited > NUDGE and not nudged:
+                    nudged = True
+                    tell(f"{o['name_now']} has not moved to T3 yet", holdup(src))
                 time.sleep(2)
         except (NotT3, T3Error, ValueError, OSError, subprocess.SubprocessError) as error:
             still = '' if 'the work' in str(error) or 'frozen' in str(error) else \
                 f". {o['name_now']} still has the work"
+            failed(sid, o['name_now'], str(error))
             tell(f"{o['name_now']} was not handed over", f'{error}{still}')
         finally:
             path.unlink(missing_ok=True)
@@ -355,10 +424,20 @@ def acceptor(e):
     return sid, str(link['pane']) if link else e['pane']
 
 
-def unchanged(source, seen):
-    """A source that is a T3 thread"""
+def unchanged(source, seen, since):
+    """A source that is a T3 thread. Each blocked prompt is a turn to T3"""
     now = Look(source)
-    check(now.stopped and now.stamp == seen, 'source activity after transfer')
+    why = 'source activity after transfer'
+    check(now.stopped, why)
+    if now.stamp == seen:
+        return
+    check(now.provider == 'claude', f'{why}: of a Codex in T3 nothing tells if it was only blocked')
+    try:
+        blocks = only_blocked(source, since)
+    except (ValueError, OSError) as error:
+        raise ValueError(f'{why}: {error}') from None
+    turns = int(now.stamp.split()[1]) - int(seen.split()[1])
+    check(turns <= blocks, f'{why}: {turns} turns, {blocks} of them blocked')
 
 
 def heirs(e, sid):
@@ -394,16 +473,24 @@ def last_words(t):
 
 def undo(t3, e, why):
     """The new thread never took it. Archived under the lock, so that it no longer can"""
-    source = e['names'][e['source']]
+    source, senders = e['names'][e['source']], []
+    with contextlib.suppress(OSError, ValueError):
+        senders = sorted({who for who, _ in missed(e['source'], frozen_at(e, e['source']))})
     with lock('transfer'):
         if (entry_of(e['token']) or {}).get('state') != 'pending':
             return False
         release(e)
     try:
+        shown = [str(r['pane']) for r in links() if r['thread'] == e['thread']]
         t3.client.command('thread.archive', threadId=e['thread'])
         left = 'the new thread is archived'
+        for pane in shown:  # most stand in the source's own tab
+            kill_pane(pane)
     except T3Error as error:
         left = f'the new thread could not be archived ({error}): close it'
+    if senders:
+        left += f". It never read what came meanwhile from {', '.join(senders)}: have it sent again"
+    failed(e['source'], source, f'{why}, {left}')
     tell(f'{source} was not handed over', f'{why}, {left}. {source} still has the work')
     return True
 
@@ -432,7 +519,9 @@ def watch(token):
                 time.sleep(5)
                 e = entry_of(token)
         if e and e['state'] == 'accepted' and not e.get('done'):
+            mail(e)
             finish(e)
+            mail(e)  # what came while the source was still open
             with lock('transfer'):
                 store(dict(e, done=int(time.time()), newname=e['newname'] or (
                     '' if e['stays'] else e['names'][e['source']])))
@@ -441,6 +530,30 @@ def watch(token):
 def kill_pane(pane):
     return subprocess.run([BIN/'wzcli', 'kill-pane', '--pane-id', pane], capture_output=True,
                           stdin=subprocess.DEVNULL).returncode == 0
+
+
+def make_way(old, new):
+    """The successor beside it gets the focus of a pane about to close. wezterm might pick
+    another neighbour. By direction, so that a tab in the back stays there"""
+    with contextlib.suppress(OSError, ValueError, KeyError, subprocess.SubprocessError):
+        at = {str(p['pane_id']): p for p in json.loads(run('wzcli', 'list', '--format', 'json'))}
+        a, b = at[old], at[new]
+        if a['is_active'] and a['tab_id'] == b['tab_id']:
+            way = ('Right' if b['left_col'] > a['left_col'] else 'Left' if b['left_col'] < a['left_col']
+                   else 'Down' if b['top_row'] > a['top_row'] else 'Up')
+            run('wzcli', 'activate-pane-direction', '--pane-id', old, way)
+
+
+def mail(e):
+    """What the source never read is a turn of the new thread. Its own file if T3 says no:
+    cc-mail flush"""
+    try:
+        import agent_mail
+        new = agent_mail.heir(dict(kind=e['provider'], id=e['source']))
+        for old in filter(None, (e['source'], e['threads'].get(e['source']))):
+            agent_mail.follow(old, new)
+    except Exception as error:  # never in the way of closing the source
+        print(f'cc-handover: mail stays with {e["source"]}: {error}', file=sys.stderr)
 
 
 def last_typed(sid):
@@ -461,6 +574,7 @@ def close_native(e, sid):
     if state not in STOPPED and not (state == 'shell' and late):
         return False
     orphans = run('ccx', '--descendants', row[6]).split() if state == 'shell' else []
+    make_way(pane, e['pane'])
     current = verify(pane, sid, 'identity')
     if current[6:8] != row[6:8] or not kill_pane(pane):
         return False
@@ -489,6 +603,7 @@ def close_thread(t3, e, sid):
     retitle(t3, thread, old)
     t3.client.command('thread.archive', threadId=thread)
     for pane in shown:
+        make_way(pane, e['pane'])
         kill_pane(pane)
     return True
 

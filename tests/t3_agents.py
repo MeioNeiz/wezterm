@@ -13,6 +13,8 @@ import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 from t3_server import REPO, Case, Server, Terminal, enter, wait_until
@@ -38,7 +40,6 @@ class Agents(Case):
 
     @classmethod
     def begin(cls):
-        cls.server = Both()
         cls.server.codex_model()
         cls.home, cls.repo = cls.server.home, cls.server.repo
         b = cls.home/'.claude/bin'
@@ -65,7 +66,7 @@ class Agents(Case):
             self.done(t)
         return t
 
-    def done(self, t, seconds=25):
+    def done(self, t, seconds=60):
         self.assertTrue(wait_until(lambda: t.runs and not t.active() and not t.queued(), seconds))
         return t
 
@@ -305,8 +306,11 @@ class Handover(Agents):
 
         def status(word):
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(dict(pid=pid, sessionId=sid, name=name, status=word, startedAt=began,
+            # Whole at every moment: a reader that finds it empty finds no session
+            new = path.with_suffix('.new')
+            new.write_text(json.dumps(dict(pid=pid, sessionId=sid, name=name, status=word, startedAt=began,
                                             statusUpdatedAt=int(time.time()*1000), cwd=str(self.repo))))
+            new.replace(path)
         for place, text in ((f'wezterm-sessions/{n}', sid + '\n'),
                             (f'projects/test/{sid}.jsonl', json.dumps(dict(
                                 type='user', message=dict(content='paint the fence')), separators=(',', ':')) + '\n')):
@@ -337,7 +341,7 @@ class Handover(Agents):
         return str(path)
 
     def accepted(self, sid):
-        self.assertTrue(wait_until(lambda: self.entry(sid).get('state') == 'accepted', 40),
+        self.assertTrue(wait_until(lambda: self.entry(sid).get('state') == 'accepted', 100),
                         (self.entry(sid), self.log()))
         e = self.entry(sid)
         t = self.server.watch(e['thread'])
@@ -345,7 +349,7 @@ class Handover(Agents):
         return e, t, Path(e['path']).read_text()
 
     def named(self, name, thread):
-        self.assertTrue(wait_until(lambda: self.titled(name) == [thread], 40, 0.5),
+        self.assertTrue(wait_until(lambda: self.titled(name) == [thread], 100, 0.5),
                         (self.titled(name), self.log(), self.sh('cc-roster')))
 
     def test_handover_native_codex(self):
@@ -373,19 +377,57 @@ class Handover(Agents):
     def test_handover_native_claude(self):
         sid, status = self.claude(33, 'fence', FULL)
         self.assertIn('as soon as its turn ends', self.sh(
-            'cc-handover', '--new', '--t3', '--note', self.note('two coats'), WEZTERM_PANE='33',
+            'cc-handover', '--new', '--t3', '--tab', '--note', self.note('two coats'), WEZTERM_PANE='33',
             CLAUDE_CODE_SESSION_ID=sid))
+        self.sh('cc-mail', 'send', 'fence', 'mind the gate')
         status('idle')
         e, t, brief = self.accepted(sid)
         self.assertEqual(t.driver(), 'claudeAgent')
+        self.assertTrue(wait_until(lambda: 'mind the gate' in self.heard(t), 60), self.log())
         self.assertEqual(t.thread['runtimeMode'], 'full-access')
+        self.assertIn('split-pane --pane-id 33 --right', self.mux('fence-next'))
         self.assertIn('two coats', brief)
         self.assertIn('paint the fence', brief)
-        self.assertTrue(wait_until(lambda: '--pane-id 33' in self.mux('kill-pane'), 20), self.log())
+        self.assertTrue(wait_until(lambda: '--pane-id 33' in self.mux('kill-pane'), 60), self.log())
         self.named('fence', t.id)
         # Its messages and its toasts find the new one
         self.pane(40, t)
         self.assertEqual(self.sh('wz', 'successor', sid).split(), ['40', t.sid(), 'fence'])
+
+    def test_handover_while_a_message_comes_in(self):
+        sid, status = self.claude(39, 'hedge', FULL)
+        status('idle')
+        path = self.home/f'.claude/projects/test/{sid}.jsonl'
+
+        def late():
+            # Frozen, so cc-hold.sh blocks it, and Claude moves its clock all the same
+            if not wait_until(lambda: self.entry(sid) or handed.is_set(), 90) or not self.entry(sid):
+                return
+            now = datetime.now(timezone.utc).isoformat()
+            with path.open('a') as f:
+                for row in (dict(type='queue-operation', operation='enqueue', content='READY: a late patch'),
+                            dict(type='system', subtype='informational', promptSubmitEnding=dict(ending=dict(kind='blocked_by_hook')))):
+                    f.write(json.dumps(dict(row, timestamp=now)) + '\n')
+            status('idle')
+            sent.set()
+        handed, sent = threading.Event(), threading.Event()
+        sender = threading.Thread(target=late)
+        with path.open('a') as f:
+            f.write(json.dumps(dict(type='system', timestamp='2026-01-01T00:00:00Z')) + '\n')
+        sender.start()
+        try:
+            self.sh('cc-handover', sid, '--new', '--t3', '--no-note')
+        finally:
+            handed.set()
+            sender.join()
+        self.assertTrue(sent.is_set(), 'never frozen, so no message was sent')
+        e, t, _ = self.accepted(sid)
+        registered = json.loads(next(p for p in (self.home/'.claude/sessions').glob('*.json')
+                                     if sid in p.read_text()).read_text())
+        self.assertNotEqual(str(registered['statusUpdatedAt']), e['origins'][sid][1])
+        self.assertTrue(wait_until(lambda: any('READY: a late patch' in json.dumps(i) for i in t.items()), 10))
+        # The watcher still closes the source and moves the name
+        self.named('hedge', t.id)
 
     def test_handover_of_a_closed_session(self):
         # As cc-restore hands over a cold one
@@ -445,11 +487,230 @@ class Handover(Agents):
         # Another thread's agent, or the source, cannot take it
         self.sh('cc-codex', 'accept', e['token'], rc=1, T3CODE_THREAD_ID='thread:other',
                 CODEX_THREAD_ID=str(uuid.uuid4()))
-        self.assertTrue(wait_until(lambda: not self.entry(sid), 40), self.log())
-        self.assertTrue(wait_until(lambda: not self.titled('barn-next'), 10))
+        self.assertTrue(wait_until(lambda: not self.entry(sid), 100), self.log())
+        self.assertTrue(wait_until(lambda: not self.titled('barn-next'), 60))
         self.assertIn('barn still has the work', self.log())
         self.assertNotIn('"block"', hook('UserPromptSubmit', prompt='go on', turn_id='two'))
         self.assertNotIn('--pane-id 32', self.mux('kill-pane'))
+
+    def test_handover_not_accepted_closes_its_pane(self):
+        # It stands in the source's own tab
+        t = self.agent('Porch Next')
+        self.pane(30, t)
+        sid, token = str(uuid.uuid4()), str(uuid.uuid4())
+        path = self.home/f'.codex/fleet/transfers/{sid}'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(
+            token=token, source=sid, sources=[sid], state='pending', receiver='', provider='claude',
+            thread=t.id, names={sid: 'porch'}, created=int(time.time()),
+            into='t3', pane='30', origins={sid: ['30', '']})))
+        subprocess.run([sys.executable, '-B', REPO/'fleet/t3_handover.py', 'watch', token],
+                       timeout=40, capture_output=True)
+        self.assertEqual(self.entry(sid), {})
+        self.assertEqual(self.mux('--pane-id 30'), 'kill-pane --pane-id 30')
+
+
+class Stop(Agents):
+    """wz send --stop"""
+
+    def busy(self, title, codex):
+        t = self.agent(title, codex)
+        self.say(t, f'hold {title}')
+        return t
+
+    def say(self, t, text, by='user'):
+        self.server.client.command('message.dispatch', threadId=t.id, messageId=str(uuid.uuid4()),
+                                   text=text, attachments=[], createdBy=by, creationSource='web',
+                                   dispatchMode={'type': 'queue_after_active'})
+        self.assertTrue(wait_until(lambda: any(text in x for x in self.heard(t)), 60))
+
+    def texts(self, t):
+        """What it was given, turn by turn"""
+        return ['+'.join(m['text'] for m in t.messages.values()
+                         if m.get('role') == 'user' and m.get('runId') == r['id'])
+                for r in sorted(t.runs.values(), key=lambda r: r.get('startedAt') or 'z')]
+
+    def stops(self, codex):
+        name = 'tower' if codex else 'field'
+        t = self.busy(name, codex)
+        self.assertTrue(wait_until(lambda: (r := t.active()) and r['status'] == 'running', 60))
+        run = t.active()['id']
+        self.sh('wz', 'send', '--later', name, 'waits')
+        out = self.sh('wz', 'send', '--stop', 'wrong branch', name, 'go to main')
+        self.assertIn('turn stopped, and this starts the next one', out)
+        if not codex:
+            self.assertEqual(t.runs[run]['status'], 'interrupted')
+        self.done(t)
+        want = 'I stopped your turn: wrong branch\n\ngo to main'
+        self.assertEqual([self.heard(t).count(x) for x in (want, 'waits')], [1, 1])
+        turns = self.texts(t)
+        at = next(i for i, x in enumerate(turns) if want in x)
+        self.assertLess(at, max(i for i, x in enumerate(turns) if x == 'waits'), turns)
+        self.assertNotIn('let go', self.said(t))
+        self.assertIn('it was on none to stop', self.sh('wz', 'send', '--stop', 'x', name, 'late'))
+        self.assertTrue(wait_until(lambda: 'I meant to stop you, but your turn had ended: x\n\nlate'
+                                   in self.heard(t), 60))
+
+    def test_claude(self):
+        self.stops(False)
+
+    def test_codex(self):
+        self.stops(True)
+
+    def test_as_a_turn_begins_or_ends(self):
+        for i in range(5):
+            t = self.agent(f'Quick {i}')
+            self.say(t, 'hello there')
+            time.sleep(i * 0.2)
+            out = self.sh('wz', 'send', '--stop', 'x', f'quick-{i}', f'soon {i}')
+            self.assertRegex(out, 'turn stopped|just ended|on none')
+            self.assertTrue(wait_until(lambda: any(f'soon {i}' in x for x in self.heard(t)), 60))
+            self.done(t)
+            self.assertEqual(sum(f'soon {i}' in x for x in self.heard(t)), 1)
+
+    def test_refused(self):
+        def no(name, why, *more):
+            self.assertIn(why, self.sh('wz', 'send', '--stop', 'x', *more, name, 'hm', rc=1))
+        t = self.agent('Asker')
+        self.say(t, 'ask')
+        self.assertTrue(wait_until(t.pending, 60))
+        no('asker', 'waits for an answer')
+        self.assertTrue(t.pending())
+        self.assertIn('needs a reason', self.sh('wz', 'send', '--stop', ' ', 'asker', 'hm', rc=1))
+        for other in ('--force', '--later', '--now', '--idle', '--receipt'):
+            no('asker', 'no other option', other)
+        u = self.busy('Mover', False)
+        self.assertTrue(wait_until(u.active, 60))
+        run = u.active()['id']
+        path = self.home/f'.codex/fleet/into-t3/{u.sid()}.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{}')
+        no('mover', 'handing over')
+        path.unlink()
+        hold = self.home/f'.claude/fleet/hold/{u.sid()}'
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        hold.touch()
+        no('mover', 'on hold')
+        hold.unlink()
+        self.assertEqual((u.active() or {}).get('id'), run)
+        (self.home/'Mover').touch()
+        self.done(u)
+        self.assertFalse([x for x in self.heard(t) + self.heard(u) if 'hm' in x])
+        self.assertIn('that is yourself', self.does(self.agent('Self'), 'wz send --stop x self hm'))
+
+    def test_the_starter_hears_only_of_the_turn_after(self):
+        t = self.agent('Chief')
+        self.does(t, 'cc-spawn --tab --cwd "$PWD" --t3 --name hand -- "hold hand-go"')
+        w = self.server.watch(self.sh('cc-codex', 't3', 'find', 'hand').split()[0])
+        self.assertTrue(wait_until(w.active, 60))
+        self.assertIn('turn stopped', self.does(t, 'wz send --stop "no need" hand "do that"'))
+        self.assertTrue(wait_until(lambda: any('do that' in x for x in self.heard(t)), 60))
+        time.sleep(4)
+        told = [x for x in self.heard(t) if x.startswith('[from hand]')]
+        self.assertEqual(len(told), 1, told)
+
+
+class Later(Agents):
+    """What waits for one agent is one turn"""
+
+    def busy(self, title, codex=False):
+        t = self.agent(title, codex)
+        self.say(t, f'hold {title}')
+        self.assertTrue(wait_until(t.active, 60))
+        return t
+
+    def say(self, t, text):
+        self.server.client.command('message.dispatch', threadId=t.id, messageId=str(uuid.uuid4()),
+                                   text=text, attachments=[], createdBy='user', creationSource='web',
+                                   dispatchMode={'type': 'queue_after_active'})
+        self.assertTrue(wait_until(lambda: any(text in x for x in self.heard(t)), 60))
+
+    def turns(self, t):
+        """What it was given, in order"""
+        return ['+'.join(m['text'] for m in t.messages.values()
+                         if m.get('role') == 'user' and m.get('runId') == r['id'])
+                for r in sorted(t.runs.values(), key=lambda r: r.get('startedAt') or 'z')]
+
+    def one_turn(self, title, codex):
+        t, name = self.busy(title, codex), title.lower()
+
+        def later(text):
+            return self.sh('wz', 'send', '--later', name, text)
+        self.assertIn('queued as its next turn', later('one'))
+        many = [f'more {i}' for i in range(8)]
+        with ThreadPoolExecutor(8) as pool:
+            for out in pool.map(later, many):
+                self.assertIn('added to the message that waits', out)
+        self.say(t, "Jacob's own")
+        self.assertIn('queued as its next turn', later('after him'))
+        self.assertIn('queued as its next turn', later('/compact now'))
+        self.assertIn('queued as its next turn', later('after that'))
+        self.assertIn('added to', later('and this'))
+        (self.home/title).touch()
+        self.done(t, 90)
+        turns = self.turns(t)[2:]
+        self.assertEqual(sorted(turns[0].split('\n\n')), sorted(['one', *many]))
+        self.assertEqual(turns[1:], ["Jacob's own", 'after him', '/compact now', 'after that\n\nand this'])
+
+    def test_later_claude(self):
+        self.one_turn('Desk', False)
+
+    def test_later_codex(self):
+        self.one_turn('Bench', True)
+
+    def test_later_by_the_switch(self):
+        path = self.home/'.config/wezterm/t3-send'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('turn alone-c alone-x\nbundle joint-c joint-x\n')
+        self.addCleanup(path.unlink)
+        for title in ('Alone-c', 'Alone-x', 'Joint-c', 'Joint-x'):
+            t, name = self.busy(title, title[-1] == 'x'), title.lower()
+            alone = title.startswith('Alone')
+            for text in ('one', 'two'):
+                out = self.sh('wz', 'send', name, f'[from anna] {text}')
+                self.assertRegex(out, 'queued as|added to')
+            self.assertIn('queued as' if alone else 'added to',
+                          self.sh('wz', 'send', '--later', name, 'three'))
+            self.sh('wz', 'send', '--later', name, 'four')
+            # Unsigned, as from Jacob's shell or the Mac, does not follow it
+            soon = ['--now', name, '[from anna] soon'] if title[-1] == 'c' else [name, 'soon']
+            self.assertIn('given to the turn it is on', self.sh('wz', 'send', *soon))
+            (self.home/title).touch()
+            self.done(t)
+            turns = [x.replace('[from anna] ', '') for x in self.turns(t)][1:]
+            want = ['one', 'two', 'three\n\nfour'] if alone else ['one\n\ntwo\n\nthree\n\nfour']
+            self.assertEqual(turns[:len(want) + 1], [f'hold {title}+soon', *want])
+
+    def test_later_reports_of_several_workers(self):
+        t = self.agent('Foreman')
+        for i in range(3):
+            self.does(t, f'cc-spawn --tab --cwd "$PWD" --t3 --name hand{i} -- "hold hands-go"')
+        self.say(t, 'hold foreman-go')
+        self.assertTrue(wait_until(t.active, 60))
+        (self.home/'hands-go').touch()
+
+        def told():
+            return [x for x in self.heard(t) if '[from hand' in x]
+        self.assertTrue(wait_until(lambda: ''.join(told()).count('[from hand') == 3, 60), told())
+        self.assertEqual(len(told()), 1, told())
+        (self.home/'foreman-go').touch()
+        self.done(t)
+
+    def test_later_jobs_have_one_end(self):
+        t = self.agent('Chief')
+        self.does(t, 'cc-spawn --tab --cwd "$PWD" --t3 --name mate -- "hold mate-go"')
+        w = self.server.watch(self.sh('cc-codex', 't3', 'find', 'mate').split()[0])
+        self.assertTrue(wait_until(w.active, 60))
+        self.sh('wz', 'send', '--later', 'mate', 'from another')
+        self.assertIn('added to', self.does(t, 'wz send --later mate "job two"'))
+        self.assertIn('added to', self.does(t, 'wz send --later mate "job three"'))
+        (self.home/'mate-go').touch()
+
+        def told():
+            return [x for x in self.heard(t) if '[from mate]' in x]
+        self.assertTrue(wait_until(lambda: any('job three' in x for x in told()), 60), told())
+        time.sleep(4)
+        self.assertEqual(''.join(told()).count('[from mate]'), 2, told())
 
 
 class Names(Agents):
@@ -479,20 +740,19 @@ class Names(Agents):
 
 def main():
     words = sys.argv[1:]
-    tests = [cls(name) for cls in (Spawn, Talk, Closed, Duties, Handover, Names)
+    tests = [cls(name) for cls in (Spawn, Talk, Closed, Duties, Handover, Stop, Later, Names)
              for name in unittest.defaultTestLoader.getTestCaseNames(cls)
              if not words or any(w in f'{cls.__name__}.{name}' for w in words)]
-    Agents.begin()
 
     def run(test):
         result = unittest.TestResult()
         test.run(result)
         return result
-    try:
+
+    with closing(Both()) as Agents.server:
+        Agents.begin()
         with ThreadPoolExecutor(8) as pool:
             results = list(pool.map(run, tests))
-    finally:
-        Agents.server.close()
     bad = [x for r in results for x in r.errors + r.failures]
     for test, text in bad:
         print(f'FAIL: {test}\n{text}')

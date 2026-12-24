@@ -296,7 +296,6 @@ class InTheUi(unittest.TestCase):
         app.size = (35, 120)
         app.guard = lambda *a: lambda: None
         self.addCleanup(os.close, app.wake_r)
-        self.addCleanup(os.close, app.wake_w)
         self.addCleanup(app.leave)
         app.client.subscribe('shell', '', {})
         while not app.events.empty():

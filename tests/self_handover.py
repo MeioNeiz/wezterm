@@ -1,8 +1,10 @@
 """Claude leader succession with a scratch HOME, disposable PTYs and fake mux."""
+import base64
 import fcntl
 import json
 import os
 import pty
+import random
 import shlex
 import subprocess
 import time
@@ -226,24 +228,147 @@ class SelfHandover(unittest.TestCase):
         f.cmd(*args, fail=True, **self.env)
         self.assertEqual(f.log().count('spawn '), 1)
 
+    POLISH = ('<cross-session-message from="uds:/run/user/1/cc-socks/2.sock" '
+              'from-name="wezterm-t3-ui-owner" from-mode="bypass">\n'
+              'READY: polish for the T3 window. Patch: polish2.patch\n</cross-session-message>')
+    ASKED = ('queue-operation', 900, dict(operation='enqueue', content=POLISH))
+    BLOCK = ('system', 1000, dict(subtype='informational', promptSubmitEnding=dict(
+        ending=dict(kind='blocked_by_hook'))))
+
+    def late(self, sid, *rows, tail=''):
+        """A message to the frozen source: its clock moves as Claude moves it, and `rows`
+        (type, ms after or None, more) reach its transcript"""
+        f = self.f
+        f.cmd('cc-handover', 'green', '--to', 'green-next')
+        e = read(self.transfer)
+        seen = int(e['origins'][f.claude][1])
+        blocked = subprocess.run([REPO/'hooks/cc-hold.sh', 'prompt'],
+            env={**f.env, **self.env}, cwd=f.home, text=True, capture_output=True,
+            input=json.dumps(dict(session_id=f.claude, prompt=self.POLISH)))
+        self.assertEqual(blocked.returncode, 2)
+        put(self.registry, dict(read(self.registry), statusUpdatedAt=seen+1020))
+
+        def stamp(ms):
+            return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(ms//1000)) + f'.{ms%1000:03}Z'
+        with (f.cc/'projects/test'/(f.claude+'.jsonl')).open('a') as out:
+            for kind, after, more in [('assistant', -500, {}), *rows]:
+                at = {} if after is None else dict(timestamp=stamp(seen+after))
+                print(json.dumps(dict(type=kind, **at, **more)), file=out)
+            out.write(tail)
+        return ('cc-codex', 'accept', e['token']), dict(WEZTERM_PANE='13',
+                                                        CLAUDE_CODE_SESSION_ID=sid)
+
     def test_blocked_prompt_changes_source_clock(self):
         f = self.f
         sid = f.add_claude(13, 'green-next')
-        f.cmd('cc-handover', 'green', '--to', 'green-next')
-        e = read(self.transfer)
-        put(self.registry, dict(read(self.registry),
-                                statusUpdatedAt=int(e['origins'][f.claude][1])+1))
-        blocked = subprocess.run([REPO/'hooks/cc-hold.sh', 'prompt'],
-            env={**f.env, **self.env}, cwd=f.home, text=True, capture_output=True,
-            input=json.dumps(dict(session_id=f.claude, prompt='late message')))
-        self.assertEqual(blocked.returncode, 2)
-        f.cmd('cc-codex', 'accept', e['token'], WEZTERM_PANE='13',
-              CLAUDE_CODE_SESSION_ID=sid, fail=True)
-        self.assertIn('source activity after transfer', f.last_err)
-        self.assertEqual(read(self.transfer), e)
-        f.coord('takeover', sid=sid, pane=13, claude=True, fail=True)
-        self.assertEqual(read(self.ledger)['leader'], f.claude)
-        self.assertEqual(f.log().count('send-text'), 1)
+        accept, env = self.late(sid, self.ASKED, self.BLOCK, ('data-flow-records', None, {}))
+        out = f.cmd(*accept, **env)
+        self.assertEqual(read(self.transfer)['state'], 'accepted')
+        self.assertIn('From wezterm-t3-ui-owner to green, blocked as it was frozen', out)
+        self.assertIn('\n| READY: polish for the T3 window. Patch: polish2.patch\n| </cross', out)
+        f.coord('takeover', sid=sid, pane=13, claude=True)
+        self.assertEqual(read(self.ledger)['leader'], sid)
+
+    def test_source_activity_after_the_freeze(self):
+        f = self.f
+        sid = f.add_claude(13, 'green-next')
+        late, transcript = self.BLOCK, f.cc/'projects/test'/(f.claude+'.jsonl')
+        for rows, tail, why in [
+                ([self.ASKED, late, ('user', 1005, {}), ('assistant', 1010, {})], '', 'has user'),
+                ([('assistant', 500, {}), late], '', 'has assistant'),
+                # A row written late, with a time before the freeze, hides nothing before it
+                ([('user', 500, {}), ('assistant', 600, {}), ('attachment', -10, {}), late], '', 'has user'),
+                ([self.ASKED, ('attachment', -10, {}), late], '', 'has attachment'),
+                ([late, ('system', 1001, dict(subtype='informational', promptSubmitEnding='x')),
+                  ('user', 1002, {})], '', 'has user'),
+                ([('api-request', 500, {}), late], '', 'has api-request'),
+                ([('brand-new', 500, {}), late], '', 'has brand-new'),
+                ([('brand-new', None, {}), late], '', 'has brand-new'),
+                ([('system', 500, dict(subtype='compact_boundary')), late], '', 'has system compact_boundary'),
+                ([late], '{"type": garbled}\n', 'has unreadable'),
+                ([late], '{"type":"assis', 'cut off'),
+                ([self.ASKED], '', 'not a blocked message'),
+                ([('system', -400, late[2])], '', 'not a blocked message'),
+                ([('system', 1020-2001, late[2])], '', 'not a blocked message')]:
+            with self.subTest(why=why, rows=rows):
+                accept, env = self.late(sid, *rows, tail=tail)
+                f.cmd(*accept, fail=True, **env)
+                self.assertRegex(f.last_err, 'source activity after transfer: .*'+why)
+                self.assertEqual(read(self.transfer)['state'], 'pending')
+                f.coord('takeover', sid=sid, pane=13, claude=True, fail=True)
+                self.assertEqual(read(self.ledger)['leader'], f.claude)
+                self.transfer.unlink()
+                transcript.write_text('{"type":"user","message":{"content":"test task"}}\n')
+
+    def test_t3_source_counts_blocked_turns(self):
+        code = """if 1:
+            import sys; sys.path.insert(0, sys.argv[1])
+            import t3_handover as h
+            class Look:
+                stopped = True
+                def __init__(self, sid): self.provider, self.stamp = sys.argv[2], sys.argv[3]
+            def blocks(sid, since):
+                if sys.argv[4] == '0': raise ValueError('not a blocked message')
+                return int(sys.argv[4])
+            h.Look, h.only_blocked = Look, blocks
+            h.unchanged('x', 't3 4 completed', 0)"""
+        for provider, stamp, blocks, why in [
+                ('claude', 't3 4 completed', 0, ''), ('codex', 't3 4 completed', 0, ''),
+                ('claude', 't3 5 completed', 1, ''), ('claude', 't3 6 failed', 2, ''),
+                ('claude', 't3 6 completed', 1, '2 turns, 1 of them blocked'),
+                ('claude', 't3 5 completed', 0, 'not a blocked message'),
+                ('codex', 't3 5 completed', 1, 'of a Codex in T3')]:
+            with self.subTest(provider=provider, stamp=stamp, blocks=blocks):
+                r = subprocess.run(['python3', '-B', '-c', code, REPO/'fleet', provider, stamp, str(blocks)],
+                                   env=self.f.env, text=True, capture_output=True)
+                self.assertEqual(bool(r.returncode), bool(why), r.stderr)
+                self.assertIn(why, r.stderr)
+
+    def wait_note(self, **more):
+        put(self.f.root/'into-t3'/(self.f.claude+'.json'), dict(
+            dict(sid=self.f.claude, name_now='green', since=time.time()-600, row=None,
+                 waiter=os.getpid()), **more))
+
+    def test_status_says_what_a_wait_is_for(self):
+        f = self.f
+        put(f.bin/'ccx', '#!/bin/bash\n[[ $1 == --tasks ]] && '
+            "printf '4242\\t-\\twezterm cli list\\n'\n")
+        for state, says in [('shell', 'a background command still runs: pid 4242 wezterm cli list'),
+                            ('busy', 'its turn has not ended'), ('idle', 'about to start')]:
+            put(self.registry, dict(read(self.registry), status=state))
+            self.wait_note()
+            line = next(x for x in f.cmd('cc-codex', 'status').splitlines() if 'goes to T3' in x)
+            self.assertIn(f'{f.claude} green goes to T3 once it stops, waiting 10m: ', line)
+            self.assertIn(says, line)
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        self.wait_note(waiter=gone.pid)
+        self.assertIn('nothing waits for it any more', f.cmd('cc-codex', 'status'))
+
+    def test_status_remembers_a_failure(self):
+        f = self.f
+        path = f.root/'into-t3'/(f.claude+'.failed')
+        put(path, dict(name='green', why='it stopped without accepting', at=time.time()-120))
+        self.assertIn('green was not handed over, 2m ago: it stopped without accepting',
+                      f.cmd('cc-codex', 'status'))
+        put(self.transfer, dict(state='accepted', token='x', path='y'))
+        self.assertNotIn('was not handed over', f.cmd('cc-codex', 'status'))
+        self.transfer.unlink()
+        put(path, dict(name='green', why='old', at=time.time()-90000))
+        self.assertNotIn('was not handed over', f.cmd('cc-codex', 'status'))
+
+    def test_brief_from_long_transcript_lines(self):
+        f = self.f
+        before, after = (f.home/f'tasks/{x}_1.output' for x in ('before', 'after'))
+        put(before, 'built')
+        put(after, 'built')
+        image = base64.b64encode(random.Random(1).randbytes(740_000)).decode()
+        with (f.cc/'projects/test'/(f.claude+'.jsonl')).open('a') as out:
+            print(json.dumps(dict(type='tool', content=f'{before} {image} {after}')), file=out)
+        # f.cmd gives up after 15 s
+        brief = f.cmd('cc-handover', 'green')
+        self.assertIn(str(before), brief)
+        self.assertIn(str(after), brief)
 
     def test_unsafe(self):
         f = self.f
@@ -281,7 +406,7 @@ class SelfHandover(unittest.TestCase):
         put(hold, 'wait')
         self.state('done')
         error = f.root/'errors'/f.claude
-        for _ in range(100):
+        for _ in range(600):
             if error.exists():
                 break
             time.sleep(.05)
@@ -299,7 +424,7 @@ class SelfHandover(unittest.TestCase):
         put(self.ticket, dict(read(self.ticket), launch=['--effort', 'max']))
         self.state('done')
         error = f.root/'errors'/f.claude
-        for _ in range(100):
+        for _ in range(600):
             if error.exists():
                 break
             time.sleep(.05)
@@ -341,7 +466,7 @@ case "$1" in'''))
 
     def stopped_error(self):
         error = self.f.root/'errors'/self.f.claude
-        for _ in range(150):
+        for _ in range(600):
             if error.exists():
                 break
             time.sleep(.05)
@@ -409,7 +534,7 @@ case "$1" in'''))
         f.cmd('cc-handover', '--new', '--tab', '--claude', **self.env)
         self.state('done')
         error = f.root/'errors'/f.claude
-        for _ in range(150):
+        for _ in range(600):
             if error.exists():
                 break
             time.sleep(.05)

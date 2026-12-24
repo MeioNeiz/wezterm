@@ -106,7 +106,7 @@ class Relay:
             # Not yet arrived: killed before it could say so. It comes again, with its age
             if self.incoming(m) and m['to']['kind'] == 't3':
                 had = mail.receipts(m['id'])
-                if 'arrived' in had and not {'accepted', 'blocked'} & set(had):
+                if 'arrived' in had and not {'accepted', 'blocked', 'moved'} & set(had):
                     self.work.put(m)
         heard = pinged = time.monotonic()
         while True:
@@ -161,7 +161,7 @@ class Relay:
                     if (mid, event) not in self.sent and not self.marker(mid, event).exists():
                         self.say('receipt', receipt=r)
                     self.sent.add((mid, event))
-                    if event in ('read', 'accepted'):
+                    if event in ('read', 'accepted', 'moved'):
                         self.settled.add(mid)
             else:
                 self.settled.add(mid)
@@ -205,7 +205,7 @@ class Relay:
             self.say('refused', id=mid, reason=str(error))
             return
         age = age if type(age) in (int, float) and 0 <= age < 1e10 else 0
-        if mail.receipt(m, 'arrived', age=age) and m['to']['kind'] == 't3':
+        if mail.receipt(m, 'arrived', age=age) and (m['to']['kind'] == 't3' or mail.heir(m['to'])):
             self.work.put(m)
         # Said again for a repeat: the first may be what got lost
         self.say('receipt', receipt=mail.receipts(mid)['arrived'])
@@ -274,6 +274,9 @@ class Relay:
         arrived = mail.receipts(m['id']).get('arrived', {})
         age = arrived.get('age', 0) + time.time() - arrived.get('at', 0)
         try:
+            if new := mail.heir(m['to']):
+                mail.follow(m['to']['id'], new, self.t3())
+                return True
             mail.deliver(m, m.get('force') is True, self.t3(),
                          'over a day old' if age > STALE else None)
         except Uncertain:

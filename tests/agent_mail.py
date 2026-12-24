@@ -8,6 +8,7 @@ import threading
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 from t3_server import REPO, Case, enter, wait_until
 
@@ -71,6 +72,45 @@ class Disk(unittest.TestCase):
             {'sessionId': A, 'pid': 1, 'entrypoint': 't3-code'}))
         self.assertIn('belongs to T3', cli('send', 'alpha', 'x', rc=1))
         self.assertEqual(mail.messages(), [])
+
+    def test_unread_follows_a_handover(self):
+        read, late = (cli('send', 'beta', x, CLAUDE_CODE_SESSION_ID=A).split()[0] for x in ('old', 'new'))
+        cli('read', read, CODEX_THREAD_ID=B)
+        # A try that was killed after the copy, under the successor's first name
+        alpha = {'kind': 'claude', 'id': A, 'name': 'alpha-next', 'host': 'pc'}
+        with mock.patch.object(mail, 'receipt', side_effect=KeyboardInterrupt):
+            self.assertRaises(KeyboardInterrupt, mail.follow, B, alpha)
+        self.assertIn('1 unread message came', cli('follow', B, A))
+        self.assertEqual(cli('follow', B, A), '')
+        self.assertEqual(cli('status', late).split('\t')[1], 'handed on to alpha\n')
+        self.assertEqual(cli('read', '--all', CODEX_THREAD_ID=B), 'nothing unread\n')
+        said = cli('read', '--all', CLAUDE_CODE_SESSION_ID=A)
+        self.assertEqual((said.count('\nnew\n'), 'old' in said), (1, False), said)
+        self.assertEqual(cli('status', read).split('\t')[1], 'read\n')
+
+    def transfer(self, source, state='accepted', **more):
+        path = self.home/'.codex/fleet/transfers'/source
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(state=state, stays=True, names={source: 'beta'}, newname='',
+                                        **more)))
+
+    def test_mail_to_a_frozen_source(self):
+        self.transfer(B, 'pending', provider='claude', receiver=A)
+        self.assertTrue(cli('send', 'beta', 'before').endswith('\tunread\n'))
+        self.transfer(B, provider='claude', receiver=A)
+        # What waited goes along
+        mid, told = cli('send', 'beta', 'after').strip().split('\t')
+        self.assertEqual(told, 'handed on to alpha')
+        self.assertEqual(cli('send', 'beta', 'after', '--id', mid).strip().split('\t')[1], told)
+        said = cli('read', '--all', CLAUDE_CODE_SESSION_ID=A)
+        self.assertEqual((said.count('\nbefore\n'), said.count('\nafter\n')), (1, 1), said)
+        self.assertIn('handed its work over to you', cli('send', 'beta', 'x', rc=1, CLAUDE_CODE_SESSION_ID=A))
+        # The one that took over has handed over too
+        last = str(uuid.uuid4())
+        self.transfer(A, provider='claude', receiver=last)
+        cli('send', 'beta', 'to the last')
+        self.assertEqual([m['text'] for m in mail.unread(dict(kind='claude', id=last, host='pc'))],
+                         ['to the last'])
 
     def test_repeats_and_races_leave_one(self):
         mid = str(uuid.uuid4())
@@ -227,6 +267,19 @@ class Bridge(Case):
         path.unlink()
         self.assertIn('accepted by T3', cli('flush'))
         self.assertTrue(wait_until(lambda: len(self.got(t)) == 1))
+
+    def test_mail_to_a_frozen_source_is_a_turn(self):
+        old, new = self.idle('hello', 'Bridge was'), self.idle('hello', 'Bridge is')
+        for source, threads in ((B, {}), (old.sid(), {old.sid(): old.id})):
+            path = self.home/'.codex/fleet/transfers'/source
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(dict(state='accepted', stays=True, provider='claude', threads=threads,
+                                            receiver=new.sid(), thread=new.id, newname='Bridge is')))
+            self.addCleanup(path.unlink)
+        self.assertIn('handed on to Bridge is', cli('send', 'beta', 'to a native one', CLAUDE_CODE_SESSION_ID=A))
+        self.assertIn('handed on to Bridge is', cli('send', 't3:' + old.id, 'to a thread', CLAUDE_CODE_SESSION_ID=A))
+        self.assertTrue(wait_until(lambda: len(self.got(new)) == 2, 20), self.got(new))
+        self.assertEqual(self.got(old), [])
 
     def test_t3_to_t3_is_t3s_own(self):
         t = self.idle('hello', 'Bridge itself')

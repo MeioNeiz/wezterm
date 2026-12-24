@@ -9,6 +9,7 @@ import time
 import unittest
 
 from t3_server import REPO, Case, Server, enter, new_id, wait_until
+from t3_client import T3Error  # noqa: E402
 
 TEXTS = ('user_message', 'assistant_message')
 
@@ -101,6 +102,38 @@ class Reading(Case):
         u.until('scrolled back')
         u.send('\x1b[<65;1;1M' * 3)
         u.until(lambda s: 'scrolled back' not in s)
+
+    def test_a_larger_window_and_back_keeps_the_place(self):
+        u = self.ui('long-one', size=(20, 80))
+        u.until('Line 199')
+        u.send('\x1b[<64;1;1M' * 3)
+        u.until('scrolled back')
+        first = u.screen.text().splitlines()[1]
+        for size in ((50, 80), (20, 80), (44, 140), (20, 80)):
+            u.resize(*size)
+            u.until('Line 199' if size[0] > 20 else 'scrolled back')
+            u.pump(.2)
+        self.assertEqual(u.screen.text().splitlines()[1], first)
+
+    def test_a_question_mark_and_a_click_in_the_box(self):
+        u = self.ui('draft', size=(30, 60))
+        u.until('❯ Message')
+        u.send('?')
+        u.until('any key goes back')
+        u.send('\x1b')
+        u.until('❯ Message')
+        u.send('日本語 ' * 12 + 'end')
+        u.until('語 end')
+        rows = u.screen.text().splitlines()
+        y = max(i for i, row in enumerate(rows) if row.startswith('❯')) + 1
+        self.assertTrue(rows[y].startswith('  日本語'), rows[y])
+        # The second half of the second character
+        u.send(f'\x1b[<0;6;{y + 1}M\x1b[<0;6;{y + 1}m')
+        u.pump(.2)
+        self.assertEqual((u.screen.y, u.screen.x), (y, 4))
+        u.send('?')
+        u.until('日?本語')
+        self.assertEqual(u.screen.unknown, [])
 
     def test_every_size_and_the_draft_survives(self):
         u = self.ui('sizes')
@@ -745,13 +778,14 @@ class Talking(Case):
         u.until('part 9.')
         self.assertIn('❯ my draft', u.screen.text())
         u.send('\t')
-        u.until('queued my draft')
+        u.until(lambda s: '❯ my draft' in s and '⎿  Queued' in s)
         self.assertIn('Working', u.screen.text())
+        u.until('❯ Press up to edit queued messages')
         u.send('\x1b[A')
-        u.until(lambda s: '❯ my draft' in s and 'queued my draft' not in s)
+        u.until(lambda s: '❯ my draft' in s and '⎿  Queued' not in s)
         self.assertTrue(wait_until(lambda: not t.queued()))
         u.send('\t')
-        u.until('queued my draft')
+        u.until(lambda s: '❯ my draft' in s and '⎿  Queued' in s)
         u.send('\x1b')
         # What was queued does not start by itself after a stop
         u.until(lambda s: 'Stopped' in s and 'Queue held' in s)
@@ -783,12 +817,12 @@ class Talking(Case):
             u.send(f'held {n}\t')
             u.pump(wait)
             u.send('\x1b')
-            u.until(f'held held {n}', 15)
+            u.until(lambda s: f'❯ held {n}' in s and '⎿  Queue held' in s, 15)
             u.pump(.7)
             self.assertIsNone(t.active())
             self.assertEqual([bool(r.get('queueHeld')) for r in t.queued()], [True])
             u.send('\x1b[A')
-            u.until(f'❯ held {n}')
+            u.until(lambda s: f'❯ held {n}' in s and '⎿' not in s)
             u.send('\x03')
             self.assertTrue(wait_until(lambda: not t.queued()))
         self.assertNotIn('held', ' '.join(self.server.prompts(t.sid())))
@@ -824,16 +858,94 @@ class Talking(Case):
             u.until('❯ Message')
         self.assertEqual(u.screen.unknown, [])
 
+    def test_all_that_is_queued_comes_back_to_edit(self):
+        t, u = self.open('Back')
+        u.until('Echo: hello')
+        u.send('slower\r')
+        u.until('part 2.')
+        for text in ('one', 'two'):
+            u.send(text + '\t')
+        u.send('three')
+        # The last may still be on its way
+        u.send('\x1b[A')
+        u.until(lambda s: re.search(r'❯ one *\n +two *\n +three', s) and '⎿' not in s)
+        self.assertEqual(t.queued(), [])
+        u.send('\t')
+        u.until(lambda s: re.search(r'❯ one *\n +two *\n +three *\n +⎿  Queued', s))
+        self.assertTrue(wait_until(lambda: len(t.queued()) == 1))
+        u.send('\x18\x13')
+        self.assertTrue(wait_until(
+            lambda: 'one\ntwo\nthree' in self.server.prompts(t.sid()), 10))
+        self.assertEqual(u.screen.unknown, [])
+
+    def ended_while_it_comes_back(self, title, end):
+        """Up, and the window ends a moment later: each message is in the queue or in the box"""
+        t = self.server.start('slower', title)
+        self.assertTrue(wait_until(t.active, 15))
+        u = self.ui(t.id)
+        u.until('part ')
+        for n, wait in enumerate((0, .005, .02, .06, .2)):
+            said = [f'one {n}', f'two {n}']
+            for text in said:
+                u.send(text + '\t')
+            self.assertTrue(wait_until(lambda: len(t.queued()) == 2),
+                            (wait, len(t.queued()), u.screen.text()))
+            u.until(lambda s: f'❯ two {n}' in s)
+            u.send('\x1b[A')
+            time.sleep(wait)
+            end(u)
+            u = self.ui(t.id)
+            u.until(lambda s: '● working' in s and 'part ' in s)
+            u.pump(.5)
+            queued = [t.messages[r['userMessageId']]['text'] for r in t.queued()]
+            box = re.split(r'─{9,}', u.screen.text())[-2]
+            self.assertEqual([queued.count(text) + box.count(text) for text in said], [1, 1],
+                             (wait, queued, u.screen.text()))
+            for run in t.queued():
+                self.server.client.command('queued-run.cancel', threadId=t.id, runId=run['id'])
+            self.assertTrue(wait_until(lambda: not t.queued()), wait)
+            if '❯ Message' not in u.screen.text() and 'Press up' not in u.screen.text():
+                u.send('\x03')
+            u.until('❯ Message')
+
+    def test_killed_while_it_comes_back(self):
+        self.ended_while_it_comes_back('Killed there', lambda u: u.close(signal.SIGKILL))
+
+    def test_left_while_it_comes_back(self):
+        def leave(u):
+            u.send('\x04')
+            u.pump(.3)
+            u.close(signal.SIGTERM)
+        self.ended_while_it_comes_back('Left there', leave)
+
+    def test_t3_gives_the_same_answer_twice(self):
+        """What taking back rests on when an answer was lost"""
+        t = self.server.start('slower', 'Twice')
+        self.assertTrue(wait_until(t.active, 15))
+        client = self.server.client
+        client.command('message.dispatch', threadId=t.id, messageId=new_id(), text='later',
+                       attachments=[], dispatchMode={'type': 'queue_after_active'},
+                       createdBy='user', creationSource='web')
+        self.assertTrue(wait_until(t.queued))
+        run = t.queued()[0]['id']
+        for cid, asks in (('cc-t3-ui:' + new_id(), 2), ('cc-t3-ui:' + new_id(), 0)):
+            for _ in range(asks):
+                client.command('queued-run.cancel', cid, threadId=t.id, runId=run)
+            if not asks:
+                for _ in range(2):
+                    with self.assertRaises(T3Error):
+                        client.command('queued-run.cancel', cid, threadId=t.id, runId=run)
+
     def test_a_message_sends_the_held_ones_too(self):
         t = self.server.start('hello', 'Held too')
         self.assertTrue(settled(t))
         u = self.ui(t.id)
         u.until('Echo: hello')
         u.send('slow\r')
-        self.assertTrue(wait_until(t.active))
+        self.assertTrue(wait_until(lambda: 'slow' in self.server.prompts(t.sid()), 15))
         u.until('Working')
         u.send('first held\t')
-        u.until('queued first held')
+        u.until(lambda s: '❯ first held' in s and '⎿  Queued' in s)
         u.send('\x1b')
         u.until('Queue held · alt-q or a new message sends it')
         u.send('and this\r')
@@ -936,7 +1048,7 @@ class Talking(Case):
         u.send('slower\r')
         u.until('part 2.')
         u.send('one\t')
-        u.until('queued one')
+        u.until(lambda s: '❯ one' in s and '⎿  Queued' in s)
         u.send('two\x18\x13')
         self.assertTrue(wait_until(
             lambda: {'one', 'two'} <= set(self.server.prompts(t.sid())), 10))
@@ -952,7 +1064,7 @@ class Talking(Case):
             i['type'] == 'command_execution' for i in t.items())))
         u.until('Bash')
         u.send('one\t')
-        u.until('queued one')
+        u.until(lambda s: '❯ one' in s and '⎿  Queued' in s)
         u.send('two\x18\x13')
         u.until('Moved to the background')
         self.assertTrue(wait_until(
@@ -1017,7 +1129,7 @@ class Questions(Case):
         u.until(self.SOON)
         # Digits and enter in the box are a message, queued behind the question
         u.send('2\r')
-        u.until('queued 2')
+        u.until('⎿  Queued · sent after this turn')
         self.assertEqual(len(t.pending()), 1)
         u.send('draft')
         u.until('Send or clear')
@@ -1157,6 +1269,31 @@ class Questions(Case):
         self.assertEqual((request['decision'], request['feedback']),
                          ('decline', 'use safe instead'))
 
+    def test_a_long_permission_is_read_before_it_is_allowed(self):
+        t = self.server.start('approve long', 'Long', mode='approval-required')
+        u = self.ui(t.id, size=(20, 70))
+        u.until(self.HERE)
+        u.until('pgdn for more')
+        self.assertNotIn('THE END', u.screen.text())
+        for key in ('1', '\r', '\x1b[6~1', '1'):
+            u.send(key)
+            u.until('Nothing allowed yet')
+            u.pump(0.3)
+            self.assertEqual(len(t.pending()), 1)
+        u.resize(16, 50)
+        for n in range(60):
+            if 'THE END' in u.screen.text():
+                break
+            u.send('\x1b[6~' if n % 2 else '\x1b[<65;5;5M')
+            u.pump(0.1)
+            self.assertEqual(len(t.pending()), 1)
+        u.until('enter to select')
+        u.send('1')
+        # The fake's answer is as long as the command, so its start is above the window
+        u.until('"description": "Make a file"')
+        self.assertFalse(t.pending())
+        self.assertEqual(u.screen.unknown, [])
+
     def test_a_message_that_starts_with_a_choice_allows_nothing(self):
         said = '1. fix 2 bugs and 1 typo', '2 files are wrong, see point 2'
         t, u = self.asks('approve', 'Meant', mode='approval-required')
@@ -1167,7 +1304,7 @@ class Questions(Case):
                 u.pump(0.03)
             u.until('❯ ' + text)
             u.send('\r')
-            u.until('queued ' + text)
+            u.until(lambda s: f'❯ {text}' in s and '⎿  Queued' in s)
         self.assertEqual([r['status'] for r in t.runtimeRequests.values()], ['pending'])
         u.until(self.HERE)
         u.send('1')

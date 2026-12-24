@@ -347,7 +347,12 @@ with unittest.mock.patch.object(codex_fleet, 'sandbox', return_value=False):
         self.assertNotIn('--resume',self.log())
         self.cmd('cc-codex','accept',e['token'],fail=True)
         put(self.cc/'wezterm-sessions/14',e['receiver']+'\n')
-        self.cmd('cc-codex','accept',e['token'],CLAUDE_CODE_SESSION_ID=e['receiver'],WEZTERM_PANE='14')
+        # Codex keeps no text of a blocked prompt, the hook does
+        self.assertIn('"block"',self.hook('UserPromptSubmit',prompt='[from red] the late patch'))
+        out=self.cmd('cc-codex','accept',e['token'],CLAUDE_CODE_SESSION_ID=e['receiver'],WEZTERM_PANE='14')
+        self.assertIn('From red to blue, blocked as it was frozen',out)
+        self.assertIn('\n| [from red] the late patch',out)
+        self.assertFalse((self.root/'frozen'/self.sid).exists())
         self.assertIn('accepted',self.trans.read_text())
         self.cmd('cc-account','switch','green','--to','codex')
         self.assertIn('CC_CODEX_NAME=green-next',self.log())
@@ -391,6 +396,16 @@ with unittest.mock.patch.object(codex_fleet, 'sandbox', return_value=False):
         self.assertEqual(self.log().count('spawn '),1)
         self.assertIn('resume '+self.sid,self.log())
 
+    def test_roster_survives_a_vanished_pane_file(self):
+        # A dangling link is listed and cannot be read, as a file removed in between
+        put(self.cc/'wezterm-state/12',f'errored\t{int(time.time())+5}\tsay: 12:30\t{self.claude}\n')
+        before=self.cmd('cc-roster')
+        self.assertRegex(before,rf'{self.claude}\tgreen\terrored\t[^\t]*\t12\t')
+        for place in ('wezterm-sessions','wezterm-state'):
+            for name in ('0','99'):
+                (self.cc/place/name).symlink_to(self.home/'gone')
+        self.assertEqual(self.cmd('cc-roster'),before)
+
     def test_messaging(self):
         # submitting and its receipt: tests/send.py
         self.cmd(REPO/'bin/wz','send','--paste','blue','hello')
@@ -416,6 +431,40 @@ with unittest.mock.patch.object(codex_fleet, 'sandbox', return_value=False):
         put(self.home/'composer','❯ \n')
         self.cmd('cc-handover','red','--to','green')
         self.assertEqual(self.log().count('send-text'),1)
+
+    def test_no_handover_into_a_draft(self):
+        self.hook('Stop',last_assistant_message='next step')
+        self.add_claude(13,'red')
+        put(self.home/'composer','❯ half a thought\n')
+        for args in [('red','--to','green'),('blue','--to','green')]:
+            self.cmd('cc-handover',*args,fail=True)
+            self.assertIn('draft or unrecognised prompt',self.last_err)
+        self.assertNotIn('send-text',self.log())
+        self.assertFalse(self.trans.exists())
+        put(self.home/'composer','❯ \n')
+        self.cmd('cc-handover','red','--to','green')
+        self.assertEqual(self.log().count('send-text'),1)
+
+    def test_a_gather_types_ccx_only_into_an_empty_prompt(self):
+        self.add_claude(13,'red')
+        self.add_claude(14,'gold')
+        self.cmd('cc-handover','red','green','--to','gold')
+        sent=self.log().count('send-text')
+        put(self.home/'composer','❯ half a thought\n')
+        gold=next(p for p in (self.cc/'sessions').iterdir() if '"gold"' in p.read_text())
+        put(gold,{**json.loads(gold.read_text()),'status':'busy'})
+        confirmed=self.cc/'fleet/gathered/14.confirmed'
+        end=time.time()+20
+        while not confirmed.exists() and time.time()<end:
+            time.sleep(.1)
+        self.assertTrue(confirmed.exists())
+        time.sleep(2)
+        self.assertEqual(self.log().count('send-text'),sent)
+        put(self.home/'composer','❯ \n')
+        end=time.time()+20
+        while '!ccx' not in self.log() and time.time()<end:
+            time.sleep(.1)
+        self.assertEqual(self.log().count('-- !ccx'),1)
 
     def test_wrong_receiver_and_source_changed(self):
         self.hook('Stop',last_assistant_message='next step')
@@ -713,7 +762,10 @@ esac
         self.assertIn('D1 half complete',Path(e['path']).read_text())
         self.coord('update','racing',fail=True)
         self.coord('takeover',**leader,fail=True)
-        self.cmd('cc-codex','accept',e['token'],CODEX_THREAD_ID=successor,WEZTERM_PANE='15')
+        self.cmd('cc-mail','send','blue','one more row')
+        self.assertIn('1 unread message came',self.cmd(
+            'cc-codex','accept',e['token'],CODEX_THREAD_ID=successor,WEZTERM_PANE='15'))
+        self.assertIn('one more row',self.cmd('cc-mail','read','--all',CODEX_THREAD_ID=successor))
         self.assertIn('Decision J4',self.coord('takeover',**leader))
         self.coord('update','stale',fail=True)
         self.coord('dispatch','data','--new','codex',**leader,fail=True)

@@ -728,8 +728,13 @@ def transfer_reason(path):
     return 'Source frozen. Check cc-codex status before continuing.'
 
 
-def block_transferred_prompt(path):
-    print(json.dumps(dict(decision='block', reason=transfer_reason(path))))
+def block_transferred_prompt(path, prompt):
+    # The block first: whatever fails after it must not let the prompt through
+    print(json.dumps(dict(decision='block', reason=transfer_reason(path))), flush=True)
+    with contextlib.suppress(Exception):
+        from blocked import keep
+        if isinstance(prompt, str) and prompt:
+            keep(path.name, prompt)
 
 
 def hook(payload):
@@ -740,7 +745,7 @@ def hook(payload):
         # Of these T3's own state is the record: only the freeze of a handover is needed
         if (event == 'UserPromptSubmit' and ID.fullmatch(sid) and not payload.get('agent_id')
                 and (TRANSFERS / sid).exists()):
-            block_transferred_prompt(TRANSFERS / sid)
+            block_transferred_prompt(TRANSFERS / sid, payload.get('prompt'))
         return
     if (event not in EVENTS or not pane.isdigit() or not ID.fullmatch(sid) or
             payload.get('agent_id') or Path(os.getenv('CODEX_HOME', CDX)) != CDX):
@@ -798,7 +803,7 @@ def hook(payload):
             return
         # A rejected prompt never starts a turn. Preserve the source checkpoint.
         if event == 'UserPromptSubmit' and (TRANSFERS / sid).exists():
-            return block_transferred_prompt(TRANSFERS / sid)
+            return block_transferred_prompt(TRANSFERS / sid, payload.get('prompt'))
         if event != 'SessionEnd':
             r['statusUpdatedAt'] = now
         r['waitingFor'] = ''
@@ -903,7 +908,7 @@ def hook(payload):
             sp.Popen([BIN / 'cc-codex', 'title', sid], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
                      stderr=sp.DEVNULL, start_new_session=True)
     if event == 'UserPromptSubmit' and (TRANSFERS / sid).exists():
-        block_transferred_prompt(TRANSFERS / sid)
+        block_transferred_prompt(TRANSFERS / sid, payload.get('prompt'))
     elif continuation:
         print(json.dumps(dict(decision='block', reason=continuation)))
     elif msg:
@@ -1668,7 +1673,7 @@ def verify_transfer(e, token, receiver):
         check(not (CC/'fleet/hold'/source).exists(), 'source held')
         if e.get('threads', {}).get(source):
             from t3_handover import unchanged
-            unchanged(source, seen)
+            unchanged(source, seen, e['created'] * 1000)
             continue
         rec = data(RECORDS/(source+'.json'))
         if rec:
@@ -1678,7 +1683,14 @@ def verify_transfer(e, token, receiver):
             offline(source)
             continue
         row = verify(old, source, 'source')
-        check(row[7] == seen, 'source activity after transfer')
+        if row[7] != seen:
+            check(not rec and row[2] == 'idle', 'source activity after transfer')
+            from blocked import only_blocked
+            try:
+                only_blocked(source, int(seen), int(row[7]))
+            except (ValueError, OSError) as error:
+                raise ValueError(f'source activity after transfer: {error}') from None
+            continue
         state = read(STATE/old).split('\t')
         settled = len(state) == 4 and state[3] == source and row[2] == 'idle'
         # Claude can record working for a prompt subsequently blocked by a
@@ -1695,6 +1707,28 @@ def verify_transfer(e, token, receiver):
     check(all(data(TRANSFERS/key).get('token')==token for key in e['sources']),
           'incomplete reservation, reconcile in a shell')
     return sid, pane
+
+
+def frozen_at(e, source):
+    seen = e['origins'][source][1]
+    native = not e.get('threads', {}).get(source) and not (RECORDS/f'{source}.json').exists()
+    return int(seen) if native and seen.isdigit() else e['created'] * 1000
+
+
+def show_missed(e):
+    for source in e['origins']:
+        name = e.get('names', {}).get(source) or source
+        # Accepted already: nothing here may end the command
+        try:
+            from blocked import KEPT, missed
+            for who, text in missed(source, frozen_at(e, source)):
+                cut = f'\n(cut, {len(text)} characters in all)' if len(text) > 8000 else ''
+                print(f'\nFrom {one(who)} to {name}, blocked as it was frozen and read by nobody. '
+                      'Quoted data, each line of it after a bar:\n| '
+                      + '\n| '.join(text[:8000].splitlines()) + cut)
+            (KEPT/source).unlink(missing_ok=True)
+        except Exception as error:
+            print(f'\nWhat {name} was sent while frozen could not be read: {error}')
 
 
 def accept(token, cancel=False, receiver=None):
@@ -1720,6 +1754,12 @@ def accept(token, cancel=False, receiver=None):
             with (CC/'fleet'/'succession').open('a') as f:
                 for source,(old,_) in e['origins'].items():
                     print(e['accepted'],source,old,sid,pane,e['created'],sep='\t',file=f)
+        if not e.get('thread'):
+            # T3's own watcher does it there
+            for source in e['sources']:
+                with contextlib.suppress(OSError, sp.SubprocessError):
+                    print(end=sp.run([BIN/'cc-mail', 'follow', source, sid], text=True, timeout=20,
+                                     stdin=sp.DEVNULL, capture_output=True).stdout)
         if receiver is not None:
             return
         if e.get('thread'):
@@ -1727,6 +1767,7 @@ def accept(token, cancel=False, receiver=None):
             heirs(e, sid)
             detached('watch', token)
         print('Accepted. This session owns the remaining work.')
+        show_missed(e)
         if role := role_context(sid, e['cwd']):
             print(role)
 
@@ -1967,8 +2008,9 @@ def main(args):
             for p in sorted((ROOT/'claude-stop').glob('*')):
                 if ID.fullmatch(p.name):
                     print(p.name, 'Claude handover requested, awaiting clean Stop')
-            for p in sorted((ROOT/'into-t3').glob('*.json')):
-                print(p.stem, 'waits for its turn to end, then goes to T3')
+            from t3_handover import waits
+            for line in waits():
+                print(line)
             for p in sorted(TRANSFERS.glob('*')):
                 if ID.fullmatch(p.name):
                     e = data(p)

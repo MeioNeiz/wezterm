@@ -177,6 +177,14 @@ class Vim(Editor):
             self.typing = [1, 'i', []]
         return done
 
+    def click(self, at):
+        super().click(at)
+        self.pending, self.goal = '', None
+        if self.mode != 'INSERT':
+            self._normal()
+        elif self.typing:
+            self.typing = [1, 'i', []]
+
     # modes
 
     def _insert(self, kind, value, again):

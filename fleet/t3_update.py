@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 LOOK, SETTLED = 2, 5  # s between looks, and how long the files must have been left alone
 QUIET, QUIET_DRAFT = 5, 25  # s without a key, without and with something in the box
 SAID = 'CC_T3_UI_UPDATED'
+HELD = 'CC_T3_UI_HELD'  # the draft's lock, open across a restart
 
 
 def own_files():
@@ -110,7 +111,7 @@ class Update:
         """Nothing under way that a new process would not find again"""
         t = self.thread
         return bool(t and t.loaded and not (
-            self.starting or self.sending or self.lost or self.posting or self.later or
+            self.starting or self.sending or self.taking or self.lost or self.posting or self.later or
             self.changing or self.early or self.recall or self.keys.buffer) and
             self.client.link_up.is_set())
 
@@ -145,6 +146,10 @@ class Update:
     def replace(self, base=None):
         """The same process from its first line, so its pane and its record stay its own"""
         os.environ[SAID] = '1'
+        if self.drafts.mine:
+            # However long the start takes, no other window on the thread finds it free
+            os.environ[HELD] = str(self.drafts.lock.fileno())
+            os.set_inheritable(self.drafts.lock.fileno(), True)
         words = [self.thread.id] + ['--pick'] * (self.remember is None) + \
             (['--base', base] if base else [])
         os.execv(sys.executable, [sys.executable, '-B', sys.argv[0], *words])

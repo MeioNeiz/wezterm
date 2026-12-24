@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -103,3 +104,10 @@ def check(sid, driver, state, ran, home=None, allow_cold=False):
     until = warm_until(sid, ran, home)
     if until and time.time() >= until:
         raise Refused('cold', 'cold: a message pays for its whole context again')
+
+
+if __name__ == '__main__':
+    # t3_safety.py holder SID, for cc-t3
+    if len(sys.argv) != 3 or sys.argv[1] != 'holder':
+        sys.exit(2)
+    print(holder(sys.argv[2]) or '')

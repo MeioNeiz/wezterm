@@ -77,7 +77,12 @@ driving
                                       --idle requires an empty idle prompt
                                       A T3 thread reads it in the turn it is on, at the next
                                       step, as a terminal session does (--now says the same).
-                                      --later: as its next turn there, for what can wait
+                                      --later: as its next turn there, for what can wait.
+                                      ~/.config/wezterm/t3-send can change it for a plain one
+  wz send --stop <reason> <target> <text>
+                                      ends the turn a T3 thread is on, and this starts the
+                                      next one, before all that waits. Only when going on
+                                      does harm. Refused for a terminal session
   wz key <target> <key>...            enter esc tab up down ctrl-c ...
                                       both refuse an idle session whose prompt cache is
                                       cold (cc-handover <name> --new); --force types anyway
@@ -521,7 +526,7 @@ t3_owned() { # $1: sid
 }
 
 cmd_send() {
-	local action=submit force=false idle=false now=false later=false timeout=""
+	local action=submit force=false idle=false now=false later=false timeout="" reason=""
 	while (($#)); do
 		case ${1:-} in
 		--enter) shift ;;
@@ -534,6 +539,10 @@ cmd_send() {
 		--idle) idle=true; shift ;;
 		--now) now=true; shift ;;
 		--later) later=true; shift ;;
+		--stop)
+			[[ ${2:-} == *[![:space:]]* && $2 != -* ]] ||
+				die "refused: --stop needs a reason, which the agent reads"
+			reason=$2; shift 2 ;;
 		--force) force=true; shift ;;
 		-h | --help) usage; return ;;
 		--) shift; break ;;
@@ -541,8 +550,10 @@ cmd_send() {
 		*) break ;;
 		esac
 	done
-	! $now || { ! $idle && ! $force && ! $later && [[ $action == submit ]]; } ||
-		die "refused: --now goes with no other option"
+	! $now || { ! $idle && ! $force && ! $later && [[ $action != paste ]]; } ||
+		die "refused: --now goes with no other option but --receipt"
+	[[ -z $reason ]] || { ! $idle && ! $force && ! $later && ! $now && [[ $action == submit ]]; } ||
+		die "refused: --stop goes with no other option"
 	[[ -z $timeout || $action == receipt ]] || die "refused: --timeout needs --receipt"
 	(($#)) || die "send: need a target"
 	local target=$1 pane
@@ -574,10 +585,17 @@ cmd_send() {
 		t3_pane "$pane" "$sid"; }; then
 		[[ $action != paste ]] && ! $idle ||
 			die "refused: $name is a T3 thread: --paste and --idle have no box to use there"
-		$later || $force || mode=now
+		if [[ -n $reason ]]; then
+			"$HOME/.claude/bin/cc-codex" t3 stop "$thread" "$sid" "$name" "$reason" "$*"
+			return
+		fi
+		! $later || mode=later
+		! $now || mode=now
 		"$HOME/.claude/bin/cc-codex" t3 send "$thread" "$sid" "$name" "$mode" "$*"
 		return
 	fi
+	[[ -z $reason ]] || die "refused, nothing sent: $name runs in a terminal, where only" \
+		"Jacob's esc stops a turn. Without --stop it is typed in"
 	$force || refuse_cold "$pane" || exit 1
 	"$HOME/.claude/bin/cc-codex" send "$pane" "$sid" "$mode" "$action" "$*" "$timeout"
 }

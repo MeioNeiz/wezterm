@@ -184,8 +184,9 @@ if [ -n "$sid" ] && [ -f "$request" ]; then
 			(.agent_id | not) and (.stop_hook_active | not)' >/dev/null 2>&1
 	then
 		mv "$request" "$request.$$" 2>/dev/null || exit 0
+		# Before the fork: a terminal that closes at once would take it with it
+		trap '' HUP
 		(
-			trap '' HUP
 			exec "$HOME/.claude/bin/cc-codex" claude-stop "$sid" "$$" "$stamp"
 		) </dev/null >/dev/null 2>&1 &
 	else

@@ -27,6 +27,10 @@ readonly TAIL_CACHE="$HOME/.claude/cache/board-tails"
 # T3 Code threads (docs/notes/t3.md). Without either, nothing here runs
 readonly T3_CLI="$HOME/.claude/bin/cc-t3"
 readonly T3_RUNTIME="${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json"
+# Another machine whose T3 threads show here too, one line: "<name shown> <ssh host>".
+# Absent: none. Its threads are "<host>!<thread id>" here and never have a session id: what
+# this machine knows of sessions (cache, holds, transfers) is not about them
+readonly T3_FAR_FILE="$HOME/.config/wezterm/t3-far"
 # T3 keeps every thread for good: past this one shows only while busy or asking
 readonly T3_KEEP_SECS=$((3 * 86400))
 readonly US=$'\x1f'
@@ -849,8 +853,8 @@ t3_here() {
 }
 
 merge_t3() {
-	local thread sid name state cwd at i k exp
-	[[ -n $T3_ROWS ]] || return 0
+	local thread sid name state cwd at i k exp ws
+	[[ -n $T3_ROWS$FAR_ROWS ]] || return 0
 	drop_t3
 	T3_BASE=${#E_PANE[@]}
 	while IFS="$US" read -r thread sid name state _ cwd at; do
@@ -872,14 +876,16 @@ merge_t3() {
 		busy | asking) ;;
 		*) ((NOW - at <= T3_KEEP_SECS)) || continue ;;
 		esac
-		t3_here "$cwd" || continue
+		ws=T3
+		# Folders there say nothing about the workspaces here
+		if [[ $thread == *!* ]]; then ws=$FAR_LABEL; else t3_here "$cwd" || continue; fi
 		[[ $name == "-" ]] && name="untitled"
 		i=${#E_PANE[@]}
 		E_T3[i]=$thread
 		E_PANE[i]="-"
-		E_WS[i]=T3
+		E_WS[i]=$ws
 		E_TAB[i]="-"
-		E_TABLABEL[i]=T3
+		E_TABLABEL[i]=$ws
 		E_POS[i]=999999999
 		E_DIR[i]=$cwd
 		E_ID[i]=$sid
@@ -904,7 +910,7 @@ merge_t3() {
 		[[ -r $CTX_DIR/$sid ]] && IFS=$'\t' read -r _ _ _ exp _ <"$CTX_DIR/$sid"
 		[[ $exp =~ ^[0-9]+$ ]] && ((exp > at + CACHE_TTL)) || exp=$((at + CACHE_TTL))
 		map_set "ce_${sid//-/_}" "$exp"
-	done <<<"$T3_ROWS"
+	done <<<"$T3_ROWS"$'\n'"$FAR_ROWS"
 	recompute_flags
 	return 0
 }
@@ -930,6 +936,68 @@ start_t3() {
 	T3_PENDING=true
 }
 
+FAR_ROWS=""
+FAR_NAME=""
+FAR_HOST=""
+[[ -r $T3_FAR_FILE ]] && read -r FAR_NAME FAR_HOST _ <"$T3_FAR_FILE"
+[[ $FAR_HOST =~ ^[A-Za-z0-9_][A-Za-z0-9._@-]*$ ]] || FAR_HOST=""
+readonly FAR_NAME FAR_HOST
+FAR_LABEL=$FAR_NAME
+FAR_PENDING=false
+FAR_PID=""
+# Slower than the board's own refresh, as each look is an ssh login there unless cc-far has
+# its connection up: every 15s, twice as long after each failure. The last list stands, with
+# its time, till the third failure
+readonly FAR_EVERY=15 FAR_AT_MOST=240 FAR_TRIES=3
+FAR_NEXT=0
+FAR_FAILS=0
+FAR_SEEN=0
+start_far() { # [now]
+	[[ -n $FAR_HOST ]] && ! $FAR_PENDING || return 0
+	[[ ${1:-} == now ]] || ((SECONDS >= FAR_NEXT)) || return 0
+	rm -f "$work/far.rc"
+	(
+		# shellcheck disable=SC2088 # the other machine's shell expands it
+		ssh -o ControlPath='~/.ssh/far-%C' -o BatchMode=yes -o ConnectTimeout=4 \
+			-o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
+			"$FAR_HOST" '~/.local/bin/cc-t3 list' </dev/null 2>"$work/far.err" >"$work/far.tsv"
+		rc=$?
+		awk -F'\t' -v OFS="$US" -v h="$FAR_HOST" 'NF == 7 { $1 = h "!" $1; $2 = "-"; print }' \
+			"$work/far.tsv" >"$work/far"
+		echo "$rc" >"$work/far.part" && mv -f "$work/far.part" "$work/far.rc"
+	) 2>/dev/null &
+	FAR_PID=$!
+	FAR_PENDING=true
+}
+
+poll_far() {
+	local rc line="" why="" wait=$FAR_EVERY k
+	$FAR_PENDING && [[ -e $work/far.rc ]] || return 1
+	FAR_PENDING=false
+	read -r rc <"$work/far.rc"
+	if ((rc == 0)); then
+		FAR_ROWS=$(<"$work/far")
+		FAR_LABEL=$FAR_NAME
+		FAR_FAILS=0
+		FAR_SEEN=$NOW
+	else
+		FAR_FAILS=$((FAR_FAILS + 1))
+		for ((k = 0; k < FAR_FAILS && wait < FAR_AT_MOST; k++)); do wait=$((wait * 2)); done
+		if ((FAR_FAILS >= FAR_TRIES)); then
+			FAR_ROWS=""
+		elif [[ -n $FAR_ROWS ]]; then
+			set_clock "$FAR_SEEN"
+			FAR_LABEL="$FAR_NAME, not reached, as of ${CLOCK##* }"
+		fi
+		if ((FAR_FAILS == 1)); then
+			while IFS= read -r line; do [[ -n $line ]] && why=$line; done <"$work/far.err"
+			MESSAGE="$FAR_NAME not reached${why:+: $why}"
+		fi
+	fi
+	FAR_NEXT=$((SECONDS + wait))
+	show_t3
+}
+
 poll_t3() {
 	local rc line=""
 	$T3_PENDING && [[ -e $work/t3.rc ]] || return 1
@@ -946,6 +1014,10 @@ poll_t3() {
 		return 0
 		;;
 	esac
+	show_t3
+}
+
+show_t3() {
 	remember_selection
 	drop_t3
 	merge_t3
@@ -1321,7 +1393,11 @@ group_sort_key() {
 		if [[ $g == unprefixed ]]; then SORTKEY="zzzz"; else SORTKEY=$g; fi
 		;;
 	# T3 threads are not a workspace: under all of them
-	*) if [[ $g == T3 ]]; then SORTKEY="zzzz"; else SORTKEY=$g; fi ;;
+	*)
+		SORTKEY=$g
+		[[ $g == T3 ]] && SORTKEY="zzzz"
+		[[ -n $FAR_HOST && $g == "$FAR_LABEL" ]] && SORTKEY="zzzzz"
+		;;
 	esac
 }
 
@@ -2268,7 +2344,9 @@ build_help() {
 		FRAME+="${EOL}"$'\n'
 		left=$((left - 1))
 	}
-	for entry in "${HELPNOTES[@]}" ${T3_ROWS:+"T3 · a T3 Code thread with no pane: enter opens it in one"}; do
+	for entry in "${HELPNOTES[@]}" \
+		${FAR_ROWS:+"$FAR_NAME · T3 agents on the other machine: enter opens one in a tab here"} \
+		${T3_ROWS:+"T3 · a T3 Code thread with no pane: enter opens it in one"}; do
 		((left > 0)) || break
 		pad_to "$entry" $((COLS - 4))
 		FRAME+="${FAINT}  ${PAD}${RESET}${EOL}"$'\n'
@@ -2314,7 +2392,7 @@ readonly KEYS_NARROW="j k move · ⏎ jump · / find · ? keys · q quit"
 load_all() {
 	local rows
 	# The pickers that read --tsv jump to panes
-	[[ $mode == tsv ]] || start_t3
+	[[ $mode == tsv ]] || { start_t3; start_far; }
 	scan_panes || exit 1
 	run_tails
 	rows=$(set -o pipefail; "$FLEET" --tsv 2>/dev/null | tr '\t' "$US") || {
@@ -2327,6 +2405,12 @@ load_all() {
 		wait "$T3_PID"
 		MESSAGE=""
 		poll_t3
+		[[ -z $MESSAGE ]] || echo "$MESSAGE" >&2
+	fi
+	if $FAR_PENDING; then
+		wait "$FAR_PID"
+		MESSAGE=""
+		poll_far
 		[[ -z $MESSAGE ]] || echo "$MESSAGE" >&2
 	fi
 	refresh_git
@@ -2490,6 +2574,7 @@ refresh() {
 	$ROSTER_PENDING && [[ -n $ROSTER ]] && merge_roster "$ROSTER"
 	merge_t3
 	start_t3
+	if [[ ${1:-} == fresh ]]; then start_far now; else start_far; fi
 	build_visible
 	restore_selection
 }
@@ -2538,20 +2623,29 @@ move_marked() {
 	fi
 }
 
+# Prints the pane. cc-far has the other machine's
+open_t3_pane() {
+	if [[ $1 == *!* ]]; then
+		CC_BOARD_ORIGIN=$ORIGIN "$HOME/.claude/bin/cc-far" open "${1#*!}"
+	else
+		"$T3_CLI" open "$1" --synced --new-tab
+	fi
+}
+
 # Its own tab: the board is usually zoomed over this one, and a split would unzoom it
 open_t3() {
 	local i=$1 out line
 	build_frame "opening ${E_NAME[i]}…"
 	printf '%s' "$FRAME"
 	painted=$FRAME
-	if out=$("$T3_CLI" open "${E_T3[i]}" --synced --new-tab 2>"$work/t3.err" </dev/null); then
+	if out=$(open_t3_pane "${E_T3[i]}" 2>"$work/t3.err" </dev/null); then
 		out=${out##*$'\n'}
 		[[ $out =~ ^[0-9]+$ ]] && jump "$out"
 		paused=true
 	else
 		out=""
 		while IFS= read -r line; do [[ -n $line ]] && out=$line; done <"$work/t3.err"
-		MESSAGE=${out#cc-t3: }
+		MESSAGE=${out#cc-*: }
 		[[ -n $MESSAGE ]] || MESSAGE="cc-t3 could not open ${E_NAME[i]}"
 	fi
 }
@@ -2584,6 +2678,7 @@ build_frame "$KEYS"
 
 fetch_roster
 start_t3
+start_far
 build_visible
 
 filtering=false
@@ -2630,6 +2725,7 @@ while :; do
 	if [[ $key == TIMEOUT ]]; then
 		poll_roster && continue
 		poll_t3 && continue
+		poll_far && continue
 		# Not while you are driving it: a refresh between two presses of j is felt.
 		if ! $filtering &&
 			((now - LAST_KEY_AT >= 2)) &&

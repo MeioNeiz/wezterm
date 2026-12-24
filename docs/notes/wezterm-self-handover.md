@@ -72,9 +72,14 @@ made no live transfer, message, service, settings, trust or account change.
 * Keep the outgoing leader quiet from request through acceptance and
   thereafter. Do not send acknowledgements, checker wakes or status probes
   to it. Inspect status and the ledger read-only. A prompt blocked by
-  `cc-hold.sh` can still advance the idle registry timestamp. Even 1 ms of
-  change must prevent acceptance. Leave the reservation pending, stop
-  both copies and reconcile identities and activity from a separate
+  `cc-hold.sh` still advances the idle registry timestamp. Acceptance then
+  reads the source's transcript from the freeze on (`fleet/blocked.py`). It
+  goes through only if blocked prompts are all there is and the last one
+  explains the timestamp. A model turn, a tool call, an unknown row or a
+  cut-off file refuses, as does any change in a Codex thread in T3. A native
+  Codex keeps its timestamp. The receiver is shown each blocked message with
+  its sender as quoted data. After a refusal leave the reservation pending,
+  stop both copies and reconcile identities and activity from a separate
   authorised shell before any recovery. Never edit the recorded clock.
 * Both coordinator dispatch and handover now parse the pane, UUID and
   optional name from `cc-spawn`. The name must match a specified name.

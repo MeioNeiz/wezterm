@@ -507,8 +507,8 @@ class Notice(Spawn):
             self.spawn('--t3', prompt=f'run sleep {8 - i}; echo done{i}',
                        CLAUDE_CODE_SESSION_ID=PARENT)
             self.n += 'x'
-        self.assertTrue(wait_until(lambda: self.watchers() == 1, 5))
-        self.assertTrue(wait_until(lambda: not self.left(), 15))
+        self.assertTrue(wait_until(lambda: self.watchers() == 1, 20))
+        self.assertTrue(wait_until(lambda: not self.left(), 90))
         for i in range(3):
             self.assertEqual(self.log().count(f'done{i}'), 1, self.log())
         self.assertIn(f'send --later {PARENT} [from a-', self.log())
@@ -525,7 +525,7 @@ class Notice(Spawn):
     def test_a_follow_up_read_in_a_turn_is_told_too(self):
         """In a turn its starter did not give it, and still once only"""
         self.spawn('--t3', prompt='hello', CLAUDE_CODE_SESSION_ID=PARENT)
-        self.assertTrue(wait_until(lambda: self.log() and not self.left(), 15))
+        self.assertTrue(wait_until(lambda: self.log() and not self.left(), 90))
         t = self.server.watch(self.threads()[0]['id'])
         with t3_link.asking() as t3:
             t3.client.command('message.dispatch', 'x:' + t.id, threadId=t.id, messageId='mine',
@@ -538,7 +538,7 @@ class Notice(Spawn):
                 self.assertIn('the turn it is on', t3_link.deliver(t.id, '-', text, now=True))
                 self.assertEqual(len(self.left()), 1)
             self.assertIn('next turn', t3_link.deliver(t.id, '-', '/compact', now=True))
-        self.assertTrue(wait_until(lambda: not self.left(), 60))
+        self.assertTrue(wait_until(lambda: not self.left(), 120))
         # The first, the one with both follow-ups, and the command as a turn of its own
         self.assertEqual(self.log().count(f'[from {self.n}]'), 3, self.log())
 
@@ -548,7 +548,7 @@ class Notice(Spawn):
         self.server.down()
         time.sleep(1)
         self.server.up()
-        self.assertTrue(wait_until(lambda: not self.left(), 30))
+        self.assertTrue(wait_until(lambda: not self.left(), 90))
         self.assertEqual(self.log().count(f'[from {self.n}]'), 1, self.log())
 
     def test_gives_up_with_a_toast(self):

@@ -4,7 +4,6 @@
 # 7d caps a day: the window's first day (it resets Mon 10:00) first, the last holding
 work	*	5h	99	90
 personal	*	5h	100	95
-# work 95: meiosim-watchdog (PC) shuts the PC down at work's week 95%
 work	*	7d	100	95
 # personal never stops short of its quota (Jacob, 10 Dec)
 personal	*	7d	100	95

@@ -797,6 +797,40 @@ if $wsl_agent && [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
 	[[ $ws_window =~ ^[0-9]+$ ]] || die "cannot locate the window for pane $pane"
 fi
 
+# A split makes its pane the active one of its tab and undoes a zoom there. A handover's comes
+# unasked, perhaps where Jacob types, so both go back. By direction: activate-pane would also
+# bring a tab from the back to the front
+was_active=""
+was_zoomed=false
+note_active() {
+	[[ -n $transfer && $where == --* ]] || return 0
+	read -r was_active was_zoomed < <(wzcli list --format json 2>/dev/null | jq -r --arg h "$host" '
+		(map(select((.pane_id | tostring) == $h))[0].tab_id) as $t
+		| .[] | select(.tab_id == $t and .is_active) | "\(.pane_id) \(.is_zoomed)"' 2>/dev/null)
+}
+give_back() { # $1: the new pane
+	[[ -n $was_active ]] || return 0
+	local at=$1 dir
+	if [[ $was_active == "$host" ]]; then
+		case $where in
+		--right) dir=Left ;; --left) dir=Right ;; --top) dir=Down ;; *) dir=Up ;;
+		esac
+		wzcli activate-pane-direction --pane-id "$at" "$dir" >/dev/null 2>&1
+	else
+		for _ in 1 2 3 4; do
+			read -r at dir < <(wzcli list --format json 2>/dev/null | jq -r --arg p "$was_active" '
+				map(select((.pane_id | tostring) == $p))[0] as $p
+				| .[] | select(.tab_id == $p.tab_id and .is_active and .pane_id != $p.pane_id)
+				| "\(.pane_id) " + (if $p.left_col >= .left_col + .size.cols then "Right"
+					elif $p.left_col + $p.size.cols <= .left_col then "Left"
+					elif $p.top_row > .top_row then "Down" else "Up" end)' 2>/dev/null) || break
+			wzcli activate-pane-direction --pane-id "$at" "$dir" >/dev/null 2>&1
+		done
+	fi
+	! $was_zoomed || wzcli zoom-pane --pane-id "$was_active" --zoom >/dev/null 2>&1
+	return 0 # the pane is open, whatever became of the focus
+}
+
 # On WSL an agent pane starts gated: its sh runs the agent only once "start" comes through
 # a FIFO private to one attempt. A call cut off by wzcli's deadline can still open its pane
 # when a stalled GUI catches up (lists of 20s and 42s, 19 Dec); that pane hears EOF or finds
@@ -847,6 +881,7 @@ gated_open() { # $1: tab, window or split
 		session_refused "$rc" "$id" "$gate_dir/err" && why=refused
 		return 1
 	fi
+	[[ $1 != split ]] || give_back "$id"
 	# A move that lands after its deadline and then again leaves the pane in the same window
 	if [[ $1 == tab ]] &&
 		! wzcli move-pane-to-new-tab --pane-id "$id" --window-id "$ws_window" >/dev/null &&
@@ -932,6 +967,7 @@ tab | window) ;;
 	fi
 	;;
 esac
+note_active
 if $wsl_agent; then
 	form="split"
 	[[ $where == tab || $where == window ]] && form=$where
@@ -945,7 +981,8 @@ else
 	tab) new=$(wzcli spawn "${tab_at[@]}" --cwd "$cwd" -- "${cmd[@]}") ;;
 	window) new=$(wzcli spawn --new-window --workspace "$window_ws" --cwd "$cwd" \
 		-- "${cmd[@]}") ;;
-	*) new=$(wzcli split-pane --pane-id "$host" "$where" --cwd "$cwd" -- "${cmd[@]}") ;;
+	*) new=$(wzcli split-pane --pane-id "$host" "$where" --cwd "$cwd" -- "${cmd[@]}") &&
+		give_back "$new" ;;
 	esac
 fi
 

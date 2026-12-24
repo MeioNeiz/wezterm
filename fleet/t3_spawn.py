@@ -29,6 +29,8 @@ YES, NO, HELD, MAYBE = 0, 3, 4, 5
 PATIENCE = 20
 KEPT = 7 * 86400
 TRIES, AGAIN = 5, 60
+PLAIN = ('wz-', 'done-')  # ids of messages that say something and are nobody's receipt
+LONGEST = 20000
 HELD_FOR = 5  # s a job waits behind a stopped turn before it counts as held
 US = '\x1f'
 
@@ -97,6 +99,37 @@ def settle(ask, patience=PATIENCE):
         if time.monotonic() >= end:
             raise asked
         time.sleep(0.3)
+
+
+@contextlib.contextmanager
+def alone(tid):
+    """Two that add to one waiting message at once would lose the first's words"""
+    path = pending()/'adding'
+    path.mkdir(parents=True, exist_ok=True)
+    with (path/re.sub(r'\W', '-', tid)).open('w') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def add(t3, tid, mid, text):
+    """The id of the message it went in: one of an agent's that waits last takes it, so that
+    several reports are one turn. None when it needs a turn itself. Under alone()"""
+    t = t3.thread(tid)
+    last = (t.queued() or [{}])[-1]
+    m = t.messages.get(last.get('userMessageId')) or {}
+    said = m.get('text') or ''
+    whole = f'{said}\n\n{text}'
+    # A command is one only at the start of a turn, and takes all of it
+    if not str(m.get('id')).startswith(PLAIN) or '/' in (said[:1], text[:1]) or len(whole) > LONGEST:
+        return None
+    try:
+        settle(lambda: t3.client.command('queued-run.edit', f'add:{mid}', threadId=tid,
+                                         runId=last['id'], text=whole))
+    except Uncertain:
+        raise
+    except T3Error:
+        return None  # its turn has begun
+    return m['id']
 
 
 # where and on what
@@ -469,10 +502,12 @@ def tell(t3, note, text):
     try:
         t = t3.thread(to['id'])
         t3_safety.check(t.sid(), t.driver(), t.last_status(), t.ran())
-        t3.client.command('message.dispatch', 'cc-spawn-done:' + note['message'],
-                          threadId=t.id, messageId='done-' + note['message'], text=text,
-                          attachments=[], dispatchMode={'type': 'queue_after_active'},
-                          createdBy='agent', creationSource='web')
+        with alone(t.id):
+            if not add(t3, t.id, 'done-' + note['message'], text):
+                t3.client.command('message.dispatch', 'cc-spawn-done:' + note['message'],
+                                  threadId=t.id, messageId='done-' + note['message'], text=text,
+                                  attachments=[], dispatchMode={'type': 'queue_after_active'},
+                                  createdBy='agent', creationSource='web')
         return True
     except (T3Error, t3_safety.Refused):
         return False

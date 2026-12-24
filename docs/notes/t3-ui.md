@@ -92,7 +92,10 @@ A message that waits until it is read, where `wz send` wants attention now.
   again by itself (`cc-mail flush`, or `r` in the window's ctrl-n)
 - From one T3 thread to another an agent is refused, as T3 has its own tool. Jacob can, in the
   window
-- It goes by session id, so a handover leaves unread mail with the old session
+- It goes by session id. What the source of a handover never read goes on to its successor
+  (`cc-mail follow`, run by all three ways: into T3, `cc-codex accept`, ccx): a turn each in T3,
+  in the inbox of a native one. The original then says `handed on to NAME`,
+  as does mail sent later to a source that stays open, frozen
 - The store is `~/.claude/fleet/mail`, each file written once. **This PC is called `jmw` there**
   (file `host`) and inboxes go by it: do not rename it
 

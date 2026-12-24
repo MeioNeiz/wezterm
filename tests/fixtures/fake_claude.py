@@ -205,6 +205,8 @@ def turn(text):
                                        permission('AskUserQuestion', given))])
     if word == 'approve':
         given = {'command': 'touch danger', 'description': 'Make a file'}
+        if text.endswith('long'):
+            given['command'] += ' '.join(f' --flag-{n}=value' for n in range(90)) + ' # THE END'
         return say(['Permission: ' + tool('Bash', given, permission('Bash', given))])
     return say(['Echo: ', text])
 

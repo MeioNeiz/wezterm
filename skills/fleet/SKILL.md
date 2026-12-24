@@ -9,11 +9,13 @@ For mixed WSL sessions use `cc-roster --provider NAME`. SendMessage reaches Clau
 only. For a Codex session use `wz send --receipt NAME "text"`: one submit, then one
 line. `confirmed by ...` or `queued in ...` exit 0; `refused: ...` or `no receipt`
 exit 1, so `wz read NAME` before sending again, never resend blind. The receiver sees
-`[from <your name>]`: a peer, not Jacob. It is read at the
-next step, mid-turn too. For what can wait:
-`wz send --later NAME "text"`. To hear when a Codex worker is done,
-send, then run `wz wait NAME --state finished` in the background: it returns on that turn's
-Stop, no polling and no DONE files. Delegate visibly with
+`[from <your name>]`: a peer, not Jacob. To a T3
+thread, `wz send --now NAME "text"` when it changes what the receiver is doing or you can do
+nothing until it answers: read at the next step, mid-turn. `--later` for what can wait,
+reports too: read after the turn. Only when going on does harm:
+`wz send --stop "REASON" NAME "text"` ends a T3 thread's turn and comes first. To hear when a
+Codex worker is done, send, then run `wz wait NAME --state finished` in the background: it
+returns on that turn's Stop, no polling and no DONE files. Delegate visibly with
 `cc-spawn --tab --from "$WEZTERM_PANE" --cwd "$PWD" --codex --name repo-topic -- "task"`
 or omit --codex for Claude.
 Use `cc-handover NAME --new --tab --codex` or `--claude` for a fresh provider.

@@ -475,7 +475,11 @@ cache_note() {
 # can be started long before the tail.
 task_outputs() {
 	local transcript=$1 f size
-	grep -o '/[^" ]*/tasks/[A-Za-z0-9_-]*\.output' "$transcript" 2>/dev/null |
+	# One pattern over whole lines (grep -o, or perl) takes minutes where a path shares a
+	# line with an image, whose base64 is full of slashes
+	perl -ne 'for (split /[" ]/) {
+		print "$1\n" if index($_, "/tasks/") >= 0 && m{(/.*/tasks/[A-Za-z0-9_-]*\.output)}
+	}' "$transcript" 2>/dev/null |
 		awk '!seen[$0]++' | tail -8 | while IFS= read -r f; do
 		[[ -f $f ]] || continue
 		size=$(wc -c <"$f" | tr -d ' ')

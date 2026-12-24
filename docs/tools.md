@@ -426,9 +426,15 @@ as `NAME-next` and has the work from its `cc-codex accept` on. Then the source c
 thread is renamed `NAME-old` and archived, which T3 can undo) and the thread is retitled
 `NAME`. Until the accept the source has the work, and a launch that is refused, or a new
 thread that stops without accepting (archived), gives it back with a toast. `--keep` closes
-it ten minutes after the last typing. A ledger's leader and a native Codex stay open, frozen,
-and the new one keeps `NAME-next`. Access is the source's: T3 asks where the source did.
-`cc-codex status` lists the open ones, the log is `~/.codex/fleet/into-t3.log`. From the
+it ten minutes after the last typing. The new pane splits off the source's (`--tab` too), so
+the tab keeps its place, and a launch that fails closes it again. Beside a source that stays
+it needs room for both, else it gets a tab. The active pane and a zoom are put back. A ledger's
+leader and a native Codex stay open, frozen, and the new one keeps `NAME-next`. Access is the source's: T3 asks where the source did.
+`cc-codex status` lists the open ones, what each wait is held up by (a background command
+keeps a finished turn `shell`, and it waits an hour) and what failed in the last day; the log
+is `~/.codex/fleet/into-t3.log`. A message to a frozen source is blocked but moves its clock:
+`accept` goes by its transcript then (`fleet/blocked.py`), refuses if it did anything else, and
+prints what the source never read. From the
 switch, T3 not running means the native way; with `--t3` it means no. Our watchers there
 start through `t3_spawn.outlive`: T3 kills whatever a Claude session of its own started.
 
@@ -544,7 +550,28 @@ auto`; T3 moves a command running over 3s to the background), as in a terminal s
 as a turn of its own, two such waited 7 and 8 minutes on 24 Dec. `--later` still does that, for
 what can wait, and the fleet's own notices use it. Whoever started the thread hears of the end
 of the turn either way. During a question, a compaction or a handover it is the next turn
-regardless, and so is a /command. wz says which it was.
+regardless, and so is a /command. wz says which it was. What waits from agents as the last in
+the queue takes the next such message in, so ten reports are one turn: never Jacob's own
+message, a /command, mail or a `--stop`, which have a turn each.
+
+What a plain `wz send` does there is on trial: `~/.config/wezterm/t3-send`, read at each send.
+A line is `step` (next step, as without the file), `turn` (after the turn, a turn of its own)
+or `bundle` (after the turn, joined, as `--later`), then the receivers it is for by name or
+thread id, or nobody for everyone; a line that names wins. `--now`, `--later` and `--stop` mean
+the same under each. Only what carries a `[from NAME]` follows it, so not what Jacob sends from
+a shell or what comes from the Mac. T3's own `t3_thread_send` never reads it: its `auto` is
+always the next step.
+
+`--now` whatever the switch says: your message changes what the receiver is doing, or you can do
+nothing until it answers. `--later`: the rest, reports too. An interruption costs the receiver
+its thread of work, and tokens.
+
+**`wz send --stop REASON`** (`fleet/t3_stop.py`): for when going on does harm. T3's
+`restart_active` ends the turn and starts the next with this message, in one command, and
+what waited runs after it. The agent reads who stopped it and why. Refused for one that
+asks, wants a permission, compacts, starts or hands over, is held, cold or capped, for
+yourself, and in a terminal, where keys could hit a dialog. A turn can end meanwhile, so the
+answer is read back from the thread. Whoever stops a job of its own gets no notice of it.
 
 **Moving a running session**: `cc-account switch [T] [--to <name>]` queues it in
 `fleet/switch/<sid>`, and once its turn has ended with nothing but servers left in its
@@ -638,6 +665,10 @@ T3 sends while native Claude holds the session.
 - `/multi` starts a multiline message. Finish with `/send` or discard with `/cancel`.
   Use `/quit` to close the chat.
 - See `cc-t3 --help` for exit codes and `docs/notes/t3.md` for verification.
+- **Another machine's T3 agents**: `~/.config/wezterm/t3-far`, one line `<name> <ssh host>`, not in
+  the repo. With it the board lists them under that name and enter opens one here. `cc-far` opens
+  all that have a window there, a workspace `<name>-x` for each `x`, only what is missing, about
+  35 MB there each. Over ssh: closing a tab stops nothing
 - The work login needs that provider's homePath empty, any other its own config folder
 - `t3_db` in cc-t3 is the only reader of T3's private database: the place to look when a
   T3 update breaks something

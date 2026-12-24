@@ -10,14 +10,15 @@ import sys
 import time
 
 from t3_view import (
-    ASIDE, ENDASIDE, JOIN, KEPT, RESET, SKIP, SOURCE, UNLINK, cell, width)
+    ASIDE, COLUMN, ENDASIDE, JOIN, KEPT, RESET, SKIP, SOURCE, UNLINK, cell, width)
 
 # Around what a click copies, as CLICK is in kept rows. paint() takes these out and keeps the
 # cells between them
 LINK = '\x1b[9001;%dm'
 PRIVATE = re.compile(r'\x1b\[900\d[0-9;]*m')
 TOKEN = re.compile(r'\x1b\[[0-9;]*m|[^\x1b]')
-JOINED, SOURCED = (re.compile(re.escape(mark).replace('%d', r'(\d+)')) for mark in (JOIN, SOURCE))
+JOINED, SOURCED, COLUMNED = (re.compile(re.escape(mark).replace('%d', r'(\d+)'))
+                             for mark in (JOIN, SOURCE, COLUMN))
 WORD = re.compile(r'[^\s()\[\]{}<>"\'`|,;│]+')
 CHOSEN, UNCHOSEN = '\x1b[48;2;88;91;112m', '\x1b[49m'
 END = 10**6
@@ -26,24 +27,45 @@ AGAIN = 0.4  # seconds, for a second and a third click
 
 def parse(row, box=False):
     """(is it only decoration, what joins it to the row above or None, its own cells).
-    A cell is (x, width, its source). box: lines drawn around things are not text either"""
-    join, cells, x, aside, said = JOINED.search(row), [], 0, False, None
+    A cell is (x, width, its source, its column in a table or 0). One of no width is what joins
+    a column to its row above. box: lines drawn around things are not text either"""
+    join, cells, x, aside, said, column = None, [], 0, False, None, 0
     for token in TOKEN.findall(row):
         if token[0] == '\x1b':
             aside = token == ASIDE or aside and token != ENDASIDE
             mark = SOURCED.fullmatch(token)
             said = KEPT.get(int(mark[1])) if mark else said
+            if mark := COLUMNED.fullmatch(token):
+                column = int(mark[1])
+            elif mark := JOINED.fullmatch(token):
+                between = KEPT.get(int(mark[1]), ' ')
+                if column:
+                    cells.append((x, 0, between, column))
+                elif join is None:
+                    join = between
             continue
         n = cell(token)
         if not n:
             if cells and not aside:
-                cells[-1] = (*cells[-1][:2], cells[-1][2] + token)
+                cells[-1] = (*cells[-1][:2], cells[-1][2] + token, cells[-1][3])
             continue
         if not aside and not (box and '\u2500' <= token <= '\u257f'):
-            cells.append((x, n, token if said is None else said))
+            cells.append((x, n, token if said is None else said, column))
         x, said = x + n, None
     skip = SKIP in row or box and not cells and x > 0
-    return skip, KEPT.get(int(join[1]), ' ') if join else None, cells
+    return skip, join, cells
+
+
+def parts(row):
+    """Where each part of a table's row starts: [(x, its number as in COLUMN)]"""
+    out, x = [], 0
+    for text in re.split(r'(\x1b\[9009;\d+m)', row):
+        mark = COLUMNED.fullmatch(text)
+        if mark:
+            out.append((x, int(mark[1])))
+        else:
+            x += width(text)
+    return out
 
 
 def invert(row, low, high):
@@ -122,7 +144,8 @@ class Select:
     # press, drag, release
 
     def pointer(self, kind, x, y):
-        """Selects or copies, and never anything else: it must not answer, send or move"""
+        """Selects, copies or puts the cursor in the box, and never anything else: it must not
+        answer, send or scroll"""
         if self.frozen is not None:
             return
         p = self.pressed
@@ -151,8 +174,12 @@ class Select:
             s = self.unselect()
         if not s:
             hit = self.hit(x, y)
-            if hit and (x, y) == self.pressed['at']:
+            if (x, y) != self.pressed['at']:
+                return
+            if hit:
                 self.copy(hit[3], f'copied {hit[2]}')
+            else:
+                self.click_box(x, y)
             return
         s['b'] = self.pointed()
         text = self.picked_text()
@@ -161,6 +188,17 @@ class Select:
             self.copy(text, f'copied {len(text)} character' + 's' * (len(text) != 1))
         else:
             self.sel = None
+
+    def click_box(self, x, y):
+        """The cursor to where the message box was clicked, and the keyboard with it"""
+        if not self.boxed or self.box_y is None:
+            return
+        box, editor, rows, start = self.boxed
+        if not 0 <= y - self.box_y < len(box) or x < self.inset:
+            return
+        editor.click(editor.under(rows, y - self.box_y + start, x - self.inset - 2))
+        if self.focus and not self.focus['sent']:
+            self.waved, self.focus = self.focus['id'], None
 
     def select(self):
         p = self.pressed
@@ -229,17 +267,19 @@ class Select:
             first -= 1
         while last + 1 < len(rows) and parse(rows[last + 1])[1] is not None:
             last += 1
-        text, spots, here = '', [], None
+        if count == 3 and '\x1b[9009' in rows[n]:
+            return (name(first), 0), (name(last), END)
+        text, spots, here, found = '', [], None, []
         for i in range(first, last + 1):
             _, join, cells = parse(rows[i], box)
             if i > first:
-                text += join
-                spots += [None] * len(join)
-            for x, w, char in cells:
-                if i == n and x <= where[1] < x + w:
-                    here = len(text)
-                text += char
-                spots += [(name(i), x)] * len(char)
+                found.append((0, join, None, False))
+            found += [(column, char, (name(i), x), i == n and x <= where[1] < x + w)
+                      for x, w, char, column in cells]
+        for _, char, spot, under in sorted(found, key=lambda f: f[0]):
+            here = len(text) if under else here
+            text += char
+            spots += [spot] * len(char)
         words = [m for m in (WORD if count == 2 else re.compile(r'\S.*\S|\S')).finditer(text)
                  if count == 3 or here is not None and m.start() <= here < m.end()]
         if not words:
@@ -256,7 +296,21 @@ class Select:
         if s['count'] > 1:
             places = [end for p in places for end in self.unit(p, s['count'])]
         places.sort(key=lambda p: (self.order(p[0]), p[1]))
+        s['cell'] = self.one_cell(places[0], places[-1])
         return places[0], places[-1]
+
+    def one_cell(self, a, b):
+        """The number of a table's cell with both ends in it, else None. Then only its text is
+        selected, and not what the other columns have in these rows"""
+        (rows, first, _), (same, last, _) = self.around(a[0]), self.around(b[0])
+        if rows is not same or '\x1b[9009' not in rows[first] or \
+                any(parse(row)[1] is None for row in rows[first + 1:last + 1]):
+            return None
+        # Right of the table is its last column
+        at = [max([part for part in parts(rows[n]) if part[1] and part[0] <= x],
+                  default=(0, 0))[1] for n, x in ((first, a[1]), (last, b[1]))]
+        return at[0] + (at[0] + 1) % 3 if 0 not in at and (at[0] - 1) // 3 == (at[1] - 1) // 3 \
+            else None
 
     def reach(self, row, ends):
         """The columns selected in a row"""
@@ -279,16 +333,26 @@ class Select:
             for i in range(index[first[0]], index[last[0]] + 1):
                 lines = self.lines(self.shown_items, i, self.size[1] - self.inset)
                 rows += [((self.shown_items[i]['id'], n), line) for n, line in enumerate(lines)]
-        out = None
+        lines, one = [], self.sel['cell']
         for name, row in rows:
             reach = self.reach(name, ends)
             skip, join, cells = parse(row, self.sel['view'] == 'screen')
             if not reach or skip:
                 continue
-            piece = ''.join(char for x, w, char in cells if reach[0] < x + w and x < reach[1])
-            out = piece if out is None else out + join + piece if join is not None else \
-                out.rstrip(' \t') + '\n' + piece
-        return (out or '').rstrip().lstrip('\n')
+            if join is None or not lines:
+                lines.append([])
+            else:
+                lines[-1].append((0, join))
+            for x, w, char, column in cells:
+                if w and reach[0] < x + w and x < reach[1] or not w and reach[0] <= x and (
+                        column == 1 or any(c and (c == column or column % 3 == 1)
+                                           for c, _ in lines[-1])):
+                    if not one:
+                        lines[-1].append((column, char))
+                    elif column == one:
+                        lines[-1].append((column, '|' if char == '\\|' else char))
+        return '\n'.join(''.join(char for _, char in sorted(line, key=lambda c: c[0])).rstrip(' \t')
+                         for line in lines).rstrip().lstrip('\n')
 
     # while it is drawn
 
@@ -318,8 +382,13 @@ class Select:
         for y, name in shown:
             reach = self.reach(y if s['view'] == 'screen' else name, ends)
             if reach and y < len(out):
-                out[y] = invert(out[y], reach[0] + left,
-                                min(reach[1] + left, self.size[1]))
+                low, high = reach[0] + left, min(reach[1] + left, self.size[1])
+                if s['cell']:
+                    at = parts(out[y])
+                    i = next((i for i, part in enumerate(at) if part[1] == s['cell']), None)
+                    low, high = (max(low, at[i][0]), min(high, at[i + 1][0])) if i is not None \
+                        else (0, 0)
+                out[y] = invert(out[y], low, high)
         return out
 
     def pulling(self):

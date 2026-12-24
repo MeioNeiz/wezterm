@@ -9,7 +9,8 @@ PATH="$HOME/.claude/bin:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/
 source "$HOME/.claude/bin/cc-account" --lib
 
 readonly T3_DATA="${T3CODE_HOME:-$HOME/.t3}/userdata"
-readonly REGISTRY="$HOME/.claude/sessions"
+FLEET=$(readlink -f "${BASH_SOURCE[0]}")
+readonly FLEET="${FLEET%/bin/*}/fleet"
 readonly PROMPT_CACHE_TTL=3600
 readonly US=$'\x1f'
 readonly E_OPEN=3 E_BUSY=4 E_COLD=5 E_DOWN=6
@@ -182,22 +183,10 @@ find_thread() {
 	IFS=$US read -r T_THREAD T_SID T_NAME T_STATE T_ACCOUNT T_CWD T_DRIVER T_RAN <<<"$found"
 }
 
-# The pid of a claude other than T3's own that has the session open. One still at its trust
-# prompt or loading has no readable registry file yet, only its command line; once it has
-# one, that line may be stale (/clear, /resume)
+# The pid of a terminal that has the session open, Claude or Codex, or nothing. Failing is not
+# "nobody": the caller has to stop
 holder() {
-	local pid other
-	# One line a file. jq over the files would stop at one caught half written
-	for pid in $(awk 1 "$REGISTRY"/*.json 2>/dev/null | jq -rR --arg s "$1" 'fromjson?
-		| select(.sessionId == $s and .entrypoint != "t3-code") | .pid'); do
-		kill -0 "$pid" 2>/dev/null && { printf '%s' "$pid"; return 0; }
-	done
-	for pid in $(ps -axo pid=,tty=,command= | awk -v s="$1" '
-		$2 !~ /^[?]+$/ && $3 ~ /(^|\/)claude$/ && $0 ~ ("--resume[ =]" s) { print $1 }'); do
-		other=$(jq -r '.sessionId // empty' "$REGISTRY/$pid.json" 2>/dev/null)
-		[[ -z $other || $other == "$1" ]] && { printf '%s' "$pid"; return 0; }
-	done
-	return 1
+	python3 -B "$FLEET/t3_safety.py" holder "$1"
 }
 
 # Two writers split the transcript for good. The pane is read off the tty: cc-roster --pane
@@ -208,7 +197,9 @@ refuse_held() {
 		[[ ! -e $HOME/.claude/fleet/hold/$T_SID ]] || die "session on hold"
 		[[ ! -e $HOME/.codex/fleet/transfers/$T_SID ]] || die "session has a transfer"
 	fi
-	[[ -n $T_SID ]] && pid=$(holder "$T_SID") || return 0
+	[[ -n $T_SID ]] || return 0
+	pid=$(holder "$T_SID") || die "cannot tell whether a terminal has ${T_NAME:-$T_THREAD} open"
+	[[ -n $pid ]] || return 0
 	pane=$("$HOME/.claude/bin/wzcli" list --format json 2>/dev/null |
 		jq -r --arg t "/dev/$(ps -o tty= -p "$pid" | tr -d ' ')" \
 			'first(.[] | select(.tty_name == $t) | .pane_id) // empty')
@@ -299,11 +290,15 @@ cmd_start() {
 	fi
 	# T3 wants a model with its provider: the one a terminal session would get
 	if [[ -z $model ]]; then
-		model=$(jq -r '.model // empty' "$HOME/.claude/settings.json" 2>/dev/null)
+		local home_of="acct_dir_$account"
+		model=$(jq -r '.model // empty' "${!home_of:-$HOME/.claude}/settings.json" 2>/dev/null)
 		[[ -n $model && $model != default ]] || model=opus
 	fi
 
-	local args=(thread start "$cwd" - --provider "$instance" --model "$model" --json)
+	# [1m] is Claude Code's own spelling, which T3 refuses. It has it as an option of the 4.6
+	# models alone and refuses that option on any other
+	local args=(thread start "$cwd" - --provider "$instance" --model "${model%\[1m\]}" --json)
+	[[ $model == *-4-6'[1m]' ]] && args+=(--option contextWindow=1m)
 	[[ -n $name ]] && args+=(--title "$name")
 	[[ -n $ref ]] && args+=(--worktree "$ref")
 	err=$(mktemp) || exit 1
@@ -528,7 +523,7 @@ cmd_open() {
 	$dry && return 0
 	# So that a send right after this one sees the terminal
 	SECONDS=0
-	until holder "$T_SID" >/dev/null; do
+	until [[ -n $(holder "$T_SID") ]]; do
 		((SECONDS < 10)) || die "pane $pane opened but no Claude is running in it"
 		sleep 0.1
 	done

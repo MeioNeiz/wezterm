@@ -26,13 +26,15 @@ from t3_accounts import (  # noqa: E402
     Accounts, colour as identity_colour, named_colour, pins)
 from t3_setup import ACCESS, COMMANDS, Setup, effort, is_command  # noqa: E402
 from t3_lists import Lists  # noqa: E402
+from t3_read import UNREAD, Reading, letters, row_after  # noqa: E402
 from t3_select import Select  # noqa: E402
-from t3_update import SAID, Update, check  # noqa: E402
+from t3_update import HELD, SAID, Update, check  # noqa: E402
 from t3_vim import editor  # noqa: E402
 from t3_view import (  # noqa: E402
     ANSI, BLUE, BOLD, DIM, FAINT, GREEN, JOIN, SKIP, MAUVE, PEACH, RED, RESET, RULE, Shell, TEAL,
     TEXT, Thread, USER_BG, YELLOW, age, aside, clean, clip, cut, draw, epoch, fit, flow,
-    fold, from_agent, heard_line, message_out, result_tells, shell_state, spell, tabs, trim, width, wrap)
+    fold, from_agent, heard_line, message_out, result_tells, shell_state, spell, tabs, trim, user_block,
+    width, wrap)
 
 # 1002: drags too, for t3_select
 CAPTURE = '\x1b[?1002h\x1b[?1006h'
@@ -57,8 +59,8 @@ HELP = '''**Sending**
   only writes is cut short
 - ctrl-s: put the text aside. Again: bring it back
 - shift-enter, alt-enter or ctrl-j: new line
-- up: earlier messages and cleared text. Down brings the draft back. In an empty box up
-  first takes back the last queued message
+- up: takes back what is queued, all of it, to edit: enter sends it, tab queues it again.
+  With nothing queued, earlier messages and cleared text. Down brings the draft back
 - alt-q: send a queue held by a stop
 
 **Questions and permissions**
@@ -70,7 +72,7 @@ HELP = '''**Sending**
 - any other letter starts a message instead. With one in the box nothing is answered: send
   it, clear it, or ctrl-s to put it aside first
 - tab: to the message box, and back to the question
-- pgup, pgdn: read a long one to its end
+- pgup, pgdn or the wheel: read a long one to its end. A permission can be allowed only then
 
 **Stopping and leaving**
 - esc: stop the running turn (twice while it is asking). Queued messages are held
@@ -80,6 +82,7 @@ HELP = '''**Sending**
 
 **Looking**
 - wheel, pgup, pgdn, home, end: scroll. Shift-drag selects text in WezTerm
+- click in the box: the cursor goes there
 - drag: select and copy. Two clicks take a word, three a line. Any key ends it
 - click a name or an id: copy all of it
 - Alt-C or /copy: freeze the screen, for WezTerm's own selecting. Esc goes live
@@ -91,6 +94,7 @@ HELP = '''**Sending**
 - ctrl-t: review file changes. a: all turns. tab: next file. esc: back
 - ctrl-o: tool output and reasoning in full
 - ctrl-p: threads. ctrl-g: previous. ctrl-x: toggle thread list. ctrl-l: redraw
+- ? in an empty box, or /help: this page
 - /: commands and skills, @: files, as you type. Enter or tab takes the one marked, esc closes
 - @ in an empty box: agents too, for a message to one. @@ types a literal @. ctrl-n: messages
 - ctrl-r: search what was sent here
@@ -114,21 +118,52 @@ def cache_folder(cache=None):
 class Drafts:
     """One file a thread: the unsent text, and what was on its way when the UI ended.
     Locked while open, so a second window on the thread cannot overwrite it"""
+    FREE = 3  # s unlocked before another window takes it: time to start this one again
 
     def __init__(self, base, tid, cache=None, prefix=''):
         root = cache_folder(cache)
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = root/(prefix + hashlib.sha256(f'{base}\0{tid}'.encode()).hexdigest()[:32] + '.json')
-        self.lock = open(self.path.with_suffix('.lock'), 'w')
+        lock = self.path.with_suffix('.lock')
+        self.lock = self.held(lock) or open(lock, 'w')
         self.saved = None
         self.pending = self.writer = None
         self.condition = threading.Condition()
         self.closed = False
+        self.free_since = None
+        self.mine = self.locked()
+
+    @staticmethod
+    def held(path):
+        """The lock this window had when it restarted itself"""
+        try:
+            fd = int(os.environ[HELD])
+            if not os.path.samestat(os.fstat(fd), path.stat()):
+                return None
+        except (KeyError, ValueError, OSError):
+            return None
+        del os.environ[HELD]
+        os.set_inheritable(fd, False)
+        return os.fdopen(fd, 'w')
+
+    def locked(self):
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.mine = True
+            return True
         except OSError:
-            self.mine = False
+            return False
+
+    def take(self):
+        """Whether the window that had it has ended, and it is this one's from now on"""
+        if self.mine or not self.locked():
+            self.free_since = None
+            return False
+        now = time.monotonic()
+        self.free_since = self.free_since or now
+        self.mine = now - self.free_since >= self.FREE
+        if not self.mine:
+            fcntl.flock(self.lock, fcntl.LOCK_UN)
+        return self.mine
 
     def load(self):
         try:
@@ -200,12 +235,7 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 ID = re.compile(rf'(\s*)[\'"`]?\b((?:[\w-]+:)*{UUID}(?::[\w-]+)*)[\'"`]?')
 
 
-def letters(row):
-    """How much text a drawn row holds, whatever its width: no spaces, rules or gutters"""
-    return len(re.sub(r'[\s\u2500-\u257f…]', '', ANSI.sub('', row)))
-
-
-class App(Setup, Select, Lists, Update):
+class App(Setup, Select, Lists, Reading, Update):
     def __init__(self, client, want=None, mail=None):
         self.client, self.want, self.mail = client, want, mail
         self.events = queue.SimpleQueue()
@@ -233,6 +263,7 @@ class App(Setup, Select, Lists, Update):
         self.mouse = True
         self.setup_select()
         self.setup_lists()
+        self.setup_reading()
         self.setup_update()
         self.stash, self.before, self.cleared, self.recalled = '', '', [], None
         self.asked, self.ask_top, self.ask_page = None, 0, 0
@@ -252,6 +283,9 @@ class App(Setup, Select, Lists, Update):
         self.eager = {}  # those meant for the turn that runs: the turn asked to take each
         self.early = None  # an enter given before the thread was here: its text, whether to queue it
         self.recall = self.recalled = self.taken = None
+        self.taking = None  # queued messages on their way back into the box
+        self.ask_again = None  # what to do once T3 is there, as its answer about them was lost
+        self.untaken = []  # those of last time
         self.cache, self.bodies = {}, {}
         self.partial = {}
         self.review = self.review_span = None
@@ -269,6 +303,9 @@ class App(Setup, Select, Lists, Update):
         self.cache_root, self.loading = None, []
         self.follow, self.top = True, (0, 0)
         self.widths, self.kept_place = {}, None  # by thread: the width its `top` is for
+        # The first row drawn when less than a window is left below `top`, and whether it was
+        # scrolling that came there
+        self.page_top, self.scrolled = None, False
         self.screen, self.size = [], (0, 0)
         self.cursor = None
         self.unseen = 0
@@ -332,6 +369,9 @@ class App(Setup, Select, Lists, Update):
         if self.posting or self.recipient:
             self.say('Finish your message or use esc first')
             return
+        if self.taking and not self.ask_again:
+            self.say('Still taking back what was queued', 3)
+            return
         if self.thread:
             self.places[self.thread.id] = (self.top, self.follow, self.unseen)
             self.previous = self.thread.id
@@ -359,18 +399,10 @@ class App(Setup, Select, Lists, Update):
         self.search = self.shut = None
         kept = drafts.load() if kept is None else kept
         self.editor = editor(kept.get('draft', ''), kept.get('at'))
-        r = kept.get('recipient')
-        valid = (isinstance(r, dict) and r.get('on') in ('pane', 't3')
-                 and all(isinstance(r.get(k), str) and r[k]
-                         for k in ('name', 'target', 'mid'))
-                 and re.fullmatch(r'[0-9a-f-]{36}', r['mid'])
-                 and all(isinstance(r.get(k), (str, type(None)))
-                         for k in ('host', 'kind', 'sent', 'first')))
-        self.recipient = dict(r, host=r.get('host')) if valid else None
-        if r is not None and not valid:
-            self.say('Invalid saved recipient. Choose the recipient again before sending.')
+        self.recipient = self.kept_recipient(kept)
         # Whether these arrived is only known once the history is here
-        self.lost = kept.get('sending', [])
+        self.lost, self.taking, self.ask_again = kept.get('sending', []), None, None
+        self.untaken = kept.get('taking') or []
         self.half_answers = kept.get('answers') or []
         self.fill_in(self.half_answers)
         self.cache, self.focus, self.recall, self.stopping, self.cold = {}, None, None, None, None
@@ -379,9 +411,79 @@ class App(Setup, Select, Lists, Update):
         self.cleared = [list(c) for c in kept.get('cleared') or []]
         self.asked, self.ask_top, self.ask_page = None, 0, 0
         self.top, self.follow, self.unseen = self.places.get(tid, ((0, 0), True, 0))
+        self.page_top, self.scrolled = None, False
         self.picker = False
         if not self.drafts.mine:
-            self.say('open in another window too: this one does not keep its draft')
+            self.say('open in another window too: this one keeps no draft until that one closes')
+
+    def kept_recipient(self, kept):
+        r = kept.get('recipient')
+        valid = (isinstance(r, dict) and r.get('on') in ('pane', 't3')
+                 and all(isinstance(r.get(k), str) and r[k]
+                         for k in ('name', 'target', 'mid'))
+                 and re.fullmatch(r'[0-9a-f-]{36}', r['mid'])
+                 and all(isinstance(r.get(k), (str, type(None)))
+                         for k in ('host', 'kind', 'sent', 'first')))
+        if r is not None and not valid:
+            self.say('Invalid saved recipient. Choose the recipient again before sending.')
+        return dict(r, host=r.get('host')) if valid else None
+
+    def take_drafts(self):
+        """The other window on this thread has ended, or its connection has: what it left goes
+        with what was typed here, and nothing of either is lost"""
+        if not self.thread or not self.thread.loaded or self.posting or self.starting or \
+                self.drafts.mine:
+            return
+        # Never from under his fingers: an enter was meant for what was there before
+        if time.monotonic() - self.last_key < QUIET or not self.drafts.take():
+            return
+        kept = self.drafts.load()
+        text, stash = kept.get('draft') or '', kept.get('stash') or ''
+        used = self.editor.text or self.before or self.recipient or self.from_history()
+        self.cleared = [*(list(c) for c in kept.get('cleared') or []), *self.cleared][-20:]
+        if self.stash:
+            self.clear(stash)
+        else:
+            self.stash = stash
+        if used:
+            self.clear(text)
+        else:
+            self.editor = editor(text, kept.get('at'))
+            self.recipient = self.kept_recipient(kept)
+        self.take_answers(kept.get('answers') or [])
+        self.lost += kept.get('sending') or []
+        self.untaken += kept.get('taking') or []
+        self.save()
+        if self.lost or self.untaken:
+            # Only a new snapshot tells settle() whether they arrived
+            self.client.subscribe(self.stream(self.thread), 'orchestration.subscribeThread',
+                                  {'threadId': self.thread.id})
+        self.dirty = True
+        self.say('the other window has closed: ' + (
+            'this one keeps its draft now' if not text.strip() else
+            'up brings back its unsent text' if used else 'its unsent text is in the box'))
+
+    def take_answers(self, saved):
+        """A question opens in every window by itself, so a form here may well be untouched"""
+        forms, half, self.forms, self.half = self.forms, self.half, {}, {}
+        self.fill_in(saved)
+        theirs, words = self.forms, self.half
+        self.forms, self.half = {**theirs, **forms}, {**words, **half}
+        for rid in forms.keys() & theirs.keys():
+            f, old = forms[rid], theirs[rid]
+            typed = [k for k, text in half.items() if k[0] == rid and text.strip()]
+            if not (typed or f['answers'] or f['marked'] or f['sent'] or
+                    any(marked for _, marked in f['places'].values())):
+                self.forms[rid] = old
+                self.half.update({k: text for k, text in words.items() if k[0] == rid})
+                if self.focus is f:
+                    self.enter_focus()
+                continue
+            f['answers'] = {**old['answers'], **f['answers']}
+            f['places'] = {**old['places'], **f['places']}
+            for k in typed:
+                if words.get(k, half[k]) != half[k]:
+                    self.clear(words[k])
 
     @staticmethod
     def stream(thread):
@@ -411,7 +513,8 @@ class App(Setup, Select, Lists, Update):
         elif self.before.strip():
             cleared = [*cleared, [len(self.sent()), self.before]]
         return dict(recipient=self.recipient, draft=text, at=at, sending=self.lost + pending,
-                    stash=self.stash, cleared=cleared, answers=self.unanswered())
+                    stash=self.stash, cleared=cleared, answers=self.unanswered(),
+                    taking=self.untaken + (self.taking or []))
 
     def unanswered(self):
         """What is filled in so far of the questions still open here, as JSON has it"""
@@ -464,7 +567,13 @@ class App(Setup, Select, Lists, Update):
             if not self.thread.has_message(m['mid']):
                 self.put_back(m['text'])
                 self.say('a message from last time was never accepted: it is in the box')
-        self.lost = []
+        steered, runs = self.steered(), self.thread.runs
+        back = [q['text'] for q in self.untaken if q['mid'] not in steered and
+                (runs.get(q['run']) or {}).get('status', 'cancelled') == 'cancelled']
+        if back:
+            self.to_box(back)
+            self.say('what was taken out of the queue last time is in the box')
+        self.lost, self.untaken = [], []
 
     def put_back(self, text):
         if self.from_history():
@@ -485,6 +594,8 @@ class App(Setup, Select, Lists, Update):
                 for m in self.sending:
                     if m['state'] == 'unconfirmed':
                         self.dispatch(m)
+                if self.ask_again:
+                    self.ask_again()
                 if self.starting and self.starting['state'] == 'unsure':
                     self.launch()
         elif name == 'shell':
@@ -762,36 +873,98 @@ class App(Setup, Select, Lists, Update):
     def coming(self):
         """Messages T3 was given and has not made a turn of yet, nor given to one"""
         self.given -= {r.get('userMessageId') for r in self.thread.runs.values()}
-        self.given -= {i.get('messageId') for i in self.thread.turnItems.values()
-                       if 'steer' in (i.get('inputIntent') or '')}
+        self.given -= self.steered()
         return self.given
+
+    def steered(self):
+        """Messages a running turn was given. The turn they had in the queue counts as cancelled"""
+        return {i.get('messageId') for i in self.thread.turnItems.values()
+                if 'steer' in (i.get('inputIntent') or '')}
 
     def stop_what_starts(self):
         run = self.thread.active()
         if run and run.get('userMessageId') in self.stop_next and not self.stopping:
             self.interrupt()
 
-    def take_back(self):
-        """The newest queued message of mine into the box, once T3 has let go of it"""
-        t = self.thread
-        for run in reversed(t.queued()):
-            message = t.messages.get(run['userMessageId'], {})
-            if message and not from_agent(message):
-                break
-        else:
+    def queued_by_me(self, thread=None):
+        """Queued turns with their messages, but no agent's"""
+        t = thread or self.thread
+        rows = [(run, t.messages.get(run['userMessageId']) or {}) for run in t.queued()]
+        return [(run, m) for run, m in rows if m and not from_agent(m)]
+
+    def to_edit(self, thread=None):
+        """Those that fit in a box: what was attached in T3's own app would be lost"""
+        return [(run, m) for run, m in self.queued_by_me(thread) if not m.get('attachments')]
+
+    def take_back(self, rows=None):
+        """As up in Claude Code: all that I queued, a line each, ahead of the draft"""
+        t, tid = self.thread, self.thread.id
+        if self.taking is not None:
+            return True
+        if rows is None and t.active() and any(not m['now'] for m in self.sending):
+            # Jobs run in order: T3 has it by then, and the screen may not know yet
+            def look():
+                now = Thread(tid)
+                now.apply(self.client.projection(tid))
+                return self.to_edit(now)
+            self.do(look, lambda r: self.thread is t and self.take_back(
+                self.to_edit() if isinstance(r, Exception) else r))
+            return True
+        rows = self.to_edit() if rows is None else rows
+        if not rows:
             return False
+        # On disk before T3 lets go of it: settle() finds it there if this window ends now
+        self.taking = [dict(run=run['id'], mid=run['userMessageId'], text=m['text'])
+                       for run, m in rows]
+        self.save()
+
+        # The newest first: a turn that ends meanwhile then starts the oldest, as it would have
+        todo, got, refused = [dict(q, cid=new_id('cc-t3-ui:')) for q in self.taking[::-1]], [], []
+
+        def run():
+            while todo:
+                q = todo[0]
+                try:
+                    self.client.command('queued-run.cancel', q['cid'], threadId=tid, runId=q['run'])
+                    got.insert(0, q['text'])
+                except T3Error as error:
+                    if isinstance(error, Uncertain) or q.get('asked') and isinstance(error, Unsent):
+                        q['asked'] = True
+                        raise
+                    refused.append(error)
+                todo.pop(0)
 
         def done(result):
-            if isinstance(result, Exception):
-                self.say(f'not taken back: {result}')
-            elif self.thread is t:
-                alone = not self.editor.text
-                self.put_back(message['text'])
-                self.taken = self.editor.text if alone else None
-        tid = t.id
-        self.do(lambda: self.client.command('queued-run.cancel', threadId=tid, runId=run['id']),
-                done)
+            if self.thread is not t:
+                return  # its own record has it
+            if todo and todo[0].get('asked'):
+                # T3 may have let go of it. The same command again gets the answer that was lost
+                self.ask_again = ask
+                if self.client.link_up.is_set():
+                    ask()
+                return
+            self.taking = None
+            if refused or isinstance(result, Exception):
+                self.say(f'not taken back: {refused[-1] if refused else result}')
+            if got:
+                self.to_box(got)
+                self.taken = self.editor.text
+
+        def ask():
+            self.ask_again = None
+            self.do(run, done)
+        ask()
         return True
+
+    def to_box(self, texts):
+        """A line each, ahead of the draft, where the cursor keeps its place"""
+        if self.from_history():
+            self.go_back()
+        e, text = self.editor, '\n'.join(texts)
+        if e.text.strip():
+            e.set(f'{text}\n{e.text}', len(text) + 1 + e.at)
+        else:
+            e.set(text)
 
     # questions
 
@@ -1051,7 +1224,7 @@ class App(Setup, Select, Lists, Update):
         h, w = self.size
         self.choice_y = None
         self.frame(h, w)
-        if self.choice_y is not None and self.choice_y < h - 1:
+        if self.choice_y is not None and self.choice_y < h - 1 and self.choice_whole:
             return True
         self.say('This window is too small to show the choice · make it larger to answer')
         return False
@@ -1059,6 +1232,9 @@ class App(Setup, Select, Lists, Update):
     def answer(self, q, value):
         f = self.focus
         if q['id'] is None:
+            if self.unread_choice(q, value):
+                self.say(UNREAD)
+                return
             self.reply(decision=value)
             return
         f['answers'][q['id']] = value
@@ -1501,6 +1677,8 @@ class App(Setup, Select, Lists, Update):
             elif kind == 'key':
                 self.editor.key(value)
             return
+        if self.help_key(kind, value):
+            return
         if self.panel:
             self.panel_key(kind, value)
             return
@@ -1530,20 +1708,18 @@ class App(Setup, Select, Lists, Update):
             else:
                 self.review.key(kind, value)
             return
-        if self.help:
-            self.help = False
-            return
         if (kind, value) == ('key', 'c-l'):
             self.screen = []
             return
         if self.picker:
             self.picker_key(kind, value)
             return
+        if self.ask_page and (kind == 'wheel' or value in ('pgup', 'pgdn')):
+            self.ask_top += min(3, self.ask_page) * value if kind == 'wheel' else \
+                self.ask_page * (1 if value == 'pgdn' else -1)
+            return
         if kind == 'wheel':
             self.scroll(3 * value)
-            return
-        if self.ask_page and value in ('pgup', 'pgdn'):
-            self.ask_top += self.ask_page * (1 if value == 'pgdn' else -1)
             return
         if value in ('pgup', 'pgdn'):
             self.scroll((self.size[0] // 2) * (1 if value == 'pgdn' else -1))
@@ -1580,7 +1756,7 @@ class App(Setup, Select, Lists, Update):
             self.scroll(1 if value == 's-down' else -1)
         elif empty and value in ('home', 'end'):
             self.follow, self.top = value == 'end', (0, 0)
-            self.unseen = 0
+            self.unseen, self.page_top, self.scrolled = 0, None, True
         elif value == 'enter':
             self.submit()
         elif value == 'c-enter':
@@ -1598,10 +1774,6 @@ class App(Setup, Select, Lists, Update):
                 self.toggle_plan()
         elif value == 'esc' and self.from_history():
             self.go_back()
-        elif value == 'esc' and self.from_queue():
-            # Only behind a turn. With none running, esc would start one
-            if self.thread.active():
-                self.put_in(e.text, later=True)
         elif value == 'esc' and self.starting:
             self.abandon()
         elif value == 'esc':
@@ -1617,8 +1789,6 @@ class App(Setup, Select, Lists, Update):
             self.submit(later=True)
         elif value == 'tab':
             self.enter_focus()
-        elif value == '?':
-            self.help = True
         elif value == 'c-o':
             self.expanded = not self.expanded
             self.cache = {}
@@ -1691,7 +1861,14 @@ class App(Setup, Select, Lists, Update):
     def clear(self, text):
         """Up gives it back first"""
         if text.strip():
-            self.cleared = [*self.cleared, [len(self.sent()), text]][-20:]
+            self.cleared = [*self.cleared, [self.given_count(), text]][-20:]
+
+    def given_count(self):
+        return len(self.sent()) + len(self.queued_by_me())
+
+    def cleared_last(self):
+        """Nothing was sent or queued since: up gives it back before anything else"""
+        return bool(self.cleared) and self.cleared[-1][0] >= self.given_count()
 
     def go_back(self):
         self.editor.set(self.before)
@@ -1719,8 +1896,7 @@ class App(Setup, Select, Lists, Update):
         if not recalled:
             if step > 0:
                 return
-            fresh = self.cleared and self.cleared[-1][0] >= len(self.sent())
-            if not e.text and not fresh and self.take_back():
+            if not self.cleared_last() and self.take_back():
                 return
         rows = self.earlier()
         if not recalled:
@@ -1815,6 +1991,7 @@ class App(Setup, Select, Lists, Update):
         if height < 1:
             return []
         self.rewrap(items, limit)
+        scrolled, self.scrolled, self.page_top = self.scrolled, False, None
         if not self.follow:
             i, off = self.locate(items)
             out, start = [], (i, off)
@@ -1825,14 +2002,17 @@ class App(Setup, Select, Lists, Update):
                 i += 1
             if len(out) >= height:
                 return out[:height]
-            self.follow, self.unseen = True, 0
+            # A larger window shows the end too. The place is kept for when it is smaller again
+            self.follow, self.unseen = scrolled, 0
         out, i = [], len(items)
         while i and len(out) < height:
             i -= 1
             out = self.lines(items, i, limit) + out
         off = max(len(out) - height, 0)
-        if items:
+        if items and self.follow:
             self.top = (items[i]['id'], off)
+        elif items:
+            self.page_top = (items[i]['id'], off)
         return out[off:]
 
     def rewrap(self, items, limit):
@@ -1848,17 +2028,13 @@ class App(Setup, Select, Lists, Update):
         kept = self.kept_place
         before = kept[1] if kept and kept[0] == (tid, self.top) else \
             sum(map(letters, self.lines(items, i, old)[:off]))
-        passed, rows = 0, self.lines(items, i, limit)
-        for off, row in enumerate(rows):
-            passed += letters(row)
-            if passed > before:
-                break
-        self.top = items[i]['id'], off
+        self.top = items[i]['id'], row_after(
+            map(letters, self.lines(items, i, limit)), before)
         self.kept_place = (tid, self.top), before
 
     def rows_shown(self, items, height, limit):
         """(item, row in it) of what window() has just drawn"""
-        i, off = self.locate(items)
+        i, off = self.locate(items, self.page_top)
         out = []
         while i < len(items) and len(out) < height:
             count = len(self.lines(items, i, limit))
@@ -1882,14 +2058,24 @@ class App(Setup, Select, Lists, Update):
         else:
             self.scroll(n)
 
-    def locate(self, items):
-        where, off = self.top
+    def locate(self, items, place=None):
+        where, off = place or self.top
         if isinstance(where, int):
             return min(where, max(len(items) - 1, 0)), off
         for i, item in enumerate(items):
             if item['id'] == where:
                 return i, off
+        if where.startswith('queued:'):
+            # Its turn has started, so it has an id of its own now, or it was taken back
+            run = where.removeprefix('queued:')
+            return next(((i, off) for i, item in enumerate(items) if item.get('runId') == run and
+                         item['type'] == 'user_message'), (max(len(items) - 1, 0), 0))
         return 0, 0
+
+    def queued_sender(self, message):
+        # Direct T3 messages can have a sender ID without a [from ...] prefix.
+        row = self.shell.threads.get(message.get('senderThreadId')) or {}
+        return ' '.join(clean(row.get('title')).split())
 
     def chat_items(self):
         """Ctrl-O lets long queued messages scroll without changing delivery."""
@@ -1902,6 +2088,7 @@ class App(Setup, Select, Lists, Update):
             m = t.messages.get(run['userMessageId'], {})
             if from_agent(m):
                 queued.append(dict(m, type='user_message', id='queued:' + run['id'],
+                                   queueSender=self.queued_sender(m),
                                    queueLabel='held' if run.get('queueHeld') else 'queued'))
         return items + queued if queued else items
 
@@ -1911,6 +2098,7 @@ class App(Setup, Select, Lists, Update):
         items, limit = self.chat_items(), self.size[1] - self.inset
         if not items:
             return
+        self.top, self.page_top, self.scrolled = self.page_top or self.top, None, True
         self.rewrap(items, limit)
         i, off = self.locate(items)
         off += n
@@ -2116,8 +2304,10 @@ class App(Setup, Select, Lists, Update):
         form = f or self.forms.get(request['id']) or {'index': 0, 'marked': set(), 'answers': {}}
         index, permission = form['index'], questions[0]['id'] is None
         q = questions[index] if index < len(questions) else None
-        if self.asked != (request['id'], index):
-            self.asked, self.ask_top = (request['id'], index), 0
+        # Its text can still grow, when T3 has the whole command
+        which = request['id'], q['question'] if q else None
+        if self.asked != (which, index):
+            self.asked, self.ask_top, self.ask_place = (which, index), 0, None
         head = [self.question_head(request, questions, form, w) + aside(extra)]
         if room < 9 and len(questions) == 1:
             head = []
@@ -2127,7 +2317,8 @@ class App(Setup, Select, Lists, Update):
                      for row in words]
         else:
             words = self.answers_given(questions, form, w)
-        out, chosen, typing = self.question_choices(request, q, f, form, w, room - len(words) - 6)
+        out, chosen, typing, size = self.question_choices(
+            request, q, f, form, w, room - len(words) - 6)
         hint = '' if f else 'Send or clear your message to answer · ctrl-s puts it aside' \
             if self.editor.text else 'tab to answer' if not self.may_attend() \
             else 'You can answer in a moment'
@@ -2146,18 +2337,13 @@ class App(Setup, Select, Lists, Update):
         # What is being asked can be read to its end, however long it is
         space = max(room - len(out) - len(head) - len(tail),
                     min(len(words), max(2, room // 2 - len(head))))
-        if len(words) > space:
-            page = max(space - 1, 1)
-            self.ask_page = page
-            self.ask_top = max(0, min(self.ask_top, len(words) - page))
-            at = f'lines {self.ask_top + 1} to {self.ask_top + page} of {len(words)}'
-            words = words[self.ask_top:self.ask_top + page]
-            if space > 1:
-                words.append(f'{SKIP}  {YELLOW}{fit(at + " · pgup pgdn", w - 2)}{RESET}')
+        words = self.part_of(words, space, w, which, permission)
         words = [*head, *words]
         out += tail
         space = max(room - len(words), 1)
-        start = max(0, min(chosen - space // 2, len(out) - space))
+        start = max(0, min(chosen - min(space // 2, max(space - size, 0)), len(out) - space))
+        # Of a permission it says what is allowed, so never only its first lines
+        self.choice_whole = not permission or chosen + size <= start + space
         self.choice_row = len(words) + chosen - start
         if typing is not None:
             self.typing = len(words) + chosen - start, typing
@@ -2197,7 +2383,8 @@ class App(Setup, Select, Lists, Update):
         return out
 
     def question_choices(self, request, q, f, form, w, room):
-        """(rows, the row of the choice in front, the column of the cursor in words)"""
+        """(rows, the row of the choice in front, the column of the cursor in words, how many
+        rows that choice has)"""
         multi = bool(q and q.get('multiSelect'))
         options = [(o['label'], o.get('description') or '') for o in q['options']] if q else \
             [('Submit answers', ''), ('Stop the turn', '')]
@@ -2207,7 +2394,7 @@ class App(Setup, Select, Lists, Update):
         at = f['at'] if f else None
         # A line each for what the choices mean, if they all fit
         under = sum(1 + bool(about) for _, about in options) + 3 <= room
-        out, chosen, typing = [], 0, None
+        out, chosen, typing, size = [], 0, None, 1
 
         def write(number):
             """The words being typed, after this"""
@@ -2254,6 +2441,8 @@ class App(Setup, Select, Lists, Update):
             if about:
                 out += [aside(f'    {pad}') + FAINT + row + RESET
                         for row in wrap(about, max(w - 5 - len(pad), 4))]
+            if here:
+                size = len(out) - chosen
         if q and self.custom(q) is not None:
             i, here = len(options), at == len(options)
             mark = ('[✓] ' if half.strip() else '[ ] ') if multi else ''
@@ -2276,7 +2465,7 @@ class App(Setup, Select, Lists, Update):
                 chosen = len(out)
             word = 'Next' if len(self.ask()[2]) > 1 else 'Submit'
             out.append(f'  {BLUE + "❯" if here else " "} {BLUE if here else TEXT}   {word}{RESET}')
-        return out, chosen, typing
+        return out, chosen, typing, size
 
     def question_hint(self):
         f, ask = self.focus, self.ask()
@@ -2286,30 +2475,45 @@ class App(Setup, Select, Lists, Update):
         multi = q and q.get('multiSelect')
         does = 'enter to submit' if f['typing'] and not multi else 'type, then enter' if \
             f['typing'] else 'space to mark' if multi and f['at'] < len(q['options']) \
+            else 'pgdn to read on, then enter' if f['at'] < len(q['options'] if q else ()) and \
+            self.unread_choice(q, q['options'][f['at']].get('value'), self.once_shown()) \
             else 'enter to select'
         return ' · '.join(['↑↓ to move', *(['←→ to switch'] if len(ask[2]) > 1 else []), does,
                            'esc back' if self.editor.text else 'esc to stop',
                            'tab to say why' if self.on_told(q) and not f['typing'] else
                            'tab for the message box'])
 
+    def waiting_rows(self, w):
+        """What no turn has read yet: as a sent message, in grey, and a line that says why"""
+        t, blocks = self.thread, []
+
+        def note(text, colour=FAINT):
+            return f'{colour}{fit("  ⎿  " + text, w)}{RESET}'
+        for run in t.queued():
+            m = t.messages.get(run['userMessageId']) or {}
+            word = 'held' if run.get('queueHeld') else 'queued'
+            blocks.append([heard_line(m, word, w, self.hue, self.queued_sender(m))]
+                          if from_agent(m) else user_block(m.get('text'), w, DIM, DIM))
+        for m in self.sending:
+            blocks.append(user_block(m['text'], w, DIM, DIM) + [
+                note('Not confirmed by T3 yet', YELLOW)] * (m['state'] == 'unconfirmed'))
+        rows, most = [row for block in blocks for row in block], max(self.size[0] // 4, 4)
+        if len(rows) > most:
+            rows[most - 1:] = [f'  {FAINT}… {len(rows) - most + 1} more lines{RESET}']
+        mine = [m.get('text') or '' for run, m in self.queued_by_me()
+                if run['userMessageId'] not in self.eager]
+        if any(r.get('queueHeld') for r in t.queued()):
+            rows.append(note('Queue held · alt-q or a new message sends it', PEACH))
+        elif mine and self.reads_now() and not all(map(is_command, mine)):
+            rows.append(note('Queued · ctrl-enter to send now'))
+        elif mine:
+            rows.append(note('Queued' + ' · sent after this turn' * bool(t.active())))
+        return rows
+
     def below(self, w):
         """Queued and unsent messages, then what is going on"""
-        t, out = self.thread, []
-        for run in t.queued():
-            m = t.messages.get(run['userMessageId'], {})
-            word = 'held' if run.get('queueHeld') else 'queued'
-            if from_agent(m):
-                out.append(heard_line(m, word, w, self.hue))
-                continue
-            words = flow(clean(m.get('text'), raw=True))
-            out.append(f'{FAINT}{word:>6} {RESET}{DIM}{trim(words, w - 8)}{RESET}')
-        for m in self.sending:
-            words = flow(clean(m['text'], raw=True))
-            out.append(f'{YELLOW}{"sending" if m["state"] == "sending" else "unsure "}{RESET} '
-                       f'{DIM}{trim(words, w - 9)}{RESET}')
-        if len(out) > 4:
-            out = out[:3] + [f'{FAINT}       and {len(out) - 3} more{RESET}']
-        run = t.active()
+        t = self.thread
+        out, run = self.waiting_rows(w), t.active()
         out += self.background_rows(w)
         later = self.later_words()
         if later:
@@ -2320,9 +2524,6 @@ class App(Setup, Select, Lists, Update):
             word = 'Stopping' if self.stopping else 'Waiting for you' if t.pending() else 'Working'
             hint = '' if self.stopping else ' · esc to stop'
             out.append(f'{YELLOW}{spin}{RESET} {DIM}{word} {for_}{FAINT}{hint}{RESET}')
-        elif any(r.get('queueHeld') for r in t.queued()):
-            out.append(f'{PEACH}■{RESET} {DIM}'
-                       f'{fit("Queue held · alt-q or a new message sends it", w - 2)}{RESET}')
         elif not out:
             last = max((cp for cp in t.checkpoints.values()
                         if cp.get('status') == 'ready' and cp.get('appRunOrdinal')),
@@ -2357,6 +2558,8 @@ class App(Setup, Select, Lists, Update):
 
     def composer(self, h, w):
         return self.box(self.editor, h, w, FAINT if self.focus else self.accent(),
+                        'Press up to edit queued messages'
+                        if self.to_edit() and not self.cleared_last() else
                         'Message' if not self.thread.active() else 'Message, read in this turn'
                         if self.reads_now() else 'Message, queued after this turn')
 
@@ -2364,7 +2567,8 @@ class App(Setup, Select, Lists, Update):
         rows = editor.layout(w - 4)
         at = editor.row(rows)
         most = max(min(len(rows), h // 3), 1)
-        start = max(0, min(at - most + 1, len(rows) - most)) if at >= most else 0
+        # It moves no more than the cursor needs, or a click would pull its line away
+        start = editor.top = max(0, min(max(editor.top, at - most + 1), at, len(rows) - most))
         box = []
         for i, (a, b) in enumerate(rows[start:start + most]):
             lead = f'{colour}❯{RESET} ' if i + start == 0 else '  '
@@ -2373,15 +2577,14 @@ class App(Setup, Select, Lists, Update):
         if not editor.text:
             box[0] += FAINT + fit(hint, w - 3) + RESET
         x = 2 + width(drawn(editor.text[rows[at][0]:editor.at]))
+        self.boxed = box, editor, rows, start
         return box, (at - start, x)
 
     def conversation(self, h, w):
         self.cursor = self.typing = None
         self.listing = False
         if self.help:
-            from t3_view import markdown
-            return ([f' {BOLD}cc-t3-ui{RESET}', ''] + [' ' + r for r in markdown(HELP, w - 2)]
-                    )[:h - 1] + [f' {FAINT}any key{RESET}']
+            return self.help_frame(h, w, HELP)
         if self.picker:
             return self.picker_frame(h, w)
         t = self.thread
@@ -2390,6 +2593,7 @@ class App(Setup, Select, Lists, Update):
             rows = self.panel_offers(self.panel_rows(w, h), w, h, len(box))
             rows = [''] * max(0, h - 3 - len(box) - len(rows)) + rows
             self.cursor = len(rows) + 1 + cursor[0], cursor[1]
+            self.box_y = len(rows) + 1
             line = f'{RULE}{"─" * w}{RESET}'
             return [*rows, line, *box, line, self.footer(w)]
         if not t:
@@ -2400,7 +2604,8 @@ class App(Setup, Select, Lists, Update):
         covers = self.covers()
         if covers:
             box = []
-        panel = self.question(w, max(h - (5 if covers else 7) - len(box) - len(low), 4))
+        question = panel = self.question(
+            w, max(h - (5 if covers else 7) - len(box) - len(low), 4))
         if self.addressing is not None:
             panel, low = self.addresses(w, h), []
             box = [f' {MAUVE}@{RESET} ' + flat(self.addressing.text)]
@@ -2423,6 +2628,8 @@ class App(Setup, Select, Lists, Update):
             history = h - frame - len(box) - len(panel) - len(low)
         if history < 1:
             panel, history = panel[:1], max(h - frame - len(box) - len(panel[:1]) - len(low), 0)
+        if panel is not question:
+            self.part, self.ask_page = None, 0
         # What is still open is in the panel below, once
         asked = {r['id'] for r, _ in t.pending()}
         items = self.chat_items()
@@ -2446,7 +2653,7 @@ class App(Setup, Select, Lists, Update):
             word = 'Type the first message' if self.starting else 'No messages yet'
             shown = [f' {FAINT}{word}{RESET}']
         shown = shown + [''] * (history - len(shown))
-        if not self.follow and t.loaded:
+        if not self.follow and not self.page_top and t.loaded:
             word = f' {self.unseen} new below, end to follow ' if self.unseen else \
                 ' scrolled back, end to follow '
             rule = f'{RULE}──{RESET}{YELLOW if self.unseen else FAINT}{word}{RESET}{RULE}'
@@ -2469,6 +2676,9 @@ class App(Setup, Select, Lists, Update):
         elif not self.focus:
             self.cursor = (2 + len(shown) + len(panel) + len(low) + cursor[0],
                            cursor[1])
+        self.box_y = 2 + len(shown) + len(panel) + len(low)
+        if not self.boxed or box is not self.boxed[0]:
+            self.boxed = None
         return out
 
     def footer(self, w):
@@ -2532,8 +2742,8 @@ class App(Setup, Select, Lists, Update):
         if self.from_history():
             return f' {DIM}{fit("earlier message · esc or down goes back", w - 2)}{RESET}'
         if self.from_queue():
-            text = 'taken out of the queue · ' + ('esc puts it back' if t.active() else
-                                                  'enter sends it')
+            text = 'taken out of the queue · enter sends it' + \
+                ' · tab queues it again' * bool(self.reads_now() and t.active())
             return f' {DIM}{fit(text, w - 2)}{RESET}'
         if self.stash:
             text = 'text put aside · ctrl-s ' + ('swaps it in' if self.editor.text else
@@ -2541,7 +2751,7 @@ class App(Setup, Select, Lists, Update):
             return f' {DIM}{fit(text, w - 2)}{RESET}'
         hints = ['enter sends · tab queues · ctrl-enter cuts in' if self.reads_now() else
                  'enter queues' if t.active() else 'enter sends',
-                 'ctrl-p threads', '@ message · /id · /help']
+                 'ctrl-p threads', '@ message · /id · ? shortcuts']
         return f' {DIM}{fit(" · ".join(hints), w - 2)}{RESET}'
 
     def thread_row(self, t, size, selected, detailed=False):
@@ -2585,7 +2795,8 @@ class App(Setup, Select, Lists, Update):
         return lines
 
     def frame(self, h, w):
-        self.links, self.body = [], None
+        self.links, self.body, self.part = [], None, None
+        self.boxed, self.box_y = None, None
         self.inset = 0
         if self.identity is not None and self.frozen is None:
             self.cursor = None
@@ -2700,6 +2911,7 @@ class App(Setup, Select, Lists, Update):
         self.hits = {}
         lines = [self.linked(y, row) for y, row in enumerate(self.highlight(rows))]
         self.write(lines)
+        self.was_drawn()
 
     def write(self, lines):
         h, w = self.size
@@ -2757,6 +2969,7 @@ class App(Setup, Select, Lists, Update):
                 self.paint()
                 painted = now
             if now - saved > 0.5:
+                self.take_drafts()
                 self.save(background=True)
                 self.save_words(background=True)
                 if self.thread:

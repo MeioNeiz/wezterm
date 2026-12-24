@@ -3,11 +3,16 @@ import json
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'fleet'))
+import t3_handover  # noqa: E402
 SERVER = Path('/usr/bin/wezterm-mux-server')
 
 # cli list reports the active pane *within each tab*. Ask the mux itself
@@ -184,6 +189,124 @@ fi"""))
             self.assertIn(f'notify --quiet --pane {pane} ', line)
             self.assertIn(name, line)
             self.assertNotIn('private brief', line)
+
+    def panes(self):
+        return {p['pane_id']: p for p in json.loads(self.cli('list', '--format', 'json'))}
+
+    def front(self):
+        """The pane the user is in, per workspace"""
+        time.sleep(.1)
+        return dict(x.split() for x in (self.home/'focus').read_text().splitlines()[-12:]
+                    if not x.startswith('__cc'))
+
+    def sleeper(self, *args):
+        return int(self.cli(*args, '--', '/bin/sleep', '60'))
+
+    def into_t3(self, source, lead=False, provider='claude', fail=False, **asked):
+        """Handover's own command, with a native agent for the T3 thread"""
+        o = dict(dict.fromkeys(('where', 'anchor', 'ws', 'provider', 'account', 'model', 'effort'), ''),
+                 **asked)
+        src = SimpleNamespace(pane=str(source), cwd=str(self.home), access='full-access',
+                              provider=provider, thread=None)
+        cmd = t3_handover.command(o, src, 'next', lead, '12345678-1234-1234-1234-123456789abc')
+        cmd = [ROOT/'bin/cc-spawn', *('--native' if x == '--t3' else x for x in cmd[1:])]
+        p = subprocess.run([*cmd, '--', 'private brief'], env=self.env, cwd=self.home,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode != 0, fail, p.stderr)
+        return None if fail else int(p.stdout.split('\t')[0])
+
+    def placed(self, *args, **asked):
+        new = self.into_t3(*args, **asked)
+        return self.panes()[new]
+
+    def test_handover_stands_in_its_sources_place(self):
+        # A tab on either side, the user in the last
+        source = self.sleeper('spawn', '--pane-id', '0')
+        user = self.sleeper('spawn', '--pane-id', '0')
+        order = [p['tab_id'] for p in self.panes().values()]
+        for where in ('--tab', '', '--right'):
+            tab = self.panes()[source]['tab_id']
+            new = self.into_t3(source, where=where)
+            self.assertEqual(self.front()['default'], str(user))
+            now = self.panes()
+            self.assertEqual((now[new]['tab_id'], now[source]['is_active']), (tab, True))
+            self.cli('kill-pane', '--pane-id', str(source))
+            now = self.panes()
+            self.assertEqual((now[new]['size']['cols'], now[new]['is_active']), (80, True))
+            self.assertEqual([p['tab_id'] for p in now.values()], order)
+            self.assertEqual(self.front()['default'], str(user))
+            source = new
+
+    def test_handover_between_neighbours(self):
+        a = 0
+        b = self.sleeper('split-pane', '--pane-id', str(a), '--right')
+        c = self.sleeper('split-pane', '--pane-id', str(b), '--right')
+        for at, zoomed in ((0, False), (1, False), (2, False), (2, True)):
+            user = (a, b, c)[at]
+            self.cli('activate-pane', '--pane-id', str(user))
+            if zoomed:
+                self.cli('zoom-pane', '--pane-id', str(user), '--zoom')
+            start = (self.home/'focus').stat().st_size
+            new = self.into_t3(b, where='--tab')
+            now = self.panes()
+            self.assertEqual({p['tab_id'] for p in now.values()}, {now[a]['tab_id']})
+            self.assertEqual(sorted(now, key=lambda p: now[p]['left_col']), [a, b, new, c])
+            self.assertEqual(([p for p in now if now[p]['is_active']], now[user]['is_zoomed']),
+                             ([user], zoomed))
+            self.assertEqual(self.front()['default'], str(user))
+            seen = (self.home/'focus').read_text()[start:].splitlines()
+            print('away for', sum(x == f'default {new}' for x in seen), 'samples of 10ms')
+            with patch.object(t3_handover, 'run', lambda _, *args: self.cli(*args)):
+                t3_handover.make_way(str(b), str(new))
+            self.cli('kill-pane', '--pane-id', str(b))
+            self.assertEqual(self.front()['default'], str(new if user == b else user))
+            b = new
+
+    def test_handover_from_another_workspace(self):
+        far = self.sleeper('spawn', '--new-window', '--workspace', 'other')
+        self.sleeper('spawn', '--pane-id', str(far))
+        before = self.front()
+        new = self.into_t3(far, where='--tab')
+        now = self.panes()
+        self.assertEqual((now[new]['tab_id'], now[new]['workspace']), (now[far]['tab_id'], 'other'))
+        self.assertEqual(self.front(), before)
+
+    def test_handover_placed_as_asked(self):
+        other = self.sleeper('spawn', '--pane-id', '0')
+        self.sleeper('spawn', '--new-window', '--workspace', 'far')
+        tabs = {p['tab_id'] for p in self.panes().values()}
+        at = self.placed(0, where='--new-tab')
+        self.assertNotIn(at['tab_id'], tabs)
+        at = self.placed(0, where='--window')
+        self.assertEqual((at['workspace'], at['tab_id'] in tabs), ('default', False))
+        at = self.placed(0, where='--window', ws='far')
+        self.assertEqual((at['workspace'], at['tab_id'] in tabs), ('far', False))
+        at = self.placed(0, where='--bottom', anchor=str(other))
+        self.assertEqual(at['tab_id'], self.panes()[other]['tab_id'])
+        # A source that stays, in a tab too narrow for two
+        for asked in (dict(lead=True), dict(provider='codex')):
+            at = self.placed(0, where='--tab', **asked)
+            self.assertNotIn(at['tab_id'], tabs)
+        # Its pane is gone, or was never there
+        self.cli('spawn', '--new-window', '--workspace', self.home.name, '--', '/bin/sleep', '60')
+        at = self.placed('-', where='--tab')
+        self.assertEqual(at['workspace'], self.home.name)
+
+    def test_handover_that_fails_leaves_the_tab(self):
+        b = self.sleeper('split-pane', '--pane-id', '0', '--right')
+        self.cli('activate-pane', '--pane-id', '0')
+
+        def tab():
+            return [(p['pane_id'], p['left_col'], p['size']['cols'], p['is_active'])
+                    for p in self.panes().values()]
+        before = tab()
+        # The pane opens and its start never comes through
+        self.stub('timeout', '[[ ${!#} == */sending ]] && exit 1; exec /usr/bin/timeout "$@"')
+        self.into_t3(b, where='--tab', fail=True)
+        self.until(lambda: tab() == before)
+        self.assertFalse(list(self.home.glob('started-*')))
+        self.into_t3(999, where='--tab', fail=True)
+        self.assertEqual(tab(), before)
 
     def test_resume_title(self):
         sid = '12345678-1234-1234-1234-123456789abc'

@@ -28,8 +28,10 @@ from t3_view import Shell, Thread, clean, fold, shell_state  # noqa: E402
 ID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 LIMIT = 100_000
 NAME = 300
-# arrived and blocked are only between machines: on that disk, and T3 there was not given it
-EVENTS = ('arrived', 'accepted', 'read', 'refused', 'blocked')
+# arrived and blocked are only between machines: on that disk, and T3 there was not given it.
+# moved: a copy of it is with whoever took over from the recipient
+EVENTS = ('arrived', 'accepted', 'read', 'refused', 'blocked', 'moved')
+DONE = {'accepted', 'read', 'refused', 'moved'}
 HOST = re.compile(r'[a-z0-9][a-z0-9_-]{0,40}')
 KINDS = ('claude', 'codex', 't3', 'user')
 # A UI asks every few seconds, and a written message never changes
@@ -374,7 +376,7 @@ def deliver(message, allow_cold=False, link=None, late=None):
     to, had = message['to'], receipts(message['id'])
     if to['kind'] != 't3' or to['host'] != host():
         raise MailError('only a T3 thread on this machine is delivered to')
-    if 'accepted' in had or 'refused' in had:
+    if {'accepted', 'refused', 'moved'} & set(had):
         return had
     with (root()/'deliver.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -431,6 +433,9 @@ def send(sender, target, text, reply_to=None, mid=None, allow_cold=False, link=N
         raise MailError(f"no relay to {to['host']} has run yet: nothing was left")
     if not far and (to['kind'], to['id']) == (sender['kind'], sender['id']):
         raise MailError('that is the sender itself')
+    new = None if far else heir(to)
+    if new and (new['kind'], new['id']) == (sender['kind'], sender['id']):
+        raise MailError(f"{to['name']} handed its work over to you")
     if to['kind'] == sender['kind'] == 't3' and not link and not far:
         raise MailError('between T3 threads use t3_thread_send, it is T3 at both ends')
     if sender['name'] == 't3':
@@ -447,8 +452,41 @@ def send(sender, target, text, reply_to=None, mid=None, allow_cold=False, link=N
     return hand_over(put(message), allow_cold, link)
 
 
+def heir(who):
+    """Who has the work of a session or thread that handed it over, None while it has its own.
+    Its source can stay open for good, frozen, and would never read a thing"""
+    at = who
+    for _ in range(8):
+        for path in (Path.home()/'.codex/fleet/transfers').glob('*'):
+            if path.name != at['id'] and at['kind'] != 't3':
+                continue
+            try:
+                e = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if e.get('state') == 'accepted' and (
+                    path.name == at['id'] or (e.get('threads') or {}).get(path.name) == at['id']):
+                break
+        else:
+            break
+        name = e.get('newname') or not e.get('stays') and (e.get('names') or {}).get(path.name)
+        if not name:
+            row = roster(e['receiver'])
+            name = row[1] if row else e['receiver'][:8]
+        at = {'kind': 't3' if e.get('thread') else e['provider'],
+              'id': e.get('thread') or e['receiver'], 'name': name, 'host': host()}
+    return None if at is who else at
+
+
 def hand_over(message, allow_cold, link):
     more = {}
+    new = heir(message['to']) if message['to']['host'] == host() else None
+    if new:
+        follow(message['to']['id'], new, link)
+        copy = by_id(successor_id(message, new))
+        if copy and state(copy).startswith('waiting'):
+            more = {'waiting': f"{new['name']} has the work now, and {state(copy)}"}
+        return dict(message, state=state(message), **more)
     if message['to']['kind'] == 't3' and message['to']['host'] == host():
         try:
             deliver(message, allow_cold, link)
@@ -458,7 +496,26 @@ def hand_over(message, allow_cold, link):
 
 
 def unread(who):
-    return [m for m in messages(box(who)) if 'read' not in receipts(m['id'])]
+    return [m for m in messages(box(who)) if not {'read', 'moved'} & set(receipts(m['id']))]
+
+
+def successor_id(message, new):
+    return str(uuid.uuid5(uuid.UUID(message['id']), new['id']))
+
+
+def follow(old, new, link=None):
+    """What `old`, a session or thread that handed its work over, never got goes to `new`. The
+    same again changes nothing: a copy's id comes from both. How many went"""
+    left = [m for kind in ('claude', 'codex', 't3')
+            for m in messages(box({'kind': kind, 'id': old, 'host': host()}))
+            if not DONE & set(receipts(m['id']))]
+    for m in sorted(left, key=lambda m: m['at']):
+        mid = successor_id(m, new)
+        # Its name can have changed since a try that was killed
+        copy = by_id(mid) or put(dict(m, id=mid, to=new))
+        hand_over(copy, False, link)
+        receipt(m, 'moved', by=new['id'], reason=new['name'])
+    return len(left)
 
 
 def recipients(shell=None, but=None):
@@ -520,6 +577,8 @@ def state(message):
         return 'read'
     why = {e: f": {had[e]['reason']}" if had[e].get('reason') else ''
            for e in ('refused', 'blocked') if e in had}
+    if 'moved' in had:
+        return f"handed on to {had['moved'].get('reason') or 'its successor'}"
     if 'refused' in had:
         return f"refused by {to['host']}{why['refused']}" if far else 'refused'
     if far and 'arrived' not in had:
@@ -576,6 +635,10 @@ def main():
     s.add_argument('message')
     s = sub.add_parser('flush', help='try T3 again with what it has not been given')
     s.add_argument('--force', action='store_true')
+    s = sub.add_parser('follow', help='what a session never read goes to its successor; the '
+                       'handovers run it')
+    s.add_argument('old')
+    s.add_argument('new')
     s = sub.add_parser('relay', help='carry mail to and from another machine, while it runs')
     s.add_argument('host')
     s.add_argument('command', nargs='*', help='after --, what reaches its cc-mail relay; '
@@ -627,6 +690,9 @@ def act(a):
             return 130
         except mail_relay.mail.MailError as error:
             raise MailError(str(error)) from None
+    if a.verb == 'follow':
+        if n := follow(a.old, address(a.new)):
+            print(f'{n} unread message{"s" * (n > 1)} came with the work: cc-mail read --all')
     if a.verb == 'peers':
         kept = [m['to']['host'] for m in messages() if state(m) == f"waiting for {m['to']['host']}"]
         for p in peers():
@@ -661,7 +727,7 @@ def act(a):
         rc = 0
         for m in messages():
             if m['to']['kind'] == 't3' and m['to']['host'] == host() \
-                    and not {'accepted', 'refused'} & set(receipts(m['id'])):
+                    and not DONE & set(receipts(m['id'])):
                 try:
                     deliver(m, a.force)
                     print(f"{m['id']}\t{state(m)}")

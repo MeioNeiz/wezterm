@@ -17,6 +17,8 @@ import tempfile
 import termios
 import time
 import unittest
+from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -35,6 +37,22 @@ def codex_binary():
     return found[-1] if found else None
 
 
+# The spawn and handover watchers deliberately double-fork and change sessions.
+# PID 1 reaps them and exits with the test. Linux then removes every remaining
+# process in this PID namespace, including detached watchers and fake_openai.
+# Keep the test itself out of PID 1 so normal signal handling still works.
+INIT = """import os, sys
+test = os.fork()
+if not test:
+    os.execv(sys.executable, [sys.executable, '-B', *sys.argv[1:]])
+while True:
+    pid, status = os.wait()
+    if pid == test:
+        code = os.waitstatus_to_exitcode(status)
+        sys.exit(code if code >= 0 else 128 - code)
+"""
+
+
 def enter():
     if os.getenv(INSIDE):
         return
@@ -43,26 +61,39 @@ def enter():
         sys.exit('skipped: needs Linux, t3 and unshare')
     # The launcher may read ~/.t3 to find the version: take the binary itself
     versions = sorted((Path.home()/'.t3/runtime/versions').glob('*/t3'))
-    os.execvpe('unshare', ['unshare', '-rn', 'sh', '-c', 'ip link set lo up; exec "$@"', 'sh',
-                           sys.executable, '-B', *sys.argv],
+    # --kill-child also tears down PID 1 if timeout kills unshare itself.
+    args = ['unshare', '-rn', '--pid', '--mount-proc', '--kill-child',
+            'sh', '-c', 'ip link set lo up && exec "$@"', 'sh',
+            sys.executable, '-B', '-c', INIT, *sys.argv]
+    os.execvpe('unshare', args,
                {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C.UTF-8', INSIDE: '1',
                 'T3_TEST_CODEX': str(codex_binary() or ''),
+                'T3_TEST_SQLITE': shutil.which('sqlite3') or '',
                 'T3_TEST_BINARY': str(versions[-1] if versions else Path(t3).resolve())})
 
 
 LIBC = ctypes.CDLL(None)
 
 
-def with_the_test():
+def with_the_test(parent, sig):
     """A test cut short, by a timeout say, never gets to close(), and T3 holds 300 MB"""
-    LIBC.prctl(1, signal.SIGTERM, 0, 0, 0)
+    # PR_SET_PDEATHSIG is not retroactive. Refuse to exec if already orphaned.
+    if LIBC.prctl(1, sig, 0, 0, 0) or os.getppid() != parent:
+        raise OSError('cannot tie child to test process')
 
 
 class Server:
     codex = False
 
     def __init__(self):
+        # unittest cannot register close until construction has succeeded.
+        with ExitStack() as cleanup:
+            self.setup(cleanup)
+            self.cleanup = cleanup.pop_all()
+
+    def setup(self, cleanup):
         self.tmp = tempfile.TemporaryDirectory()
+        cleanup.callback(self.tmp.cleanup)
         self.root = r = Path(self.tmp.name)
         self.home, self.base, self.repo, self.bin = (r/n for n in ('home', 't3', 'repo', 'bin'))
         for d in (self.home, self.base, self.repo, self.bin, self.home/'.claude/sessions'):
@@ -79,9 +110,13 @@ class Server:
         self.process = self.model = None
         if self.codex:
             self.with_codex()
+            cleanup.callback(self.model.wait)
+            cleanup.callback(self.model.kill)
+        cleanup.callback(self.down)
         self.up()
         subprocess.run(['t3', 'project', 'add', self.repo], check=True, stdout=subprocess.DEVNULL)
         self.client = Client(self.base, on_event=self.event)
+        cleanup.callback(self.client.close)
         self.shell = {}
         self.threads = {}
         self.client.start()
@@ -100,7 +135,8 @@ class Server:
             json.dumps({'auth_mode': 'apikey', 'OPENAI_API_KEY': 'sk-fake'}))
         self.model = subprocess.Popen(
             [sys.executable, '-B', REPO/'tests/fixtures/fake_openai.py', str(PORT - 1)],
-            start_new_session=True)
+            start_new_session=True,
+            preexec_fn=partial(with_the_test, os.getpid(), signal.SIGKILL))
 
     def codex_model(self):
         def ready():
@@ -112,12 +148,11 @@ class Server:
         return self.offer
 
     def up(self):
-        self.log = (self.root/'server.log').open('ab')
-        self.process = subprocess.Popen(
-            ['t3', 'serve', '--host', '127.0.0.1', '--port', str(PORT), '--no-browser'],
-            stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, start_new_session=True,
-            preexec_fn=with_the_test)
-        self.log.close()
+        with (self.root/'server.log').open('ab') as log:
+            self.process = subprocess.Popen(
+                ['t3', 'serve', '--host', '127.0.0.1', '--port', str(PORT), '--no-browser'],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                preexec_fn=partial(with_the_test, os.getpid(), signal.SIGTERM))
         record = self.base/'userdata/server-runtime.json'
 
         def ready():
@@ -128,7 +163,7 @@ class Server:
         assert wait_until(ready, 30), (self.root/'server.log').read_text()[-2000:]
 
     def down(self):
-        if self.process.poll() is not None:
+        if self.process is None or self.process.poll() is not None:
             return
         os.killpg(self.process.pid, signal.SIGTERM)
         try:
@@ -138,12 +173,7 @@ class Server:
             self.process.wait()
 
     def close(self):
-        self.client.close()
-        self.down()
-        if self.model:
-            self.model.kill()
-            self.model.wait()
-        self.tmp.cleanup()
+        self.cleanup.close()
 
     def event(self, name, value):
         if name == 'shell' and value['kind'] == 'snapshot' and not self.shell:

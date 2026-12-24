@@ -32,6 +32,10 @@ USER_BG = rgb(0x313244, 48)
 # carries on the one above after what stood between them, and the source of the next cell
 ASIDE, ENDASIDE, SKIP = '\x1b[9003m', '\x1b[9004m', '\x1b[9007m'
 JOIN, SOURCE = '\x1b[9005;%dm', '\x1b[9006;%dm'
+# In a row of a table: 3k+1 is what stands before column k, 3k+2 its text, 3k+3 what closes
+# the last one. The rows of a wrapped cell are read before the next column. A JOIN after one
+# of these joins its column, not the row
+COLUMN = '\x1b[9009;%dm'
 # A click up to the UNLINK copies this kept text
 CLICK, UNLINK = '\x1b[9008;%dm', '\x1b[9002m'
 KEPT, NUMBERS, KEEP = {}, {}, 32_000_000
@@ -271,9 +275,177 @@ def inline(text, base='', short=False):
     return base + ''.join(parts) + (RESET if base else '')
 
 
-def markdown(text, limit, previous=None, short=False):
-    # Cache only complete lines of the most recent streaming message. A change
-    # in width, a rewritten prefix or a different message starts a fresh parse.
+DELIMITER = re.compile(r'\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?')
+NO_ROW = re.compile(r'\s*(>|```|~~~|#{1,6}\s|[-*+]\s|\d+[.)]\s)')
+BARS = re.compile(r'\\.|(\|)')
+BARS_BUT_IN_CODE = re.compile(r'\\.|`[^`]+`|(\|)')
+QUOTED = re.compile(r'\s*> ?')
+LEAST, ROOMY, TALLEST = 4, 30, 4
+
+
+def cells_of(line, count=0):
+    """(what stands around the cells of a table's row, the cells). Together they are the line.
+    count: the columns there are. Nothing is dropped from a row with more"""
+    for bars in BARS, BARS_BUT_IN_CODE:
+        found = [m.start() for m in bars.finditer(line) if m[1]]
+        start, end = len(line) - len(line.lstrip()), len(line.rstrip())
+        at = found.pop(0) + 1 if found and found[0] == start else start
+        close = found.pop() if found and found[-1] == end - 1 else end
+        around, cells = [line[:at]], []
+        for bar in [*found, close]:
+            text = line[at:bar]
+            cell = text.strip()
+            lead = len(text) - len(text.lstrip()) if cell else len(text)
+            around[-1] += text[:lead]
+            cells.append(cell)
+            around.append(text[lead + len(cell):] + line[bar:bar + 1])
+            at = bar + 1
+        around[-1] = around[-1] + line[close + 1:]
+        if not count or len(cells) <= count:
+            break
+    while count and len(cells) > count:
+        cells[-2:] = [cells[-2] + around.pop(-2) + cells[-1]]
+    short = max(count - len(cells), 0)
+    return around + [''] * short, cells + [''] * short
+
+
+def indent(line):
+    return width(line[:len(line) - len(line.lstrip())].expandtabs(4))
+
+
+def shares(ideal, least, room):
+    """The width of each column. One that asks for less than its share gets what it asks"""
+    out, wide = list(ideal), list(range(len(ideal)))
+    if sum(ideal) <= room:
+        return out
+    while small := [k for k in wide if ideal[k] <= room // len(wide)]:
+        room -= sum(ideal[k] for k in small)
+        wide = [k for k in wide if k not in small]
+    for k in wide:
+        out[k] = min(least[k], room // len(wide))
+    spare, asked = room - sum(out[k] for k in wide), sum(ideal[k] - out[k] for k in wide)
+    for k in wide:
+        more = spare * (ideal[k] - out[k]) // max(asked, 1)
+        spare, asked = spare - more, asked - (ideal[k] - out[k])
+        out[k] += more
+    return out
+
+
+def cell_rows(text, limit):
+    """wrap(), but a blank at the end of a row goes to the join, or it would push the text
+    aside where that stands right or centred"""
+    rows = wrap(text, limit)
+    for i in range(len(rows) - 1):
+        blank = re.search(r'( +)((?:\x1b\[[0-9;]*m)*)$', rows[i])
+        if blank:
+            number = re.match(r'\x1b\[9005;(\d+)m', rows[i + 1])
+            rows[i] = rows[i][:blank.start()] + blank[2]
+            rows[i + 1] = JOIN % keep(blank[1] + KEPT.get(int(number[1]), '')) + \
+                rows[i + 1][number.end():]
+    # A link that goes on in the next row ends here in this one, not in the next column
+    return [row + UNLINK * ('\x1b[9008' in row) for row in rows]
+
+
+def table(lines, limit, short=False):
+    """As Claude Code draws one: columns, or where they get too narrow to read a line for each
+    cell. Copied, both are the table as it was written"""
+    head, marks = lines[:2]
+    around, titles = cells_of(head)
+    n, pad = len(titles), min(indent(head), limit // 4)
+    sides = [(m[:1] == ':', m[-1:] == ':') for m in cells_of(marks)[1]]
+    rows = [(around, titles)] + [cells_of(line, n) for line in lines[2:]]
+    # A bar that is text waits as a character that means nothing to inline()
+    drawn = [[inline(cell.replace('\t', ' ').replace('\\|', '\ufdd0'), '' if r else BOLD, short)
+              .replace('\ufdd0', SOURCE % keep('\\|') + '|') for cell in cells]
+             for r, (_, cells) in enumerate(rows)]
+    limit, margin = limit - pad, aside(' ' * pad)
+    room = limit - 3 * n - 1
+    if room >= LEAST * n:
+        ideal = [max(max(width(row[k]) for row in drawn), 1) for k in range(n)]
+        least = [max([LEAST, *(width(word) for row in drawn for word in ANSI.sub(
+            '', row[k]).split())]) for k in range(n)]
+        widths = shares(ideal, least, room)
+        wrapped = [[cell_rows(cell, w) for cell, w in zip(row, widths)] for row in drawn]
+        if all(len(cell) <= TALLEST or w >= ROOMY for row in wrapped for cell, w in zip(row, widths)):
+            return columns(rows, marks, wrapped, widths, sides, margin, short)
+    if len(rows) == 1:
+        return [row for line in lines for row in wrap(tabs(line), limit + pad)]
+    return blocks(rows, marks, drawn, limit, margin)
+
+
+def columns(rows, marks, wrapped, widths, sides, margin, short):
+    def rule(left, cross, right, first=''):
+        bar = left + cross.join('─' * (w + 2) for w in widths) + right
+        return margin + RULE + (first + bar[0] + aside(bar[1:]) if first else SKIP + bar) + RESET
+    out = [rule('┌', '┬', '┐')]
+    # In a few lines of what an agent said, rules are for rows that wrap
+    ruled = not short or any(len(cell) > 1 for row in wrapped[1:] for cell in row)
+    for r, ((around, _), cells) in enumerate(zip(rows, wrapped)):
+        if r == 1:
+            out.append(rule('├', '┼', '┤', SOURCE % keep(marks)))
+        elif r and ruled:
+            out.append(rule('├', '┼', '┤'))
+        tall = max(map(len, cells))
+        for i in range(tall):
+            row = JOIN % 0 * bool(i) + margin
+            for k, (cell, w, (left, right)) in enumerate(zip(cells, widths, sides)):
+                text = cell[i] if i < len(cell) else ''
+                gap = w - width(text)
+                before = gap // 2 if not r or left and right else gap if right else 0
+                bar = aside('│') if i else SOURCE % keep(around[k]) + '│'
+                row += f'{COLUMN % (3 * k + 1)}{RULE}{bar}{RESET}{COLUMN % (3 * k + 2)}' \
+                    f'{aside(" " * (before + 1))}{text}{aside(" " * (gap - before + 1))}'
+            bar = SOURCE % keep(around[-1]) + '│' if i == tall - 1 else aside('│')
+            out.append(f'{row}{COLUMN % (3 * len(cells))}{RULE}{bar}{RESET}{COLUMN % 0}')
+    if len(rows) == 1:
+        out.append(rule('├', '┼', '┤', SOURCE % keep(marks)))
+    return out + [rule('└', '┴', '┘')]
+
+
+def blocks(rows, marks, drawn, limit, margin):
+    long, around = min(limit, 40), rows[0][0]
+    head = ''.join(a + source(b) for a, b in zip(around, [*drawn[0], ''])) + '\n' + marks
+    out = [f'{margin}{RULE}{SOURCE % keep(head)}─{aside("─" * (long - 1))}{RESET}']
+    names = [ANSI.sub('', title) for title in drawn[0]]
+    for (around, _), cells in zip(rows[1:], drawn[1:]):
+        for k, (name, cell) in enumerate(zip(names, cells)):
+            name = f'{aside(f"{BOLD}{TEXT}{name}: ")}{RESET}' if name else ''
+            for i, row in enumerate(wrap(name + cell, limit - 2)):
+                lead = COLUMN % (3 * k + 1) + JOIN % keep(around[k]) if not i else aside('  ')
+                # The name is no text of this row, so its column starts after it
+                name_end = row.rfind(ENDASIDE + RESET) + len(ENDASIDE + RESET) if name and not i \
+                    and ENDASIDE + RESET in row else 0
+                out.append(JOIN % 0 * bool(k or i) + margin + lead + row[:name_end] +
+                           COLUMN % (3 * k + 2) + row[name_end:] + UNLINK * ('\x1b[9008' in row) +
+                           COLUMN % 0)
+        out.append(f'{JOIN % 0}{margin}{COLUMN % (3 * len(cells))}{RULE}{SOURCE % keep(around[-1])}─'
+                   f'{COLUMN % 0}{aside("─" * (long - 1))}{RESET}')
+    return out
+
+
+def table_end(lines, i):
+    """The line after a table that starts at this one, or 0"""
+    if i + 1 >= len(lines) or '|' not in lines[i] or '|' not in lines[i + 1] or \
+            not DELIMITER.fullmatch(lines[i + 1].strip()) or \
+            len(cells_of(lines[i])[1]) != len(cells_of(lines[i + 1])[1]):
+        return 0
+    end = i + 2
+    while end < len(lines) and '|' in lines[end] and not NO_ROW.match(lines[end]):
+        end += 1
+    return end
+
+
+def unfinished(line, head):
+    """A row of a table that is still being written"""
+    (around, cells), (_, titles) = cells_of(line), cells_of(head)
+    return len(cells) < len(titles) or head.rstrip()[-1] == '|' and not around[-1].strip()
+
+
+def markdown(text, limit, previous=None, short=False, writing=False, base=''):
+    """writing: more of it comes. A row of a table shows once it is whole, and so does what may
+    become the head of one, or every word would move the columns"""
+    # Cache only what nothing that follows can change, of the most recent streaming message. A
+    # change in width, a rewritten prefix or a different message starts a fresh parse.
     text = clean(text, raw=True).strip('\n')
     out, fence, start = [], None, 0
     if previous and previous['width'] == limit and text.startswith(previous['prefix']):
@@ -281,10 +453,37 @@ def markdown(text, limit, previous=None, short=False):
         out, fence = previous['rows'].copy(), previous['fence']
     fence_label = previous.get('label', False) if previous and start else False
     lines = text[start:].split('\n')
+    last, end, open_ = len(lines) - 1, 0, previous is not None
     for i, line in enumerate(lines):
-        if previous is not None and i == len(lines) - 1:
-            previous.update(width=limit, prefix=text[:len(text) - len(line)],
+        if i < end:
+            continue
+        end = i + 1
+        quote = not fence and limit >= 12 and QUOTED.match(line)
+        rows = 0 if fence or quote else table_end(lines, i)
+        if quote:
+            while end <= last and QUOTED.match(lines[end]):
+                end += 1
+        end = rows or end
+        # The last block can still grow, and a line with a bar can still become a table's head
+        if open_ and (i == last or end >= last and (quote or rows or '|' in line and not fence)):
+            open_ = False
+            previous.update(width=limit, prefix=text[:len(text) - len('\n'.join(lines[i:]))],
                             rows=out.copy(), fence=fence, label=fence_label)
+        if quote:
+            inner, pad = [QUOTED.sub('', row, count=1) for row in lines[i:end]], \
+                min(indent(line), limit // 4)
+            out += [aside(f'{" " * pad}{RULE}▎{RESET} ') + row for row in markdown(
+                '\n'.join(inner), limit - pad - 2, short=short, base=DIM,
+                writing=writing and end > last)]
+            continue
+        if rows:
+            if writing and end > max(last, i + 2) and unfinished(lines[last], line):
+                rows -= 1
+            out += table(lines[i:rows], limit, short)
+            continue
+        if writing and not fence and line.lstrip()[:1] == '|' and (
+                i == last or i == last - 1 and re.fullmatch(r'[\s|:-]*', lines[last])):
+            break
         mark = re.match(r'\s*(```+|~~~+)\s*(\S*)', line)
         if mark and (fence is None or (mark[1].startswith(fence) and
                                       not line.lstrip().lstrip(fence[0]).strip())):
@@ -307,19 +506,16 @@ def markdown(text, limit, previous=None, short=False):
         if re.fullmatch(r'\s*([-*_])(\s*\1){2,}\s*', line):
             out.append(SKIP + RULE + '─' * limit + RESET)
             continue
-        item = re.match(r'(\s*)([-*+]|\d+[.)]|>)\s+(.*)', line)
+        item = re.match(r'(\s*)([-*+]|\d+[.)])\s+(.*)', line)
         if item:
-            lead = tabs(item[1]) + (SOURCE % keep(item[2]) + '•' if item[2] in '-*+' else '│' if item[2] == '>' else item[2]) + ' '
-            rows = wrap(inline(tabs(item[3]), DIM if item[2] == '>' else '', short),
-                        limit - width(lead))
-            again = tabs(item[1]) + '│ ' if item[2] == '>' else ' ' * width(lead)
-            first = aside(lead) if item[2] == '>' else lead
-            out += [(first if i == 0 else aside(again)) + row for i, row in enumerate(rows)]
+            lead = tabs(item[1]) + (SOURCE % keep(item[2]) + '•' if item[2] in '-*+' else item[2]) + ' '
+            out += [(aside(' ' * width(lead)) if n else lead) + row for n, row in enumerate(
+                wrap(inline(tabs(item[3]), base, short), limit - width(lead)))]
             continue
         if '|' in line and line.strip().startswith('|'):
             out += wrap(tabs(line), limit)
             continue
-        out += wrap(inline(tabs(line), short=short), limit)
+        out += wrap(inline(tabs(line), base, short), limit)
     return out
 
 
@@ -654,15 +850,15 @@ def tool_output(item):
     return out
 
 
-def bullet(text, limit, lead, colour, previous=None):
-    rows = markdown(text, limit - 2, previous)
+def bullet(text, limit, lead, colour, previous=None, writing=False):
+    rows = markdown(text, limit - 2, previous, writing=writing)
     first, rest = aside(f'{colour}{lead}{RESET} '), aside('  ')
     return [(first if i == 0 else rest) + row for i, row in enumerate(rows)]
 
 
-def user_block(text, limit, colour=BLUE):
+def user_block(text, limit, colour=BLUE, ink=TEXT):
     rows = wrap(tabs(clean(text, raw=True)), limit - 4)
-    out = [f'{USER_BG}{colour}{aside("❯ " if i == 0 else "  ")}{TEXT}{r}'
+    out = [f'{USER_BG}{colour}{aside("❯ " if i == 0 else "  ")}{ink}{r}'
            f'{aside(" " * (limit - 2 - width(r)))}{RESET}' for i, r in enumerate(rows)]
     return out
 
@@ -718,6 +914,8 @@ def heard_block(item, limit, expanded, hue, more=''):
         head = aside(f'{BOLD}{TEXT}{"T3" if item.get("createdBy") == "system" else "an agent"}{RESET}')
     if end:
         head += f'{SOURCE % keep("] ")} {DIM}{end}{RESET}'
+    if not who and item.get('queueSender'):
+        head = aside(f'{BOLD}{TEXT}{item["queueSender"]}{RESET}')
     if item.get('queueLabel'):
         head += f'{DIM} · {item["queueLabel"]}{RESET}'
     rows = said(text + ('\n\n' + note if note and expanded else '') + more, limit, expanded)
@@ -726,15 +924,17 @@ def heard_block(item, limit, expanded, hue, more=''):
     return [clip(f'{aside(f"{MAUVE}←{RESET} ")}{head}', limit)] + rows
 
 
-def heard_line(message, word, limit, hue):
+def heard_line(message, word, limit, hue, sender=""):
     who, end, text, *_ = talk.heard(clean(message.get('text'), raw=True))
-    head = agent_name(who, hue(who)) if who else f'{BOLD}an agent{RESET}'
+    sender = sender or ('T3' if message.get('createdBy') == 'system' else 'an agent')
+    head = agent_name(who, hue(who)) if who else f'{BOLD}{sender}{RESET}'
     label = f'{aside(f"{MAUVE}←{RESET} ")}{head}{DIM}{" " * bool(end)}{end} · {word}{RESET}'
     words = flow(text)
     if not words:
         return clip(label, limit)
     if width(label) + 16 > limit:
-        label = f'{MAUVE}← {word}{RESET}'
+        short = trim('@' + who if who else sender, limit - len(word) - 16)
+        label = f'{MAUVE}← {short} · {word}{RESET}' if short else f'{MAUVE}← {word}{RESET}'
     room = limit - width(label) - 1
     hint = ' ctrl-o' if width(words) > room and room >= 12 else ''
     return clip(f'{label} {trim(words, room - len(hint))}{FAINT}{hint}{RESET}', limit)
@@ -775,7 +975,8 @@ def draw(item, limit, expanded, previous=None, accent=TEXT, hue=lambda name: '')
     if kind == 'assistant_message':
         if not item.get('text'):
             return []
-        return bullet(item['text'], limit, '●', accent, previous)
+        return bullet(item['text'], limit, '●', accent, previous,
+                      item.get('streaming') and status in ACTIVE)
     if kind == 'reasoning':
         text = clean(item.get('text')).strip()
         if not text:

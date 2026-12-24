@@ -63,6 +63,24 @@ Codex are from knowing them, not from a test.
   cuts nothing short while any tool runs, where Claude stops one it cannot move
 - Not an alt key: vim's INSERT reads esc and a letter together as esc, then the letter
 
+## Queued messages (24 Dec)
+
+Claude Code 2.1.357 in tmux, Haiku writing a long reply, two or more messages queued:
+
+- Each is a sent message in grey, whole, above the spinner. Under them once `⎿  Queued ·
+  ctrl+x ctrl+s to send now`. The empty box says "Press up to edit queued messages"
+- Up on the first line takes back all, commands too, a line each, ahead of the draft. The
+  cursor keeps its place in the draft. Enter then queues it as one. Up again: earlier messages
+- Enter in an empty box does nothing. Esc stops the turn and sends the queue at once
+
+Ours is the same, but for: rows end at a quarter of the window; enter after up is read by the
+running turn, tab queues; text just cleared with ctrl-c comes before the queue; what an agent
+sent or has an attachment stays; **esc holds the queue** (alt-q sends it), as it did before.
+
+What is on its way back is on disk before T3 is asked to let go of it (`taking` in the draft's
+file). A window that ends then, or a new one, asks T3 what became of each: cancelled goes in
+the box, still queued or read by the turn does not.
+
 ## Copying (Jacob, 24 Dec)
 
 "the auto copy on highlight is cool" and "copying needs to format properly like it does in
@@ -73,3 +91,20 @@ codex and cc". So release copies, and what lands is the text, not the screen:
 - Commands and paths come out whole and runnable, never with a wrap or `…` inside
 - No bullets of ours, colours, padding or trailing spaces; tables stay readable
 - To settle against the real two: whether markdown marks (`**`, backticks, `#`) are copied
+
+## Tables in a message (Jacob, 24 Dec)
+
+Seen in Claude Code 2.1.357 at 150, 90 and 50 wide: columns with lines between all rows,
+heads centred, and a line for each cell (`Took: 12.8s`) once a cell would take more than four
+rows. Ours are the same but for:
+
+- Columns stay while the tall one is 30 or wider. Claude changes over on a wide screen too
+- Short columns keep their width and only the long ones wrap; Claude shrinks all in proportion
+- Heads are bold, and code keeps its frame
+
+While a message comes in, a row shows once it is whole, and so does a line that may become a
+head. The change from columns to lines can still happen, once, when a long row arrives.
+
+Copied: all of it, or whole rows, is the table as Markdown, in either form. Inside one cell only
+that cell's text is marked and copied, wrapped or not, and `\|` is then a plain `|`. A double
+click takes a word, a triple click the row.
