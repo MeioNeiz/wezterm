@@ -80,6 +80,10 @@ t3_db() {
 			'updated', CAST(strftime('%s', t.updated_at) AS INTEGER),
 			'ran', (SELECT CAST(strftime('%s', max(r.completed_at)) AS INTEGER)
 				FROM ${p}_runs r WHERE r.thread_id = t.thread_id),
+			'next_driver', nx.driver,
+			'next', json_extract(nx.payload_json, '\$.nativeThreadRef.nativeId'),
+			'next_ran', (SELECT CAST(strftime('%s', max(r.completed_at)) AS INTEGER)
+				FROM ${p}_runs r WHERE r.provider_thread_id = nx.provider_thread_id),
 			'finished', EXISTS (SELECT 1 FROM ${p}_runs r
 				WHERE r.thread_id = t.thread_id AND r.status = 'completed'),
 			'state', CASE
@@ -96,6 +100,11 @@ t3_db() {
 		FROM ${p}_threads t
 		JOIN projection_projects p ON p.project_id = t.project_id
 		LEFT JOIN ${p}_provider_threads pt ON pt.provider_thread_id = t.active_provider_thread_id
+		LEFT JOIN ${p}_provider_threads nx ON nx.provider_thread_id = (
+			SELECT r.provider_thread_id FROM ${p}_runs r WHERE r.thread_id = t.thread_id
+				AND r.provider_instance_id = t.provider_instance_id
+				AND json_extract(r.payload_json, '\$.startedAt') IS NOT NULL
+			ORDER BY r.ordinal DESC LIMIT 1)
 		WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL
 			AND coalesce(json_extract(t.payload_json, '\$.lineage.relationshipToParent'), '')
 				<> 'subagent'
@@ -148,7 +157,8 @@ with_providers() { # [jq options] <filter>
 		"${@:1:$#-1}" "$JQ_PROVIDERS ${!#}"
 }
 
-# Threads as JSON lines: thread, sid, name, state, account, cwd, updated_epoch, driver, ran
+# Threads as JSON lines: thread, sid, name, state, account, cwd, updated_epoch, driver, ran, and
+# next, next_ran: the session its next turn resumes, another one after a move back to an account
 threads() {
 	local raw
 	raw=$(t3_db rows) || exit 1
@@ -161,11 +171,12 @@ threads() {
 			account: (if (.driver // "claudeAgent") == "claudeAgent"
 				then first($providers[] | select(.id == $i) | .account) // null
 				else .driver end),
-			cwd, updated_epoch: .updated, driver, ran}' 2>/dev/null ||
+			cwd, updated_epoch: .updated, driver, ran, next, next_ran, next_driver}' 2>/dev/null ||
 		die "T3's database or settings no longer read as in 0.1.18: t3_db in cc-t3 needs updating"
 }
 
-# Sets T_THREAD T_SID T_NAME T_STATE T_ACCOUNT T_CWD T_DRIVER T_RAN; the rest is empty if absent
+# Sets T_THREAD T_SID T_NAME T_STATE T_ACCOUNT T_CWD T_DRIVER T_RAN T_NEXT T_NEXT_RAN; the rest is
+# empty if absent, but T_NEXT is T_SID then
 find_thread() {
 	local rows found n
 	rows=$(threads) || exit $?
@@ -173,13 +184,18 @@ find_thread() {
 		(map(select(.thread == $want or .sid == $want))
 			| if length > 0 then . else null end)
 			// map(select(.name != null and .name == ($want | key)))
-		| .[] | [.thread, .sid, .name, .state, .account, .cwd, .driver, .ran]
+		| .[] | if .next == null or .next == .sid then .next = .sid | .next_ran = .ran
+			| .next_driver = .driver else . end
+		# Only the cache of Claude is known to go cold, as in t3_safety.cold
+		| if (.next_driver // "claudeAgent") != "claudeAgent" then .next_ran = null else . end
+		| [.thread, .sid, .name, .state, .account, .cwd, .driver, .ran, .next, .next_ran]
 		| map(. // "" | tostring) | join("\u001f")' <<<"$rows")
 	[[ -n $found ]] || die "no T3 thread \"$1\""
 	n=$(grep -c '' <<<"$found")
 	((n == 1)) || die "\"$1\" names $n threads, use an id:" \
 		"$(cut -d "$US" -f1 <<<"$found" | tr '\n' ' ')"
-	IFS=$US read -r T_THREAD T_SID T_NAME T_STATE T_ACCOUNT T_CWD T_DRIVER T_RAN <<<"$found"
+	IFS=$US read -r T_THREAD T_SID T_NAME T_STATE T_ACCOUNT T_CWD T_DRIVER T_RAN T_NEXT T_NEXT_RAN \
+		<<<"$found"
 }
 
 # The pid of a terminal that has the session open, Claude or Codex, or nothing. Failing is not
@@ -191,13 +207,15 @@ holder() {
 # Two writers split the transcript for good. The pane is read off the tty: cc-roster --pane
 # answers nothing while T3's idle process is registered under the same session id
 refuse_held() {
-	local pid pane
-	if [[ -n $T_SID ]]; then
-		[[ ! -e $HOME/.claude/fleet/hold/$T_SID ]] || die "session on hold"
-		[[ ! -e $HOME/.codex/fleet/transfers/$T_SID ]] || die "session has a transfer"
-	fi
-	[[ -n $T_SID ]] || return 0
-	pid=$(holder "$T_SID") || die "cannot tell whether a terminal has ${T_NAME:-$T_THREAD} open"
+	local pid="" pane sid sids=("$T_SID")
+	[[ $T_NEXT == "$T_SID" ]] || sids+=("$T_NEXT")
+	for sid in "${sids[@]}"; do
+		[[ -n $sid ]] || continue
+		[[ ! -e $HOME/.claude/fleet/hold/$sid ]] || die "session on hold"
+		[[ ! -e $HOME/.codex/fleet/transfers/$sid ]] || die "session has a transfer"
+		[[ -n $pid ]] || pid=$(holder "$sid") ||
+			die "cannot tell whether a terminal has ${T_NAME:-$T_THREAD} open"
+	done
 	[[ -n $pid ]] || return 0
 	pane=$("$HOME/.claude/bin/wzcli" list --format json 2>/dev/null |
 		jq -r --arg t "/dev/$(ps -o tty= -p "$pid" | tr -d ' ')" \
@@ -206,9 +224,9 @@ refuse_held() {
 	quit $E_OPEN "${T_NAME:-$T_THREAD} is open in $pane: talk to it there, or close it first"
 }
 
-refuse_cold() {
+refuse_cold() { # sid, when its last turn ended
 	case $T_STATE in busy | asking) return 0 ;; esac
-	cache_until_t3 "$T_SID" "$T_RAN"
+	cache_until_t3 "$1" "$2"
 	[[ -z $CACHE_UNTIL ]] || (($(date +%s) < CACHE_UNTIL)) && return 0
 	quit $E_COLD "${T_NAME:-$T_THREAD} is cold: waking it pays for its whole context again." \
 		"Start a fresh one from its transcript (--force does it anyway)"
@@ -221,7 +239,7 @@ cmd_list() {
 	need_server
 	rows=$(threads) || exit $?
 	if $json; then
-		jq -s 'map(del(.driver, .ran))' <<<"$rows"
+		jq -s 'map(del(.driver, .ran, .next, .next_ran, .next_driver))' <<<"$rows"
 	else
 		jq -r '[.thread, .sid, .name, .state, .account, .cwd, .updated_epoch]
 			| map(. // "-") | @tsv' <<<"$rows"
@@ -327,7 +345,7 @@ cmd_send() {
 			$T_ACCOUNT == "$chat_account" ]] || die "thread or account changed, reopen the chat"
 	fi
 	refuse_held
-	$force || refuse_cold
+	$force || refuse_cold "$T_NEXT" "$T_NEXT_RAN"
 
 	local args=(thread send "$T_THREAD" -)
 	$wait && args+=(--wait --json)
@@ -460,7 +478,7 @@ cmd_open() {
 	asking) quit $E_BUSY "T3 is mid-turn on ${T_NAME:-$T_THREAD}, asking: answer with cc-t3 send" ;;
 	esac
 	[[ -n $T_SID ]] || die "${T_NAME:-$T_THREAD} has no Claude session yet"
-	$force || refuse_cold
+	$force || refuse_cold "$T_SID" "$T_RAN"
 	acct_load
 	if [[ -n $ACCT_NAMES ]]; then
 		[[ -n $T_ACCOUNT ]] ||

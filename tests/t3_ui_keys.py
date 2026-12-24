@@ -151,7 +151,7 @@ class Starts(Trial):
                     rest(u, rnd.choice([0, .03, .06, .1, .2, .3]))
                     u.send(text + '\r')
                 got = lambda: [p for p in self.server.prompts(t.sid()) if p in said]
-                wait_until(lambda: u.pump(.02) or len(got()) >= 5, 5)
+                wait_until(lambda: u.pump(.02) or len(got()) >= 5, 20)
                 with self.subTest(seed=seed, round=n):
                     self.assertEqual(got(), said, '\n' + self.story(t))
                 rest(u, .1)

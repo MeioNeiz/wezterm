@@ -473,7 +473,7 @@ def deliver(want, sid, text, allow_cold=False, mid=None, idle=False, t3=None, no
         t, client = find(t3, want), t3.client
         thread, name = t.id, fold(named(t.thread))
         check(sid in ('', '-', t.sid()), 'the thread has moved to another session, try again')
-        t3_safety.check(t.sid(), t.driver(), t.last_status(), t.ran(), allow_cold=allow_cold)
+        t3_safety.guard(t, allow_cold)()
         check(not idle or t.state() == 'idle' and not t.queued(), f'{name} is not idle')
         # Unsigned is Jacob at a shell, or the Mac: never held back or joined for a trial
         signed = text.startswith('[from ')

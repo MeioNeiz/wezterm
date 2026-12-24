@@ -458,7 +458,8 @@ class Handover(Agents):
         self.assertIn('as soon as its turn ends', out)
         sid, name = t.sid(), title.lower()
         e, new, brief = self.accepted(sid)
-        self.assertIn('hello', brief)
+        # Claude's transcript has the rest: the brief quotes only what was asked last
+        self.assertIn('hello' if codex else 'cc-handover --new', brief)
         self.assertEqual(e['threads'], {sid: t.id})
         self.named(name, new.id)
         # Archived, so T3 no longer lists it, and it takes no more

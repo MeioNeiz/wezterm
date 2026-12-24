@@ -23,7 +23,7 @@ import t3_safety  # noqa: E402
 import t3_setup  # noqa: E402
 import t3_ui  # noqa: E402
 import t3_vim  # noqa: E402
-from t3_demo import demo_id, sample_id  # noqa: E402
+from t3_demo import demo_id, sample_id, stamp  # noqa: E402
 from t3_input import Editor, Keys  # noqa: E402
 from t3_select import CHOSEN, invert  # noqa: E402
 from t3_setup import title_of  # noqa: E402
@@ -2486,6 +2486,114 @@ class Starting(Started):
         self.run_jobs(app)
         self.assertEqual(app.notice, 'Now Opus 5.6 high')
         self.assertIsNone(app.panel)
+
+    def moved(self, claude, codex, on='codex'):
+        """A thread that ran on Claude and then on Codex, each that many seconds ago"""
+        app = self.app()
+        p = app.client.data[app.thread.id]
+        p['thread']['modelSelection'] = dict(instanceId=on, model=dict(
+            codex='gpt-6.3-astra', claudeAgent='claude-opus-5-6')[on], options=[])
+        p['providerThreads'].append(dict(id='c', driver='codex', providerInstanceId='codex',
+                                         nativeThreadRef=dict(nativeId=SID)))
+        p['runs'] = [dict(id=f'r{n}', ordinal=n, status='completed', providerThreadId=key,
+                          requestedAt=stamp(ago), startedAt=stamp(ago), completedAt=stamp(ago))
+                     for n, (key, ago) in enumerate((('p', claude), ('c', codex)), 1)]
+        app.client.publish(app.thread.id)
+        self.process(app)
+        self.assertEqual(app.thread.sid(), SID)
+        del app.guard  # the real one, but for its look at what runs here
+        look = patch('t3_safety.holder', return_value=None)
+        look.start()
+        self.addCleanup(look.stop)
+        return app
+
+    def sent(self, app, text='go on'):
+        app.key('text', text)
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        return [i['text'] for i in app.client.data[app.thread.id]['turnItems']
+                if i['type'] == 'user_message' and i['text'].startswith('go')]
+
+    def test_going_back_to_a_cold_session_is_said_once(self):
+        app = self.moved(claude=4000, codex=5)
+        self.slash(app, '/model opus')
+        self.assertIn('Enter again to go back · Reloading its Claude session uses extra quota '
+                      '(34k tokens)', ANSI.sub('', app.footer(100)))
+        app.key('key', 'enter')
+        self.assertIn('Enter again to go back', app.footer(100), 'held down')
+        self.assertIsNone(app.warned)
+        later(app)
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertEqual(app.notice, 'Now Opus 5.6')
+        self.assertEqual(self.sent(app), ['go on'])
+        # That was for one message
+        self.assertIsNone(app.warned)
+
+    def test_going_back_to_a_warm_session(self):
+        app = self.moved(claude=60, codex=4000)
+        self.slash(app, '/model opus')
+        self.assertIn('Back to its Claude session, given what it missed', app.footer(100))
+        later(app)
+        app.key('key', 'enter')
+        self.run_jobs(app)
+        self.assertEqual(self.sent(app), ['go on'], 'the one it leaves is the cold one')
+
+    def test_cold_by_the_time_of_the_message_or_moved_elsewhere(self):
+        app = self.moved(claude=4000, codex=5, on='claudeAgent')
+        self.assertEqual(self.sent(app), [])
+        self.assertIn('Enter again to send · Reloading', app.footer(100))
+        later(app)
+        self.assertEqual(self.sent(app, ''), ['go on'])
+
+    def test_the_warning_is_for_that_thread_and_session(self):
+        app = self.moved(claude=4000, codex=5, on='claudeAgent')
+        for n, warned in enumerate((('other', app.thread.next_session()[0]), (app.thread.id, SID))):
+            app.warned = warned
+            app.editor.set('')
+            self.assertEqual(self.sent(app, f'go {n}'), [], warned)
+
+    def test_what_every_sender_asks(self):
+        t = self.moved(claude=4000, codex=5, on='claudeAgent').thread
+        with self.assertRaises(t3_safety.Refused) as why:
+            t3_safety.guard(t)()
+        self.assertEqual(why.exception.kind, 'cold')
+        t3_safety.guard(t, allow_cold=True)()
+        with patch('t3_safety.check') as check:
+            t3_safety.guard(t)()
+        self.assertEqual([c.args[0] for c in check.call_args_list],
+                         [SID, t.providerThreads['p']['nativeThreadRef']['nativeId']])
+        self.assertTrue(check.call_args_list[0].kwargs['allow_cold'])
+        # An account it was never on may share the home, and then T3 resumes the present one
+        t.thread['modelSelection']['instanceId'] = 'claudeAgent_work'
+        self.assertEqual(t.next_session()[0], SID)
+
+    def test_a_sender_gets_the_session_that_t3s_short_answer_leaves_out(self):
+        import agent_mail
+        import t3_spawn
+        app = self.moved(claude=4000, codex=5, on='claudeAgent')
+        whole = app.client.data[app.thread.id]
+        short = dict(whole, runs=whole['runs'][1:], providerThreads=whole['providerThreads'][1:])
+        client = Mock()
+        client.projection = lambda tid: dict(kind='snapshot', snapshotSequence=0, projection=short)
+
+        def connect(t3):
+            t3.client = client
+            client.subscribe = lambda name, *_: t3.event(name, dict(
+                kind='snapshot', snapshotSequence=1, projection=whole))
+            t3.news = threading.Event()
+            return t3
+        with patch.object(t3_spawn.T3, '__enter__', connect):
+            with t3_spawn.T3() as t3:
+                seen = t3.thread(app.thread.id), agent_mail.Link(client).state(app.thread.id)
+        for t in seen:
+            self.assertEqual(t.next_session(), app.thread.next_session())
+        # Only then: it is the whole thread that is sent
+        whole['thread']['modelSelection']['instanceId'] = 'codex'
+        with patch.object(t3_spawn.T3, '__enter__', connect), t3_spawn.T3() as t3:
+            client.subscribe = Mock()
+            t3.thread(app.thread.id), agent_mail.Link(client).state(app.thread.id)
+        client.subscribe.assert_not_called()
 
     def test_a_change_in_a_turn_is_for_the_next(self):
         app = self.app()

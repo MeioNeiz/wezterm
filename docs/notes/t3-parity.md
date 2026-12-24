@@ -85,8 +85,15 @@ Tried Claude, second Claude instance, third with its own home, Codex, back to Cl
 - Another provider or home: **a new native session**. T3 gives it the thread so far as text,
   "Context handoff (full_thread_summary)": before the message for Claude, injected as history
   for Codex. No tool state or attachments
+- On an account the thread was never on the cold check is about the present session, which is the
+  one resumed if the home is the same. With another home that is one enter too many
 - Back again: **the first session id is resumed**, with only what it missed
-  (`delta_since_target_last_seen`)
+  (`delta_since_target_last_seen`). With the real Claude Code 2.1.358 and a fake model (24 Dec): the
+  request has all of the old conversation, so a session that is cold there is paid for in full
+- Until its first turn there `activeProviderThreadId` is still the session it leaves. Its runs say
+  which one is next and when it last ran (`Thread.next_session`, `next` in cc-t3)
+- `getThreadProjection` had 26 of 45 runs, and a session none of them was on is not in it either:
+  only a subscription has it (`Thread.lacks`)
 - Refused during a turn, and for an instance T3 does not have
 - For the UI: say before the switch that the session is new. Whatever is keyed by session id
   (mail, holds, the terminal check) has to look it up again

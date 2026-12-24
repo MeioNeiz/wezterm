@@ -410,7 +410,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         self.partial, self.bodies = {}, {}
         self.notice = ''
         self.expanded = False
-        self.panel = self.moving = self.changing = None
+        self.panel = self.moving = self.changing = self.warned = None
         self.given, self.stop_next, self.left = set(), set(), set()
         self.eager, self.behind = {}, {}
         self.early = None
@@ -717,10 +717,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         self.dirty = True
 
     def guard(self, allow_cold=False):
-        """Bound now, run by the worker: ps takes a while"""
-        t = self.thread
-        facts = t.sid(), t.driver(), t.last_status(), t.ran()
-        return lambda: t3_safety.check(*facts, allow_cold=allow_cold)
+        """Bound now, run by the worker"""
+        return t3_safety.guard(self.thread, allow_cold)
 
     def inspect(self):
         def done(result):
@@ -773,7 +771,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         message = {'cid': new_id('cc-t3-ui:'), 'mid': new_id(), 'text': text,
                    'mode': {'type': 'queue_after_active'}, 'held': held,
                    'now': now and not t.pending(),
-                   'state': 'sending', 'cold': self.cold == text}
+                   'state': 'sending', 'cold': self.cold == text or
+                   bool(self.warned) and self.warned == (t.id, t.next_session()[0])}
         if message['now']:
             self.eager.update(self.behind)
             self.behind = {}
@@ -781,7 +780,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
             # Not moved up by itself once answered: it might answer the next question
             self.behind[message['mid']] = None
         self.lay_by()
-        self.cold = self.taken = None
+        self.cold = self.taken = self.warned = None
         self.editor.set('')
         self.sending.append(message)
         self.save()

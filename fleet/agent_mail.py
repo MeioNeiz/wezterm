@@ -353,6 +353,11 @@ class Link:
     def state(self, tid):
         t = Thread(tid)
         t.apply(self.client.projection(tid))
+        if t.lacks():
+            # Over a connection of its own: what comes over a UI's is the UI's
+            import t3_spawn
+            with t3_spawn.T3('cc-mail') as t3:
+                t = t3.whole(tid)
         return t
 
 
@@ -388,8 +393,7 @@ def deliver(message, allow_cold=False, link=None, late=None):
                     raise MailError(late)
                 if to['id'] not in link.shell.threads:
                     raise MailError('that thread is archived in T3')
-                t3_safety.check(t.sid(), t.driver(), t.last_status(), t.ran(),
-                                allow_cold=allow_cold)
+                t3_safety.guard(t, allow_cold)()
                 t3_client.message(link.client, t.id, message['id'], words(message),
                                   'cc-mail:' + message['id'],
                                   by='user' if message['from']['kind'] == 'user' else 'agent')

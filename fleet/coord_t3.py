@@ -108,7 +108,7 @@ def caller(sid):
 
 def proof(row, mode):
     """codex_fleet.verify for a thread: who it is and what it is doing, asked again"""
-    from t3_safety import Refused, check as may_send
+    from t3_safety import Refused, guard
     now, sid = live(row.thread), row[0]
     check(now[0] == sid, 'the thread has moved to another session')
     check(not (CC/'fleet/hold'/sid).exists(), 'session on hold')
@@ -116,7 +116,7 @@ def proof(row, mode):
     check(now[2] in ALLOWED[mode], f'{now[1]} is {now[2]}')
     if mode == 'to':
         try:
-            may_send(sid, now.state.driver(), now.state.last_status(), now.state.ran())
+            guard(now.state)()
         except Refused as error:
             raise ValueError(f'{now[1]}: {error}') from None
     return now

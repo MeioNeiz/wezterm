@@ -62,7 +62,8 @@ def write_down(text):
     now = datetime.now(timezone.utc).isoformat()
     with path.open('a') as f:
         f.write(json.dumps(dict(type='user', timestamp=now,
-                                message=dict(role='user', content=text))) + '\n')
+                                message=dict(role='user', content=text)),
+                           separators=(',', ':')) + '\n')
 
 
 def lost_on_its_way(text):

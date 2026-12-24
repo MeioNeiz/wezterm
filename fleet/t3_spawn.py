@@ -69,7 +69,7 @@ class T3:
     def thread(self, tid):
         t = Thread(tid)
         t.apply(self.client.projection(tid))
-        return t
+        return self.whole(tid) if t.lacks() else t
 
     def whole(self, tid):
         """With all it said: a projection leaves old items out"""
@@ -502,7 +502,7 @@ def tell(t3, note, text):
             return False
     try:
         t = t3.thread(to['id'])
-        t3_safety.check(t.sid(), t.driver(), t.last_status(), t.ran())
+        t3_safety.guard(t)()
         with alone(t.id):
             if not add(t3, t.id, 'done-' + note['message'], text):
                 message(t3.client, t.id, 'done-' + note['message'], text,

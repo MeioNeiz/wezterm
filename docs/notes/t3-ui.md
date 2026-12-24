@@ -51,6 +51,8 @@ t3_client.py, then this list.
 - `t3_safety` refuses when a terminal has the session open, or it is held or handed over. That
   check comes just before the send and is not atomic with it: a native resume in the same
   instant slips through
+- After a move to another account the check is about the session T3 resumes there; the picker
+  already says when that one is cold
 - A second window on a thread does not save its draft, and says so
 - T3 keeps the pictures of a message taken back from the queue. Codex leaves out one it cannot
   decode and says nothing

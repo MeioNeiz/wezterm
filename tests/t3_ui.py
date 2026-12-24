@@ -5,8 +5,10 @@ import json
 import os
 import re
 import signal
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from t3_server import REPO, Case, Server, enter, new_id, wait_until
 from t3_client import GONE_IN, T3Error  # noqa: E402
@@ -702,6 +704,52 @@ class Accounts(Case):
         u.send('Here then\r')
         u.until(lambda s: '@here-then   personal, not work ' in s and 'Echo: Here' in s, 20)
         self.assertEqual(u.screen.unknown, [])
+
+    def test_back_on_an_account_it_had(self):
+        """T3 resumes the session it has there, and what warns of a cold one knows which"""
+        import shutil
+        import subprocess
+        import t3_safety
+        t, client = self.server.start('hello', 'There and back'), self.server.client
+        self.assertTrue(settled(t))
+        first, here = t.sid(), t.thread['modelSelection']
+        client.set_model(t.id, dict(here, instanceId='claudeAgent_work'))
+        self.assertTrue(wait_until(lambda: t.thread['modelSelection'] != here))
+        self.assertEqual(t.next_session()[0], first, 'it was never there')
+        u = self.ui(t.id, size=(30, 120))
+        u.until('Echo: hello')
+        u.send('over there\r')
+        u.until('Echo: ')
+        self.assertTrue(wait_until(lambda: len(t.runs) == 2 and settled(t)))
+        second = t.sid()
+        self.assertNotEqual(first, second)
+        u.send('/model\r')
+        u.until('Claude work')
+        u.send('opus personal\r')
+        u.until('Back to its Claude session, given what it missed · enter again')
+        time.sleep(.7)  # sooner, it is taken for a key held down
+        u.send('\r')
+        u.until('Now Opus')
+        self.assertTrue(wait_until(lambda: t.thread['modelSelection']['instanceId'] == 'claudeAgent'))
+        self.assertEqual((t.sid(), t.next_session()[0]), (second, first))
+        t3_safety.guard(t)()
+        with tempfile.TemporaryDirectory() as tmp:
+            # As it is two hours later, on a copy
+            old = Path(tmp)/'t3'
+            shutil.copytree(self.server.base, old, ignore=shutil.ignore_patterns('*.log', '*.sock'))
+            subprocess.run([os.environ['T3_TEST_SQLITE'], old/'userdata/statev2.sqlite',
+                            "update orchestration_v2_projection_runs set completed_at = "
+                            "strftime('%Y-%m-%dT%H:%M:%SZ', completed_at, '-2 hours') "
+                            f"where provider_instance_id = 'claudeAgent' and thread_id = '{t.id}'"],
+                           check=True)
+            (self.server.bin/'sqlite3').symlink_to(os.environ['T3_TEST_SQLITE'])
+            got = subprocess.run([REPO/'bin/cc-t3', 'send', t.id, 'x'], capture_output=True,
+                                 text=True, env=dict(self.server.env, T3CODE_HOME=str(old)))
+            self.assertIn('is cold: waking it', got.stderr)
+        u.send('back again\r')
+        u.until('back again')
+        self.assertTrue(wait_until(lambda: len(t.runs) == 3 and settled(t)))
+        self.assertEqual(t.sid(), first)
 
     def test_a_name_that_is_taken(self):
         import fcntl

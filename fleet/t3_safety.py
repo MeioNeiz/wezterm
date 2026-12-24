@@ -90,6 +90,11 @@ def warm_until(sid, ran, home=None):
     return max(int(ran) + CACHE_TTL if ran else 0, recorded(sid, home))
 
 
+def cold(sid, driver, ran, home=None):
+    """Whether its next turn pays for its whole context again"""
+    return bool(sid) and driver == 'claudeAgent' and 0 < warm_until(sid, ran, home) <= time.time()
+
+
 def check(sid, driver, state, ran, home=None, allow_cold=False):
     """Raises Refused. `state` is the newest run's status, `ran` when it ended, an epoch"""
     if not sid:
@@ -102,11 +107,21 @@ def check(sid, driver, state, ran, home=None, allow_cold=False):
     pid = holder(sid, home)
     if pid:
         raise Refused('held', f'open in a terminal (pid {pid}): talk to it there or close it')
-    if allow_cold or driver != 'claudeAgent' or state in BUSY:
-        return
-    until = warm_until(sid, ran, home)
-    if until and time.time() >= until:
+    if not allow_cold and state not in BUSY and cold(sid, driver, ran, home):
         raise Refused('cold', 'cold: a message pays for its whole context again')
+
+
+def guard(t, allow_cold=False):
+    """check() for a t3_view.Thread as it is now, to be called when there is time for ps. After a
+    move to another account it is not the session shown that gets the next turn. That one may
+    still be on hold"""
+    now, state, then = (t.sid(), t.driver()), t.last_status(), t.next_session()
+
+    def run():
+        if then[0] != now[0]:
+            check(*now, state, 0, allow_cold=True)
+        check(*then[:2], state, then[2], allow_cold=allow_cold)
+    return run
 
 
 if __name__ == '__main__':

@@ -6,6 +6,7 @@ import json
 import re
 import time
 
+import t3_safety
 from t3_accounts import CODEX, live_names, naming
 from t3_client import INTERACTION, RUNTIME, T3Error, Uncertain, new_id, wait_until
 from t3_images import MARK
@@ -88,6 +89,7 @@ class Setup:
         self.words = None  # the file with that, and with what is in the panel
         self.catalog, self.panel, self.starting = [], None, None
         self.changing = self.moving = None
+        self.warned = None  # (thread, its cold session) that a move back was said to reload
         self.later, self.later_at = {}, 0
 
     # choices
@@ -794,11 +796,20 @@ class Setup:
                            for p in t.providerThreads.values())
                 about = 'Back to its {} session, given what it missed' if back else \
                     'New {} session, given this thread as text'
-                self.moving = key, about.format(clean(value['provider'])) + ' · enter again'
+                words = about.format(clean(value['provider'])) + ' · enter again'
+                there, ran = t.had(value['instance'])
+                sid = (there.get('nativeThreadRef') or {}).get('nativeId')
+                cold = t3_safety.cold(sid, there.get('driver'), ran)
+                if cold:  # its first message is not asked about again
+                    used = (there.get('contextUsage') or {}).get('usedTokens') or 0
+                    words = f"Enter again to go back · Reloading its {clean(value['provider'])} " \
+                        'session uses extra quota' + f' ({used // 1000}k tokens)' * (used > 999)
+                self.moving = key, words, (t.id, sid) if cold else None
                 self.notice, self.sure_at = '', time.monotonic() + SURE
                 return False
             if not self.sure():
                 return False
+            self.warned = self.moving[2]
         self.moving = None
         self.settle_on('modelSelection', self.selected(field, value, now))
         return True

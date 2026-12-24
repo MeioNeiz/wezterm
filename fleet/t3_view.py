@@ -767,6 +767,32 @@ class Thread:
         return max([epoch(r['completedAt']) for r in self.runs.values() if r.get('completedAt')],
                    default=0)
 
+    def had(self, instance):
+        """(the session this thread has on that account, when its last turn there ended)"""
+        there = [r for r in self.runs.values() if r.get('startedAt') and instance ==
+                 (self.providerThreads.get(r.get('providerThreadId')) or {}).get('providerInstanceId')]
+        newest = max(there, key=lambda r: r['ordinal'], default={})
+        return self.providerThreads.get(newest.get('providerThreadId')) or {}, max(
+            [epoch(r['completedAt']) for r in there if r.get('completedAt')], default=0)
+
+    def next_session(self):
+        """(sid, driver, when its last turn ended) of what the next turn resumes. After a move
+        back to an account that is the session it had there, with all of its old context. For an
+        account it was never on it is the present one: T3 resumes that if both have one home,
+        and a thread does not say whether they do"""
+        chosen, now = (self.thread.get('modelSelection') or {}).get('instanceId'), self.provider()
+        there, ran = self.had(chosen) if chosen != now.get('providerInstanceId') else ({}, 0)
+        if not there:
+            return self.sid(), self.driver(), self.ran()
+        return (there.get('nativeThreadRef') or {}).get('nativeId'), there.get('driver'), ran
+
+    def lacks(self):
+        """Whether a move to another account waits for its first turn, and the session it had there
+        is not in here. T3's projection leaves out old runs and with them their sessions"""
+        chosen, now = (self.thread.get('modelSelection') or {}).get('instanceId'), self.provider()
+        return bool(now and chosen) and chosen != now.get('providerInstanceId') and \
+            not self.had(chosen)[0]
+
     def last_status(self):
         active = self.active()
         runs = [r for r in self.ordered() if r['status'] != 'rolled_back']

@@ -54,7 +54,7 @@ def running(t3, tid, name):
     end = time.monotonic() + BEGIN
     while True:
         t = t3.thread(tid)
-        t3_safety.check(t.sid(), t.driver(), t.last_status(), t.ran())
+        t3_safety.guard(t)()
         check(not t.pending(), f'{name} waits for an answer or a permission, which a stop would '
               'throw away. Without --stop it is the next turn')
         check(not t.compacting(), f'{name} is compacting')

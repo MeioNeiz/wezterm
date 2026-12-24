@@ -18,7 +18,8 @@ SCHEMA = f'''
 create table {P}_threads (thread_id, project_id, title, active_provider_thread_id, updated_at,
     archived_at, deleted_at, payload_json, provider_instance_id);
 create table {P}_provider_threads (provider_thread_id, thread_id, driver, payload_json);
-create table {P}_runs (run_id, thread_id, ordinal, status, completed_at);
+create table {P}_runs (run_id, thread_id, ordinal, status, completed_at, provider_thread_id,
+    provider_instance_id, payload_json);
 create table {P}_runtime_requests (thread_id, status);
 create table {P}_turn_items (run_id, thread_id, ordinal, type, status, payload_json);
 create table projection_projects (project_id, workspace_root, deleted_at);
@@ -112,10 +113,25 @@ class T3(unittest.TestCase):
                 'pendingBackgroundTasks': list(tasks)})))
         for i, status in enumerate(runs or ['completed']):
             done = None if status in ('running', 'queued') else iso(age)
-            self.db.execute(f'insert into {P}_runs values (?,?,?,?,?)',
-                            (f'run{n}.{i}', f'mcp:{n}', i, status, done))
+            self.run_row(n, i, f'pt{n}', instance, status, done)
         self.db.commit()
         self.assertFalse(extra)
+
+    def run_row(self, n, i, provider, instance, status, done):
+        begun = None if status == 'queued' else done or iso(5)
+        self.db.execute(f'insert into {P}_runs values (?,?,?,?,?,?,?,?)', (
+            f'run{n}.{i}', f'mcp:{n}', i, status, done, provider, instance,
+            json.dumps(dict(startedAt=begun))))
+
+    def moved(self, n, to, age, native, driver='claudeAgent'):
+        """A thread that ran on another account, that long ago, and is to go on there"""
+        self.db.execute(f'insert into {P}_provider_threads values (?,?,?,?)', (
+            f'pt{n}-{to}', f'mcp:{n}', driver,
+            json.dumps({'nativeThreadRef': {'nativeId': native}})))
+        self.run_row(n, -1, f'pt{n}-{to}', to, 'completed', iso(age))
+        self.db.execute(f'update {P}_threads set provider_instance_id = ? where thread_id = ?',
+                        (to, f'mcp:{n}'))
+        self.db.commit()
 
     def request(self, n, question):
         self.db.execute(f"insert into {P}_runtime_requests values (?, 'pending')", (f'mcp:{n}',))
@@ -302,6 +318,29 @@ class T3(unittest.TestCase):
         # a terminal talked to it since
         (self.context/sid(1)).write_text(f'3\t200000\t1\t{int(time.time()) + 600}\t3600\t-\n')
         self.run_t3('send', 'a', 'x')
+
+    def test_back_on_an_account_where_its_session_is_cold(self):
+        for n, (age, back, rc) in enumerate(((60, 3700, 5), (60, 60, 0), (3700, 60, 0)), 1):
+            self.thread(n, f'a{n}', age=age)
+            self.moved(n, 'claudeAgent_work', back, sid(90 + n))
+            self.t3_says('Sent.\n')
+            self.assertEqual('cold' in self.run_t3('send', f'a{n}', 'x', rc=rc), bool(rc), n)
+            self.run_t3('send', f'a{n}', 'x', '--force')
+            self.assertIn(sid(n), self.run_t3('list'), 'the one that has had the last turn')
+        self.assertNotIn('next', self.run_t3('list', '--json'))
+        (self.home/'.claude/fleet/hold').mkdir(parents=True)
+        for held in (sid(2), sid(92)):
+            (self.home/'.claude/fleet/hold'/held).touch()
+            self.assertIn('on hold', self.run_t3('send', 'a2', 'x', rc=1))
+            (self.home/'.claude/fleet/hold'/held).unlink()
+
+    def test_an_old_codex_session_is_not_cold(self):
+        self.t3_says('Sent.\n')
+        self.thread(1, 'a', driver='codex', instance='codex', age=9000)
+        self.run_t3('send', 'a', 'x')
+        self.thread(2, 'b')
+        self.moved(2, 'codex', 9000, sid(92), driver='codex')
+        self.run_t3('send', 'b', 'x')
 
     def test_a_stale_terminal_record_does_not_make_it_cold(self):
         self.thread(1, 'a')
