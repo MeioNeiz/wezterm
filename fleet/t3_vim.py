@@ -152,6 +152,12 @@ class Vim(Editor):
         if self.mode[0] == 'V':
             self.mode = 'NORMAL'
 
+    def swap(self, old, new):
+        super().swap(old, new)
+        if self.mode[0] == 'V':
+            self.mode = 'NORMAL'
+        self._clamp()
+
     def key(self, name):
         text = self.text
         if self.typing and not self.replaying and name not in ('c-_', 'c--'):

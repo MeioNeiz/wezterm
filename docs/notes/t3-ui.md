@@ -52,6 +52,8 @@ t3_client.py, then this list.
   check comes just before the send and is not atomic with it: a native resume in the same
   instant slips through
 - A second window on a thread does not save its draft, and says so
+- T3 keeps the pictures of a message taken back from the queue. Codex leaves out one it cannot
+  decode and says nothing
 
 ## Names
 
@@ -122,4 +124,5 @@ not. It was 37/47 before a key redrew only the box. WezTerm's own drawing is not
 - `mcp-elicitation` requests ("Allow the t3-code MCP server to run tool") can be answered in T3
   itself only
 - A permission to change a file shows the file's name, not the change
+- An image in an answer to a question or in a message to an agent, or from a Mac's clipboard
 - Rollback, fork, archived threads, a subagent's own thread, history search across threads

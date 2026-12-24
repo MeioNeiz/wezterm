@@ -2,7 +2,8 @@
 import re
 import time
 
-from t3_view import CONTROL, SOURCE, cell, width
+from t3_images import FIRST, MARK, spelled
+from t3_view import CONTROL, SOURCE, TEAL, cell, width
 
 KEYS = {'A': 'up', 'B': 'down', 'C': 'right', 'D': 'left', 'H': 'home', 'F': 'end', 'Z': 's-tab'}
 TILDE = {'1': 'home', '3': 'delete', '4': 'end', '5': 'pgup', '6': 'pgdn', '7': 'home',
@@ -49,7 +50,7 @@ class Keys:
                 return None
             text = b[len(PASTE):end].decode('utf-8', 'replace')
             self._cut(end + len(PASTED))
-            return 'paste', text.replace('\r\n', '\n').replace('\r', '\n')
+            return 'paste', MARK.sub('\ufffd', text).replace('\r\n', '\n').replace('\r', '\n')
         if b[0] == 0x1b:
             return self._escape(b)
         if b[0] < 32 or b[0] == 127:
@@ -68,7 +69,7 @@ class Keys:
                 return '', ''
             text = run[:error.start].decode()
             self._cut(error.start)
-        return 'text', text
+        return 'text', MARK.sub('\ufffd', text)
 
     def _escape(self, b):
         if len(b) == 1:
@@ -143,12 +144,14 @@ def before(text, i):
     return max(i, 0)
 
 
-TAB = 4
+TAB, IMAGES = 4, chr(FIRST)
 
 
-def drawn(text):
-    """A tab stays one in the text, is always this wide in the box and copies as a tab"""
-    return text.replace('\t', SOURCE % 1 + ' ' + (SOURCE % 0 + ' ') * (TAB - 1))
+def drawn(text, before=0):
+    """A tab stays one in the text, is always this wide in the box and copies as a tab.
+    before: how many images there are in front of this part of the text"""
+    return spelled(text.replace('\t', SOURCE % 1 + ' ' + (SOURCE % 0 + ' ') * (TAB - 1)),
+                   before, TEAL, '\x1b[39m')
 
 
 def flat(text):
@@ -172,7 +175,11 @@ class Editor:
 
     def shown(self, a, b):
         """That part of the text as the screen has it"""
-        return drawn(self.text[a:b])
+        part = self.text[a:b]
+        return drawn(part, len(MARK.findall(self.text, 0, a)) if MARK.search(part) else 0)
+
+    def wide(self, a, b):
+        return width(Editor.shown(self, a, b))
 
     def __init__(self, text='', at=None):
         self.killed = ''
@@ -214,6 +221,14 @@ class Editor:
         self.at = a + len(text)
         self.run = (size, self.at, now) if typed and not big else None
 
+    def swap(self, old, new):
+        """Not typed, so the cursor stays with what it was at"""
+        for a in reversed([m.start() for m in re.finditer(re.escape(old), self.text)]):
+            at, self.run = self.at, None
+            self._splice(a, a + len(old), new)
+            self.at = at if at <= a else at + len(new) - len(old)
+        self.run = None
+
     def _step(self):
         self.steps.append([])
         del self.steps[:-self.UNDOS]
@@ -237,11 +252,15 @@ class Editor:
         if step < 0:
             while i and not self.text[i - 1].isalnum():
                 i -= 1
+                if MARK.match(self.text[i]):
+                    return i
             while i and self.text[i - 1].isalnum():
                 i -= 1
         else:
             while i < len(self.text) and not self.text[i].isalnum():
                 i += 1
+                if MARK.match(self.text[i - 1]):
+                    return i
             while i < len(self.text) and self.text[i].isalnum():
                 i += 1
         return i
@@ -253,17 +272,21 @@ class Editor:
 
     def layout(self, limit):
         """Visual rows as (start, end), a cursor past the last cell going to a new row"""
-        rows, start = [], 0
+        rows, start, images = [], 0, 0
         for line in self.text.split('\n'):
             at, used = start, 0
             for i, ch in enumerate(line, start):
-                w = TAB if ch == '\t' else cell(ch)
-                if used + w > limit:
+                if ch < IMAGES:
+                    w = TAB if ch == '\t' else cell(ch)
+                else:
+                    images += 1
+                    w = len(f'[Image {images}]')
+                while used and used + w > limit:
                     # Break after the last space when the row has one
                     space = self.text.rfind(' ', at, i)
                     cut = space + 1 if space > at else i
                     rows.append((at, cut))
-                    at, used = cut, width(drawn(self.text[cut:i]))
+                    at, used = cut, self.wide(cut, i)
                 used += w
             rows.append((at, start + len(line)))
             start += len(line) + 1
@@ -282,7 +305,7 @@ class Editor:
         if not 0 <= i + step < len(rows):
             return False
         if self.column is None:
-            self.column = width(drawn(self.text[rows[i][0]:self.at]))
+            self.column = self.wide(rows[i][0], self.at)
         self.at = self.under(rows, i + step, self.column)
         return True
 
@@ -292,7 +315,7 @@ class Editor:
         used, at = 0, a
         while at < b:
             to = after(self.text, at)
-            used += width(drawn(self.text[at:to]))
+            used += self.wide(at, to)
             if used > column:
                 break
             at = to

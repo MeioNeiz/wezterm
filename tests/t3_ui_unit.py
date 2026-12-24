@@ -16,6 +16,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO/'fleet'))
 import t3_client  # noqa: E402
+import t3_images  # noqa: E402
 import t3_input  # noqa: E402
 import t3_link  # noqa: E402
 import t3_safety  # noqa: E402
@@ -33,6 +34,8 @@ from t3_view import (  # noqa: E402
 
 # Not whoever runs this: their editorMode would turn typing into commands
 t3_vim.SETTINGS = Path(os.devnull)
+# Nor their clipboard
+t3_images.WINDOWS = Path(os.devnull)/'none'
 SID = '00000001-0000-4000-8000-000000000000'
 
 
@@ -3014,6 +3017,29 @@ class Recall(Busy):
             app.key('key', 'enter')
             self.assertEqual(len(told), sent)
             self.assertEqual(app.editor.text, '' if sent else 'and this')
+
+    def test_a_lost_answer_lets_no_message_past_the_held_ones(self):
+        """Asked again, what T3 has answered is not: they may be held once more by then"""
+        go, say = 'queue.resume', 'message.dispatch'
+        for lost, want in ((go, [go, go, say]), (say, [go, say, say])):
+            app, told = self.queue('one', queueHeld=True), []
+            app.thread.runs['run']['status'] = 'completed'
+            app.guard = lambda *a: lambda: None
+            app.do = lambda run, done: done(self.tried(run))
+            app.client.link_up = threading.Event()
+
+            def command(kind, cid=None, **kw):
+                told.append((kind, cid))
+                if kind == lost and [k for k, _ in told].count(lost) == 1:
+                    raise t3_client.Uncertain('no answer')
+            app.client.command = command
+            app.key('text', 'and this')
+            app.key('key', 'enter')
+            self.assertEqual([m['state'] for m in app.sending], ['unconfirmed'])
+            app.on_t3('link', True)
+            self.assertEqual([kind for kind, _ in told], want)
+            self.assertEqual(len({cid for kind, cid in told if kind == say}), 1)
+            self.assertEqual((app.sending, app.editor.text), ([], ''))
 
     def test_one_sent_between_two_turns_is_for_the_next(self):
         app = self.queue('one')

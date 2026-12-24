@@ -9,6 +9,7 @@ import subprocess
 import time
 
 from t3_client import T3Error
+from t3_images import spelled
 from t3_input import Editor, flat
 from t3_view import (
     BLUE, BOLD, DIM, FAINT, MAUVE, RESET, TEXT, USER_BG, clean, clip, fit, trim, width)
@@ -282,7 +283,7 @@ class Lists:
                 if self.editor.text.strip() and not self.from_history():
                     self.clear(self.editor.text)
                 self.lay_by()
-                self.editor.set(rows[min(s['at'], len(rows) - 1)])
+                self.editor.set(self.with_images(rows[min(s['at'], len(rows) - 1)]))
         elif kind == 'key':
             s['filter'].key(key)
             s['at'] = 0
@@ -295,7 +296,7 @@ class Lists:
         out = [clip(f' {BOLD}{MAUVE}Sent here{RESET}  {DIM}'
                     f'↑ ↓ choose · enter puts it in the box · esc back{RESET}', w)]
         for i, text in enumerate(rows[start:start + room], start):
-            line = ' '.join(clean(text).split())
+            line = ' '.join(clean(spelled(text)).split())
             out.append(f' {USER_BG + BLUE + "❯" if i == s["at"] else " "} {TEXT}{trim(line, w - 4)}'
                        f'{RESET}')
         return out if rows else out + [f' {DIM}No matches{RESET}']

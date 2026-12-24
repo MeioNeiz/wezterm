@@ -112,7 +112,8 @@ class Update:
         t = self.thread
         return bool(t and t.loaded and not (
             self.starting or self.sending or self.taking or self.lost or self.posting or self.later or
-            self.changing or self.early or self.recall or self.keys.buffer) and
+            self.changing or self.early or self.recall or self.keys.buffer or
+            self.on_worker or self.image_reads or self.image_fetching) and
             self.client.link_up.is_set())
 
     def unused(self, now):

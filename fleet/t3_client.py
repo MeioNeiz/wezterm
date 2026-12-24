@@ -399,6 +399,38 @@ class Client:
         return {'kind': 'snapshot', 'snapshotSequence': 0, 'projection':
                 self.call('orchestration.getThreadProjection', {'threadId': tid})}
 
+    def persist(self, tid, mid, images):
+        """[(name, type, picture)] as attachments for the message with that id. Asked again T3
+        gives the same ones. Each in its own request, which is large enough"""
+        out = []
+        for name, kind, data in images:
+            out += self.call('assets.persistChatAttachments', {
+                'threadId': tid, 'messageId': mid, 'attachments': [{
+                    'type': 'image', 'name': name, 'mimeType': kind, 'sizeBytes': len(data),
+                    'dataUrl': f'data:{kind};base64,{base64.b64encode(data).decode()}'}]
+            }, timeout=60)['attachments']
+        return out
+
+    def attachment(self, aid, seconds=20):
+        """What a message was sent with, in that time or not at all"""
+        end, parts = time.monotonic() + seconds, []
+        path = self.call('assets.createUrl', {
+            'resource': {'_tag': 'attachment', 'attachmentId': aid}}, seconds)['relativeUrl']
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(runtime(self.base)['origin'] + path,
+                             timeout=max(end - time.monotonic(), 0.1)) as reply:
+                while part := reply.read1(1 << 20):
+                    parts.append(part)
+                    if time.monotonic() > end:
+                        raise TimeoutError('it takes too long')
+                data, whole = b''.join(parts), reply.headers.get('Content-Length')
+                if whole and len(data) != int(whole):
+                    raise OSError('it broke off')  # read1() just ends
+        except OSError as error:
+            raise T3Error(f'T3 did not give an image back: {error}') from None
+        return data
+
     def _subscribe(self, name, tag, payload):
         self._request(tag, payload, lambda r: self.streams.__setitem__(r, name))
 
@@ -436,12 +468,12 @@ class Client:
         return True
 
 
-def message(client, tid, mid, text, command_id, mode=None, by='agent', **more):
+def message(client, tid, mid, text, command_id, mode=None, by='agent', attachments=(), **more):
     """Give a thread one message: as its next turn, or as `mode` says. The same `command_id`
     again is the same message to T3, so a lost reply may be asked for once more"""
     return client.command('message.dispatch', command_id, threadId=tid, messageId=mid, text=text,
-                          attachments=[], dispatchMode=mode or {'type': 'queue_after_active'},
-                          createdBy=by, creationSource='web', **more)
+                          attachments=list(attachments), createdBy=by, creationSource='web',
+                          dispatchMode=mode or {'type': 'queue_after_active'}, **more)
 
 
 def interrupted(result):

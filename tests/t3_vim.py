@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent/'fleet'))
+import t3_images  # noqa: E402
 import t3_ui  # noqa: E402
 import t3_vim  # noqa: E402
 from t3_demo import Demo, demo_id  # noqa: E402
@@ -17,6 +18,8 @@ from t3_input import Editor  # noqa: E402
 from t3_view import ANSI  # noqa: E402
 from t3_vim import Vim  # noqa: E402
 
+# Never the clipboard of whoever runs this
+t3_images.WINDOWS = Path(os.devnull)/'none'
 FAMILY = '👩\u200d👧'
 
 

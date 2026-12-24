@@ -961,6 +961,16 @@ def said(text, limit, expanded, colour=''):
     return rows
 
 
+def attached(message):
+    """A line for each attachment. Images are numbered as [Image 1] in the text is"""
+    out, images = [], 0
+    for a in message.get('attachments') or []:
+        images += a.get('type') == 'image'
+        what = f'Image {images}' if a.get('type') == 'image' else 'File, see T3'
+        out.append(f'{what}: {flow(clean(a.get("name") or "no name"))}')
+    return out
+
+
 def heard_block(item, limit, expanded, hue, more=''):
     """No ❯ and no box, which are Jacob's. Copied, it is the text as it came"""
     *parts, last = talk.parts(clean(item.get('text'), raw=True), item.get('messageId'))
@@ -1035,14 +1045,15 @@ def draw(item, limit, expanded, previous=None, accent=TEXT, hue=lambda name: '')
     if kind in HIDDEN:
         return []
     if kind == 'user_message':
-        extra = len(item.get('attachments') or [])
-        extra = f'\n[{extra} attachment{"s" * (extra > 1)}, see T3]' if extra else ''
+        extra = attached(item)
         missed = item.get('missed') or ''
         why = [PEACH + trim(f'  ⎿  {missed}: the turn was stopped first', limit) + RESET
                ] * bool(missed)
         if from_agent(item):
-            return heard_block(item, limit, expanded, hue, extra) + why
-        return user_block(item.get('text', '') + extra, limit, *(DIM, DIM) * (missed == 'Not read')) + why
+            return heard_block(item, limit, expanded, hue, ''.join('\n\n' + r for r in extra)) + why
+        return user_block(item.get('text', ''), limit, *(DIM, DIM) * (missed == 'Not read')) + [
+            f'{SKIP}{USER_BG}{DIM}  {row}{" " * (limit - 2 - width(row))}{RESET}'
+            for row in (trim(row, limit - 4) for row in extra)] + why
     if kind == 'assistant_message':
         if not item.get('text'):
             return []

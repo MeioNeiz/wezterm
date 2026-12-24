@@ -24,6 +24,7 @@ from t3_client import (Client, GONE_IN, T3Error, Uncertain, Unsent, VERIFIED, ne
                        wait_until)
 import t3_link  # noqa: E402
 from t3_link import Pane  # noqa: E402
+from t3_images import MARK, Images, spelled  # noqa: E402
 from t3_input import Editor, Keys, drawn, flat  # noqa: E402
 from t3_accounts import (  # noqa: E402
     Accounts, colour as identity_colour, named_colour, pins)
@@ -62,6 +63,8 @@ HELP = '''**Sending**
   only writes is cut short
 - ctrl-s: put the text aside. Again: bring it back
 - shift-enter, alt-enter or ctrl-j: new line
+- ctrl-v: the image on the clipboard. An image file dropped here, or its path pasted, goes
+  in as the image too. Backspace takes it out whole
 - up: takes back what is queued, all of it, to edit: enter sends it, tab queues it again.
   With nothing queued, earlier messages and cleared text. Down brings the draft back
 - alt-q: send a queue held by a stop
@@ -227,7 +230,10 @@ class Drafts:
             self.condition.notify()
         if self.writer:
             self.writer.join()
-        self.lock.close()
+        if not self.lock.closed:
+            # Not by closing alone: a process that is being started has a copy till it runs
+            fcntl.flock(self.lock, fcntl.LOCK_UN)
+            self.lock.close()
 
     def discard(self):
         self.close()
@@ -240,7 +246,7 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 ID = re.compile(rf'(\s*)[\'"`]?\b((?:[\w-]+:)*{UUID}(?::[\w-]+)*)[\'"`]?')
 
 
-class App(Setup, Select, Lists, Reading, Update):
+class App(Setup, Select, Lists, Reading, Update, Images):
     def __init__(self, client, want=None, mail=None):
         self.client, self.want, self.mail = client, want, mail
         self.events = queue.SimpleQueue()
@@ -258,6 +264,7 @@ class App(Setup, Select, Lists, Reading, Update):
         self.thread = self.drafts = self.pane_link = None
         self.editor = Editor()
         self.sending, self.lost = [], []
+        self.on_worker = {}  # by mid, those whose answer is to come, whatever thread is open
         self.running, self.dirty = True, True
         self.link = 'connecting'
         self.notice, self.notice_until = '', 0
@@ -270,6 +277,7 @@ class App(Setup, Select, Lists, Reading, Update):
         self.setup_lists()
         self.setup_reading()
         self.setup_update()
+        self.setup_images()
         self.stash, self.before, self.cleared, self.recalled = '', '', [], None
         self.asked, self.ask_top, self.ask_page = None, 0, 0
         self.focus = None
@@ -404,11 +412,19 @@ class App(Setup, Select, Lists, Reading, Update):
         self.given, self.stop_next, self.eager, self.left = set(), set(), {}, set()
         self.early = None
         self.search = self.shut = None
-        kept = drafts.load() if kept is None else kept
+        kept = self.read_since(drafts.load() if kept is None else kept)
         self.editor = editor(kept.get('draft', ''), kept.get('at'))
         self.recipient = self.kept_recipient(kept)
         # Whether these arrived is only known once the history is here
-        self.lost, self.taking, self.ask_again = kept.get('sending', []), None, None
+        self.lost, self.sending, self.taking, self.ask_again = [], [], None, None
+        for m in kept.get('sending') or []:
+            still = self.on_worker.get(m['mid'])
+            if still:
+                still['text'] = m['text']
+                self.given.add(m['mid'])
+                if still.get('now'):
+                    self.eager.setdefault(m['mid'])
+            (self.sending if still else self.lost).append(still or m)
         self.untaken = kept.get('taking') or []
         self.half_answers = kept.get('answers') or []
         self.fill_in(self.half_answers)
@@ -445,7 +461,7 @@ class App(Setup, Select, Lists, Reading, Update):
         # Never from under his fingers: an enter was meant for what was there before
         if time.monotonic() - self.last_key < QUIET or not self.drafts.take():
             return
-        kept = self.drafts.load()
+        kept = self.read_since(self.drafts.load())
         text, stash = kept.get('draft') or '', kept.get('stash') or ''
         used = self.editor.text or self.before or self.recipient or self.from_history()
         self.cleared = [*(list(c) for c in kept.get('cleared') or []), *self.cleared][-20:]
@@ -714,6 +730,9 @@ class App(Setup, Select, Lists, Reading, Update):
         text, t = self.editor.text, self.thread
         if not t or not text.strip() and not self.starting:
             return
+        if MARK.search(text) and (self.recipient or text.startswith('/mail ')):
+            self.say('A message to an agent cannot have an image: delete it to send')
+            return
         if self.recipient:
             self.mail_send(text, self.recipient)
             return
@@ -844,6 +863,7 @@ class App(Setup, Select, Lists, Reading, Update):
 
     def dispatch(self, message):
         message['state'] = 'sending'
+        self.on_worker[message['mid']] = message
         self.given.add(message['mid'])
         # T3 then decides, as the turn may have ended: steer, queue or start. Never past one
         # that waits in its queue: this one then waits there too, for hurry()
@@ -860,18 +880,25 @@ class App(Setup, Select, Lists, Reading, Update):
             # T3 writes the title from the message, and keeps this one when it cannot
             intent['titleSeed'] = self.seeded[t.id] = message['seed']
         tid, guard = self.thread.id, self.guard(message['cold'])
+        given = message['text']  # an image that fails is taken out of the message's own
 
         def run():
+            text = self.once_read(given)
             # A repeat of a command T3 may already have is not a new message to refuse
             if not message.get('tried'):
                 guard()
-                if message.get('held'):
-                    self.release(tid)
-                message['tried'] = True
-            return t3_client.message(self.client, tid, message['mid'], message['text'],
-                                     message['cid'], message['mode'], by='user', **intent)
+            if 'attachments' not in message:
+                message['attachments'] = self.hand_over(tid, message['mid'], text)
+            if message.get('held'):
+                self.release(tid)
+                message['held'] = False
+            message.setdefault('tried', True)
+            return t3_client.message(self.client, tid, message['mid'], spelled(text),
+                                     message['cid'], message['mode'], by='user',
+                                     attachments=message['attachments'], **intent)
 
         def done(result):
+            self.on_worker.pop(message['mid'], None)
             if message not in self.sending:
                 return
             if isinstance(result, Uncertain):
@@ -894,8 +921,8 @@ class App(Setup, Select, Lists, Reading, Update):
                     self.dirty = True
                 else:
                     self.say(f'not sent: {result}', 30)
-        self.do(run, lambda r: (message.update(tried='unsure') if isinstance(r, Uncertain)
-                                else None, done(r)))
+        self.do(run, lambda r: (message.update(tried='unsure') if message.get('tried')
+                                and isinstance(r, Uncertain) else None, done(r)))
 
     def slash(self, text):
         if text == '/help':
@@ -1054,13 +1081,14 @@ class App(Setup, Select, Lists, Reading, Update):
         return [(run, m) for run, m in rows if m and not from_agent(m)]
 
     def to_edit(self, thread=None):
-        """Those that fit in a box: what was attached in T3's own app would be lost"""
-        return [(run, m) for run, m in self.queued_by_me(thread) if not m.get('attachments')]
+        """Those that fit in a box: a file attached in T3's own app would be lost"""
+        return [(run, m) for run, m in self.queued_by_me(thread)
+                if all(a.get('type') == 'image' for a in m.get('attachments') or [])]
 
     def take_back(self, rows=None):
         """As up in Claude Code: all that I queued, a line each, ahead of the draft"""
         t, tid = self.thread, self.thread.id
-        if self.taking is not None:
+        if self.taking is not None or self.image_fetching:
             return True
         if rows is None and t.active() and any(not m['now'] for m in self.sending):
             # Jobs run in order: T3 has it by then, and the screen may not know yet
@@ -1074,6 +1102,9 @@ class App(Setup, Select, Lists, Reading, Update):
         rows = self.to_edit() if rows is None else rows
         if not rows:
             return False
+        if any(m.get('attachments') for _, m in rows):
+            self.fetch_back(rows)
+            return True
         # On disk before T3 lets go of it: settle() finds it there if this window ends now
         self.taking = [dict(run=run['id'], mid=run['userMessageId'], text=m['text'])
                        for run, m in rows]
@@ -1819,6 +1850,11 @@ class App(Setup, Select, Lists, Reading, Update):
         if (kind, value) == ('key', 'm-c'):
             self.freeze()
             return
+        if (kind, value) == ('key', 'c-v') and not (self.help or self.review or self.show_mail):
+            self.take_image()
+            return
+        if kind == 'paste' and self.image_box():
+            value = self.dropped(value)
         if self.posting:
             # Keep the terminal responsive while delivery is pending.
             if kind == 'wheel' or value in ('pgup', 'pgdn'):
@@ -2066,7 +2102,7 @@ class App(Setup, Select, Lists, Reading, Update):
         if self.recall >= len(rows):
             self.go_back()
         else:
-            self.recalled = rows[self.recall]
+            self.recalled = self.with_images(rows[self.recall])
             e.set(self.recalled)
 
     def picks(self):
@@ -2655,7 +2691,7 @@ class App(Setup, Select, Lists, Reading, Update):
             blocks.append(heard_lines(m, word, w, self.hue, self.queued_sender(m))
                           if from_agent(m) else user_block(m.get('text'), w, DIM, DIM))
         for m in self.sending:
-            blocks.append(user_block(m['text'], w, DIM, DIM) + [
+            blocks.append(user_block(spelled(m['text']), w, DIM, DIM) + [
                 note('Not confirmed by T3 yet', YELLOW)] * (m['state'] == 'unconfirmed'))
         rows, most = [row for block in blocks for row in block], max(self.size[0] // 4, 4)
         if len(rows) > most:
@@ -2737,7 +2773,7 @@ class App(Setup, Select, Lists, Reading, Update):
             box.append(join + aside(lead) + editor.shown(a, b))
         if not editor.text:
             box[0] += FAINT + fit(hint, w - 3) + RESET
-        x = 2 + width(drawn(editor.text[rows[at][0]:editor.at]))
+        x = 2 + editor.wide(rows[at][0], editor.at)
         self.boxed = box, editor, rows, start
         return box, (at - start, x)
 

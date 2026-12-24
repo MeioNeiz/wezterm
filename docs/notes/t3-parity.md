@@ -19,7 +19,7 @@ app-server built from codex 0.180.0's own schema, so it shows what T3 sends, not
 | 2 other provider | `thread.model-selection.set` | operate | works, both ways | small | new session, see below |
 | 3 slash and skills | `server.refreshProviders` | read | works; Codex works | medium | ask per folder |
 | 4 @file search | `projects.searchEntries` | filesystem:read | refused | small | use `git ls-files` |
-| 5 image | `assets.persistChatAttachments` | operate | works; Codex not tried | medium | 10MB each |
+| 5 image | `assets.persistChatAttachments` | operate | works; Codex works | medium | 10MB each |
 | 6 search all threads | `orchestration.searchThreads` | read | works | small | not titles |
 | 6 search one thread | `orchestration.searchThread` | read | works | medium | gives places, no text |
 | 7 rename | `thread.metadata.update` | operate | works | small | |
@@ -134,7 +134,7 @@ Tried Claude, second Claude instance, third with its own home, Codex, back to Cl
 
 - Anything with a real Claude or Codex. For the one real trial thread: does Claude expand
   `@README.md`? T3 passes it on unchanged
-- Codex: images, subagents, background tasks, suggestions, limits (the fake showed "unsupported")
+- Codex: subagents, background tasks, suggestions, limits (the fake showed "unsupported")
   and rollback, where T3 accepted the command and the fake's `thread/read` was too poor for it
 - `subagent.stop`: T3 sent `stop_task`, the fake ignores it
 - Claude hooks, MCP and `/compact` beyond the text reaching the agent

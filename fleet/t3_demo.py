@@ -139,7 +139,7 @@ class Demo:
         self.data = samples()
         self.base = 'offline-demo'
         self.accounts = Known()
-        self.active, self.began = {}, time.time()
+        self.active, self.began, self.images = {}, time.time(), {}
         self.lock = threading.RLock()
         self.mail = [dict(id=sample_id(f'mail/{i}'), at=time.time() - ago, text=text, state=state,
                           to=MAC, **{'from': dict(kind='t3', id=demo_id('claude'), host='pc',
@@ -258,6 +258,16 @@ class Demo:
     def set_interaction(self, tid, mode):
         self.change(tid, interactionMode=mode)
 
+    def persist(self, tid, mid, images):
+        with self.lock:
+            out = [dict(type='image', id=f'{mid}/{i}', name=name, mimeType=kind,
+                        sizeBytes=len(data)) for i, (name, kind, data) in enumerate(images)]
+            self.images.update(zip([a['id'] for a in out], [data for *_, data in images]))
+        return out
+
+    def attachment(self, aid, seconds=0):
+        return self.images[aid]
+
     def diff(self, tid, start, end):
         return [('', PATCH if tid in (demo_id('claude'), demo_id('codex')) else '')]
 
@@ -284,7 +294,8 @@ class Demo:
                 self.active[tid] = cid
                 i = len(p['turnItems'])
                 p['turnItems'] += [dict(id=str(i), ordinal=i, type='user_message',
-                                        text=fields['text']),
+                                        text=fields['text'],
+                                        attachments=fields.get('attachments') or []),
                                    dict(id=str(i+1), ordinal=i+1, type='assistant_message', text='')]
                 p['runs'].append(dict(id=cid, ordinal=len(p['runs']) + 1,
                                       requestedAt=stamp(), status='running'))

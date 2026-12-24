@@ -75,7 +75,8 @@ Claude Code 2.1.357 in tmux, Haiku writing a long reply, two or more messages qu
 
 Ours is the same, but for: rows end at a quarter of the window; enter after up is read by the
 running turn, tab queues; text just cleared with ctrl-c comes before the queue; what an agent
-sent or has an attachment stays; **esc holds the queue** (alt-q sends it), as it did before.
+sent or has a file stays, an image comes along; **esc holds the queue** (alt-q sends it), as it
+did before.
 
 What is on its way back is on disk before T3 is asked to let go of it (`taking` in the draft's
 file). A window that ends then, or a new one, asks T3 what became of each: cancelled goes in

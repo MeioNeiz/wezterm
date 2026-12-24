@@ -8,6 +8,7 @@ import time
 
 from t3_accounts import CODEX, live_names, naming
 from t3_client import INTERACTION, RUNTIME, T3Error, Uncertain, new_id, wait_until
+from t3_images import MARK
 from t3_input import Editor, flat
 from t3_vim import editor
 from t3_view import (ACTIVE, BLUE, BOLD, DIM, FAINT, MAUVE, RESET, TEXT, USER_BG, Thread, clean,
@@ -323,7 +324,7 @@ class Setup:
                 kept = self.words_file(about['id'], place=about.get('place'))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            text = kept.load().get('text')
+            text = self.read_since(kept.load()).get('text')
             if text and isinstance(text, str):
                 return kept, text
             kept.close()
@@ -513,7 +514,8 @@ class Setup:
     def start(self):
         p = self.panel
         v, text, self.panel = p['values'], self.typed(), None
-        self.begin(dict(base=self.client.base, cid=new_id('cc-t3-ui:'), title=title_of(text),
+        self.begin(dict(base=self.client.base, cid=new_id('cc-t3-ui:'),
+                        title=title_of(MARK.sub('', text)),
                         native=not p['picked'] and bool(p['missing'] or not p['settled']),
                         **v), text=text)
 
