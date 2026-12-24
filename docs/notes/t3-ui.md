@@ -165,6 +165,10 @@ A key to its echo in a pty, 6,000 items, PC under heavy load, median/p99: 0.3/8 
 not. It was 37/47 before a key redrew only the box. WezTerm's own drawing is not in it. Again:
 `tests/t3_ui_perf.py`. 24 Dec, load 17: 0.6/1.5 ms, before and after that day's changes alike.
 
+A thread of 400 turns with the real Claude (his longest has 322), 200 with Codex, model on
+loopback: opens in 0.7 s, the list of `/rewind` in 0.2 s, a fork in 0.1 s, back over 200 turns or
+all of them in 0.5 s.
+
 ## Not there
 
 - The change itself in Claude's permission to change a file: T3 has only the name until it is

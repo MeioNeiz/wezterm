@@ -4977,6 +4977,30 @@ class Rewinding(Pointer):
         app.key('key', 'down')
         self.assertEqual(app.editor.text, '')
 
+    def test_the_question_offers_a_fork_only_where_there_is_one(self):
+        for ups, status, words in ((2, 'completed', 'Tab forks there'),
+                                   (3, 'completed', '/new starts afresh'),
+                                   (2, 'interrupted', '/new starts afresh')):
+            app = self.talk()
+            app.thread.runs['run1']['status'] = status
+            app.open_back()
+            for _ in range(ups):
+                app.key('key', 'up')
+            app.key('key', 'enter')
+            self.assertIn(f'as they are. {words} instead, and nothing goes',
+                          ' '.join(' '.join(self.paint(app)).split()))
+            app.key('key', 'tab')
+            self.assertEqual(bool(self.asked(app)), words[0] == 'T', app.notice)
+            # The same where T3 cannot go back
+            app = self.talk()
+            app.thread.runs['run1']['status'] = status
+            app.thread.checkpoints.clear()
+            app.open_back()
+            app.rewind['at'] = len(app.rewind['rows']) - ups
+            app.key('key', 'enter')
+            self.assertIn('cannot go back', app.notice)
+            self.assertEqual('tab forks' in app.notice, words[0] == 'T')
+
     def test_never_with_the_files(self):
         for path in (REPO/'fleet').glob('t3_*.py'):
             for given in re.findall(r'restoreFiles\W+(\w+)', path.read_text()):
@@ -5392,6 +5416,77 @@ class Rewinding(Pointer):
         self.assertIn('/new', app.notice or '/new')
         app.open_panel('new')
         self.assertIn('for the new one', app.typed())
+
+    def test_what_he_cleared_there_too(self):
+        app = self.new_thread('for the new one')
+        app.key('key', 'c-c')
+        app.key('key', 'esc')
+        self.assertIn('for the new one', app.unsent)
+
+    def test_a_draft_there_under_an_earlier_message(self):
+        for key in ('esc', 'tab'):
+            for more in ('', '!'):
+                app = self.new_thread('cleared')
+                for kind, value in (('key', 'c-c'), ('text', 'my draft'), ('key', 'up'),
+                                    ('text', more), ('key', key)):
+                    if value:
+                        app.key(kind, value)
+                self.assertIn('my draft', app.unsent if more or key == 'tab' else app.editor.text)
+                self.assertEqual('cleared!' in app.unsent, bool(more) and key == 'esc')
+
+    def test_ctrl_c_in_the_picker(self):
+        app = self.talk()
+        app.key('key', 'c-p')
+        app.key('text', 'g')
+        app.key('key', 'c-c')
+        self.assertEqual((app.picker, app.running), (False, True))
+        # No thread under it: as elsewhere, first the words, then twice
+        app.leave()
+        app.picker = True
+        app.key('text', 'g')
+        for text, running in ('', True), ('', True), ('', False):
+            app.key('key', 'c-c')
+            self.assertEqual((app.filter.text, app.running), (text, running))
+
+    def test_the_draft_under_an_earlier_message_that_was_changed(self):
+        app = self.talk()
+        app.editor.set('my draft')
+        for kind, value in (('key', 'up'), ('text', '!'), ('key', 'c-c'), ('key', 'up')):
+            app.key(kind, value)
+        self.assertEqual(app.editor.text, 'third!')
+        app.key('key', 'up')
+        self.assertEqual(app.editor.text, 'my draft')
+
+    def test_an_answer_cleared_with_ctrl_c(self):
+        app = self.words_for_a_question()
+        app.key('key', 'c-c')
+        app.key('key', 'tab')
+        app.key('key', 'up')
+        self.assertEqual(app.editor.text, 'own words')
+
+    def test_an_image_that_t3_has_no_more(self):
+        """The mark of an earlier message's image is words again before going back is over"""
+        for refused in (False, True):
+            app = self.talk()
+            app.cache_folder().mkdir(parents=True, exist_ok=True)
+            app.thread.turnItems['i4'].update(
+                text='[Image 1] third', attachments=[dict(id='x', type='image', name='x.png')])
+            app.client.attachment = Mock(side_effect=t3_client.T3Error('gone'))
+            self.go(app)
+            for ready in list(app.image_reads.values()):
+                ready.wait(5)
+            self.process_done(app)
+            if refused:
+                self.turn(app, 'from elsewhere')
+            self.job(app)
+            self.assertEqual(app.editor.text, '' if refused else '[Image 1] third')
+            self.assertEqual(app.cleared, [] if refused else [[2, '[Image 1] third']])
+
+    def process_done(self, app):
+        while not app.events.empty():
+            kind, done, result = app.events.get()
+            if kind == 'done':
+                done(result)
 
     def test_it_is_on_disk_at_once(self):
         app = self.new_thread('for the new one')
@@ -7516,6 +7611,7 @@ sys.path.insert(0, os.environ['FLEET'])
 import t3_ui, t3_update
 from types import SimpleNamespace as Some
 if os.environ.pop(t3_update.SAID, ''):
+    assert os.environ.pop(t3_update.BEFORE) == 'b'
     print('starting', flush=True)
     time.sleep(0.5)
     other = t3_ui.Drafts('test', 'b', os.environ['CACHE'])
@@ -7526,7 +7622,8 @@ else:
     drafts = t3_ui.Drafts('test', 'a', os.environ['CACHE'])
     print(drafts.mine, flush=True)
     sys.stdin.readline()
-    t3_update.Update.replace(Some(thread=Some(id='a'), remember='', drafts=drafts))
+    t3_update.Update.replace(Some(
+        thread=Some(id='a'), remember='', previous='b', drafts=drafts))
 '''
         with tempfile.TemporaryDirectory() as d, patch.object(t3_ui.Drafts, 'FREE', 0):
             script = Path(d)/'again.py'

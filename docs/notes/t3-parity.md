@@ -115,6 +115,8 @@ Tried Claude, second Claude instance, third with its own home, Codex, back to Cl
 
 - **getThreadProjection leaves old items out and does not say so.** `client.projection()` says "a
   thread as it is now": right for its state, wrong for its history. Only `agent_mail.py` uses it
+- 400 turns, 24 Dec: `subscribeThread` still sends all of them; the projection has the newest 26
+  that count (not those gone back over) and every queued one, so state and cold are right by it
 - Older items: GET `/api/orchestration/threads/<id>/history?cursor=<historyCursor>` with the bearer
   token and header `x-t3-orchestration-protocol: 2` (400 without). Gives items, nextCursor,
   hasMoreHistory. Pages plus snapshot held every item

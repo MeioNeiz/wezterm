@@ -713,8 +713,10 @@ class Setup:
             self.say('Still starting it')
             return
         unsure = self.starting['state'] == 'unsure'
-        text = '\n\n'.join([m['text'] for m in self.sending] +
-                           [self.stash, self.editor.text]).strip()
+        # What up had too: its file goes
+        text = '\n\n'.join(filter(None, (
+            *(x for _, x in self.cleared), *(m['text'] for m in self.sending), self.stash,
+            self.before, '' if self.from_history() else self.editor.text))).strip()
         self.sending = []
         self.drop_start()
         self.notice = ''

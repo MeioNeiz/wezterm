@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 LOOK, SETTLED = 2, 5  # s between looks, and how long the files must have been left alone
 QUIET, QUIET_DRAFT = 5, 25  # s without a key, without and with something in the box
 SAID = 'CC_T3_UI_UPDATED'
+BEFORE = 'CC_T3_UI_BEFORE'  # the thread ctrl-g goes back to
 HELD = 'CC_T3_UI_HELD'  # the draft's lock, open across a restart
 
 
@@ -147,6 +148,8 @@ class Update:
     def replace(self, base=None):
         """The same process from its first line, so its pane and its record stay its own"""
         os.environ[SAID] = '1'
+        if self.previous:
+            os.environ[BEFORE] = self.previous
         if self.drafts.mine:
             # However long the start takes, no other window on the thread finds it free
             os.environ[HELD] = str(self.drafts.lock.fileno())

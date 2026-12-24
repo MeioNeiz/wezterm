@@ -9,7 +9,7 @@ import time
 import t3_safety
 from t3_accounts import naming
 from t3_client import Uncertain, Unsent, new_id
-from t3_images import MARK
+from t3_images import MARK, meant
 from t3_setup import SURE
 from t3_view import (
     BLUE, BOLD, DIM, FAINT, MAUVE, RESET, TEXT, USER_BG, YELLOW, Thread, age, clean, epoch, fit,
@@ -47,7 +47,7 @@ def points(t):
         item = said.get(run.get('userMessageId'))
         if not item or from_agent(item) or item.get('creationSource') == 'provider':
             continue
-        # T3 leaves out old turns, so the first one here need not be the first there is
+        # T3 sends us all turns. Should it ever cut them, the first here is not the first there is
         sure = last or known.issuperset(range(1, run['ordinal']))
         out.append(dict(id=item['messageId'], text=item.get('text') or '', run=run, last=last,
                         first=bool(sure and not last), at=epoch(run.get('requestedAt')),
@@ -183,7 +183,7 @@ class Rewind:
                 self.close_back()
             elif not row['mark']:
                 self.say('T3 cannot go back to before that one' +
-                         ' · tab forks there' * bool(row['last']))
+                         ' · tab forks there' * self.forks(row))
             elif not b['asked']:
                 b['asked'], self.sure_at = True, time.monotonic() + SURE
             elif self.sure():
@@ -198,6 +198,12 @@ class Rewind:
         gone = {r['id'] for r in self.thread.runs.values() if r['ordinal'] >= row['run']['ordinal']}
         return [i for i in self.thread.items() if i.get('runId') in gone]
 
+    def forks(self, row):
+        """Whether a turn before it was finished, which is where a fork starts"""
+        return bool(row['last']) and any(
+            r['status'] == 'completed' and r['ordinal'] <= row['last']['ordinal']
+            for r in self.thread.runs.values())
+
     def back_question(self, row):
         mine = others = theirs = 0
         for i in self.lost_with(row):
@@ -210,9 +216,10 @@ class Rewind:
                  *[f"{theirs} of the agent's"] * bool(theirs),
                  *[f'{others} from other agents'] * bool(others)]
         go = 'go' if mine + theirs + others != 1 else 'goes'
+        other = 'Tab forks there' if self.forks(row) else '/new starts afresh'
         return (f'Enter again goes back for good: {", ".join(parts[:-1])}'
                 f'{" and " * bool(parts[1:])}{parts[-1]} {go}. Files stay as they are. '
-                'Tab forks there instead, and nothing goes')
+                f'{other} instead, and nothing goes')
 
     def back_rows(self, w, h):
         b = self.rewind
@@ -292,6 +299,10 @@ class Rewind:
         self.close_back()
         self.going, self.going_in, guard = 'Going back…', tid, self.guard(True)
 
+        def as_read(x):
+            # Meanwhile an image may have turned out to be gone, and its mark is words again
+            return meant(self.images_folder(), x)
+
         def still_so(cid):
             now = self.as_it_is(tid)
             if now.thread.get('rollbackRequestId') == cid:
@@ -318,7 +329,11 @@ class Rewind:
                 if isinstance(result, (No, t3_safety.Refused)) and \
                         not any(r['status'] == 'rolled_back' for r in t.runs.values()
                                 if r['id'] in gone):
-                    self.cleared = [c for c in self.cleared if not any(c is m for m in mine)]
+                    kept = list(self.cleared)
+                    for n, x in mine:
+                        if [n, as_read(x)] in kept:
+                            kept.remove([n, as_read(x)])
+                    self.cleared = kept
                 self.say(f'Did not go back: {self.named(result)}', 20)
                 return
             for r in gone & t.runs.keys():  # its events may come after this
@@ -331,7 +346,7 @@ class Rewind:
                 self.say('Back to before that message · files are as they were · '
                          'up has what went', 15)
                 return
-            self.recalled_now(text, len(mine))
+            self.recalled_now(as_read(text), len(mine))
             self.brought = time.monotonic() + SURE
             self.say('Back to before that message · files are as they were')
         self.do(run, done)

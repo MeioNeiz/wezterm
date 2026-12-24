@@ -35,7 +35,7 @@ from t3_rewind import Rewind  # noqa: E402
 from t3_read import REFUSALS, UNREAD, Reading, letters, row_after  # noqa: E402
 from t3_select import Select  # noqa: E402
 from t3_subagents import Subagents  # noqa: E402
-from t3_update import HELD, SAID, Update, check  # noqa: E402
+from t3_update import BEFORE, HELD, SAID, Update, check  # noqa: E402
 from t3_vim import editor  # noqa: E402
 from t3_view import (  # noqa: E402
     ANSI, BLUE, BOLD, DIM, FAINT, GREEN, JOIN, SKIP, MAUVE, PEACH, RED, RESET, RULE, Shell, TEAL,
@@ -1484,6 +1484,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             if words:
                 typing.insert(value)
             elif value == 'c-c' and typing.text:
+                self.clear(typing.text)  # up in the box has it, as what is cleared there
                 typing.set('')
             elif value == 'c-d' and not typing.text or not typing.key(value):
                 return False
@@ -2146,7 +2147,11 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             else:
                 self.idle_esc()
         elif value == 'tab' and self.starting:
-            self.open_panel('new', self.editor.text)
+            text = self.editor.text
+            if self.before.strip():  # the draft an earlier message hid
+                self.unsent = '\n'.join(filter(None, (self.unsent, self.before)))
+                self.recall, self.before = None, ''
+            self.open_panel('new', text)
         elif value == 'tab' and e.text.strip() and self.thread and self.reads_now():
             e.to_end()  # Enter leaves vim in INSERT too
             self.submit(later=True)
@@ -2200,7 +2205,10 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
     def clear_or_leave(self):
         if self.editor.text:
             self.editor.killed = self.editor.text
-            self.clear(self.before if self.from_history() else self.editor.text)
+            changed = not self.from_history()
+            self.clear(self.before)  # the draft an earlier message hid
+            if changed:
+                self.clear(self.editor.text)
             self.editor.set('')
             self.leave_until = 0
             self.recall, self.before = None, ''
@@ -2306,8 +2314,14 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             else:
                 self.open_panel('new')
         elif value in ('esc', 'c-p', 'c-c', 'c-d'):
-            if self.thread and value in ('esc', 'c-p'):
+            if self.thread and value != 'c-d':
                 self.picker = False
+            elif value == 'c-c' and self.filter.text:
+                self.filter.set('')
+                self.picked, self.marked = self.first_pick(), None
+            elif value == 'c-c' and time.time() >= self.leave_until:
+                self.leave_until = time.time() + 2
+                self.say('ctrl-c again closes this window', 2)
             elif value != 'c-p':
                 self.running = False
         else:
@@ -3521,6 +3535,7 @@ def main():
         sys.exit(f'cc-t3-ui: {error}' if str(error) else 130)
     if client.version != VERIFIED:
         app.say(f'T3 is {client.version}, this was checked with {VERIFIED}', 6)
+    app.previous = os.environ.pop(BEFORE, None)
     updated = app.new_here = bool(os.environ.pop(SAID, ''))
     failed = run(app, bool(args.new) or updated)
     if app.restarting and not failed:
