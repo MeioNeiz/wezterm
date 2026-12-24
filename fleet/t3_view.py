@@ -11,7 +11,8 @@ import t3_talk as talk
 ACTIVE = ('preparing', 'starting', 'running', 'waiting')
 DONE = ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
 COLLECTIONS = {'checkpoint': 'checkpoints', 'run': 'runs', 'turn-item': 'turnItems', 'runtime-request': 'runtimeRequests',
-               'message': 'messages', 'provider-thread': 'providerThreads'}
+               'message': 'messages', 'provider-thread': 'providerThreads',
+               'provider-session': 'providerSessions'}
 
 RESET = '\x1b[0m'
 BOLD = '\x1b[1m'
@@ -39,6 +40,9 @@ COLUMN = '\x1b[9009;%dm'
 # A click up to the UNLINK copies this kept text
 CLICK, UNLINK = '\x1b[9008;%dm', '\x1b[9002m'
 OPEN = '\x1b[9000;%dm'  # a click opens the thread with that id
+# Round a web address in the rows on the screen, some of which are drawn again. Of no width, and
+# write() makes the terminal's own link of it
+WEB, ENDWEB = '\x1b[9010;%dm', '\x1b[9011m'
 KEPT, NUMBERS, KEEP = {}, {}, 32_000_000
 CONTROL = re.compile('[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]')
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
@@ -174,7 +178,7 @@ def clip(line, limit):
             if used > limit:
                 break
         out.append(token)
-    return ''.join(out) + RESET + UNLINK * ('\x1b[900' in line)
+    return ''.join(out) + RESET + UNLINK * ('\x1b[900' in line) + ENDWEB * ('\x1b[9010' in line)
 
 
 def wrap(text, limit):
@@ -255,6 +259,15 @@ EMPHASIS = [(re.compile(a), b) for a, b in (
     (r'(?<![\w/.-])_(?=[^\s_])([^_\n]+?)(?<=\S)_(?![\w/-]|\.\w)', rf'{SLANT}\1{SLANT}'))]
 
 
+def address(url):
+    """(it, what follows it): a full stop or a bracket after an address ends the sentence"""
+    end = len(url)
+    while end and (url[end - 1] in '.,;:!?\'…' or url[end - 1] in ')]}' and
+                   url.count(url[end - 1], 0, end) > url.count('([{'[')]}'.index(url[end - 1])], 0, end)):
+        end -= 1
+    return url[:end], url[end:]
+
+
 def clickable(text, whole, colour):
     return f'{CLICK % keep(whole)}{colour}{text}{RESET}{UNLINK}'
 
@@ -282,12 +295,18 @@ def inline(text, base='', short=False):
             if len(m['ticks']) > 1 and code[0] == code[-1] == ' ' and code.strip():
                 code = code[1:-1]
             name = short and by_name(code)
-            apart.append(clickable(name, code, BLUE) if name else f'{PEACH}{code}{RESET}')
+            if not name and re.fullmatch(r'https?://[^\s<>]+', code):
+                apart.append(clickable(code, code, PEACH))
+            else:
+                apart.append(clickable(name, code, BLUE) if name else f'{PEACH}{code}{RESET}')
         elif m['label']:
             label = re.sub(r'`([^`]+)`|\*\*(.+?)\*\*', r'\1\2', m['label'])
             apart.append(clickable(by_name(label) or label, m['to'], BLUE))
+        elif m['mark']:
+            apart.append(m['mark'])
         else:
-            apart.append(m['auto'] or m['url'] or m['mark'])
+            url, rest = (m['auto'], '') if m['auto'] else address(m['url'])
+            apart.append(f'{CLICK % keep(url)}{url}{UNLINK}{rest}')
         return f'{APART}{len(apart) - 1}{APART}'
     text = MARKED.sub(set_apart, re.sub(f'[{STRONG}{SLANT}{APART}]', '', text))
     for pattern, by in EMPHASIS:
@@ -755,6 +774,8 @@ class Thread:
                     else:
                         self.timeline = None
                 getattr(self, COLLECTIONS[kind])[payload['id']] = payload
+            elif event['type'] == 'provider-session.detached':
+                self.providerSessions.pop(payload['providerSessionId'], None)
             elif kind == 'thread':
                 if event['type'] == 'thread.deleted':
                     self.ended = 'this thread was deleted'
@@ -868,9 +889,27 @@ class Thread:
             return 'asking'
         if self.active():
             return 'working'
-        if self.provider().get('pendingBackgroundTasks'):
+        if self.in_background():
             return 'parked'
         return 'errored' if self.last_status() == 'failed' else 'idle'
+
+    def in_background(self):
+        """Whether anything goes on after its turn. T3 leaves a native subagent out of the
+        provider's tasks until it is about to end"""
+        if self.provider().get('pendingBackgroundTasks'):
+            return True
+        # Archived, a thread lets go of its session, and one of Codex's stays running for good.
+        # A subagent's own thread never has a session, nor a run
+        return bool(self.providerSessions or not self.runs) and any(
+            i['type'] == 'subagent' and i.get('origin') == 'provider_native' and
+            i.get('status') in ACTIVE and
+            (self.runs.get(i.get('runId')) or {}).get('status') != 'rolled_back'
+            for i in self.turnItems.values())
+
+    def native_subagent(self, key):
+        """The item of the one its provider knows by that id"""
+        return key and next((i for i in self.turnItems.values() if i['type'] == 'subagent' and
+                             (i.get('nativeItemRef') or {}).get('nativeId') == key), None)
 
     def may_have_written(self, ordinal):
         """Did this turn edit a file or run a command, T3's own preparation aside?"""
@@ -1134,7 +1173,11 @@ def sent_block(item, to, limit, hue):
         lost, why = talk.lost(item.get('output'), item['type'] == 'dynamic_tool')
         word = lost and ' ' + lost
         failed = bool(lost)
-    head = f'{BOLD}{RED if failed else TEXT}pane {name}{RESET}' if name.isdigit() else \
+    child, ink = item.get('subagent'), RED if failed else TEXT
+    # No @ for a subagent: some other agent may have that name
+    head = f'{OPEN % keep(child["childThreadId"])}{BOLD}{ink}' \
+        f'{flow(clean(child.get("title")))}{RESET}{UNLINK}' if child else \
+        f'{BOLD}{ink}pane {name}{RESET}' if name.isdigit() else \
         agent_name(name, RED if failed else hue(name))
     rows = said(text, limit, False)
     if failed:
@@ -1199,6 +1242,18 @@ def timed(item, rows, limit, sent=None):
     return [*rows, f'{SKIP}{back}{" " * (limit - len(text))}{FAINT}{text}{RESET}']
 
 
+def notice(item, limit, expanded=False, queued=''):
+    """What woke the agent: something in the background is over, or T3 has cut it short"""
+    mark, colour = {'completed': ('●', GREEN), 'failed': ('✗', RED), 'cancelled': ('■', PEACH)
+                    }.get(item.get('outcome'), ('●', DIM))
+    words = clean(item.get('summary')) or 'Something in the background has changed'
+    if expanded:
+        return bullet(words, limit, mark, colour) + body(item.get('detail'), limit, True)
+    queued = queued and f' · {queued}'
+    return [f'{colour}{aside(mark + " ")}{RESET}{DIM}{trim(flow(words), limit - 2 - len(queued))}'
+            f'{aside(queued)}{RESET}']
+
+
 def draw(item, limit, expanded, previous=None, accent=TEXT, hue=lambda name: ''):
     """Lines for one item. A type this has never heard of still shows, by its name.
     hue: an agent's colour by its name, '' while it is not known"""
@@ -1259,6 +1314,8 @@ def draw(item, limit, expanded, previous=None, accent=TEXT, hue=lambda name: '')
                     enumerate(wrap(tabs(words), limit - 2))] + [f'{SKIP}  {DIM}{status}{RESET}']
         return [f'{YELLOW}{aside("! Permission: ")}{trim(flow(words), limit - 24)}'
                 f'{aside(f" {DIM}{status}")}{RESET}']
+    if kind == 'notification':
+        return notice(item, limit, expanded)
     if kind == 'run_interrupt_result':
         return [f'{PEACH}■ Stopped{RESET}']
     if kind == 'error':

@@ -6,6 +6,7 @@ import os
 import pty
 import re
 import select
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -85,6 +86,12 @@ class Far(unittest.TestCase):
         self.assertIn('orchard-two', out)
         self.assertNotIn('long-gone', out)
         self.assertRegex(out, r'(?m)^\W*pc\b')
+
+    def test_a_longer_row_from_a_newer_machine(self):
+        path = self.home/'far.tsv'
+        path.write_text(path.read_text().replace('\n', '\t4\tmore\n'))
+        out, err = self.once('--all')
+        self.assertIn('orchard-one', out, err)
 
     def test_unreachable_says_so_and_the_rest_stands(self):
         (self.home/'ssh.down').touch()
@@ -177,7 +184,8 @@ class Far(unittest.TestCase):
 
     def test_enter_goes_to_the_tab_that_has_it(self):
         self.script('ps', '#!/bin/bash\n[[ $* == *tty=* ]] && echo "pts/42 python3 /x/cc-far '
-                          'show thread:aa-1"\nexec /usr/bin/ps "$@"\n')
+                          'show thread:aa-1"\n'
+                          f'exec {shutil.which("ps", path="/usr/bin:/bin")} "$@"\n')
         self.panes('/dev/pts/42')
         mux = self.enter_on_the_first()
         self.assertNotIn('spawn', mux)

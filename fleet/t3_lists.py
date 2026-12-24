@@ -8,6 +8,7 @@ import re
 import subprocess
 import time
 
+from t3_bang import is_shell
 from t3_client import T3Error
 from t3_images import spelled
 from t3_input import Editor, flat
@@ -27,6 +28,10 @@ OURS = (('new', 'first message', 'a new thread'), ('model', '', "this thread's m
         ('detach', '', 'leave; the agent keeps running'))
 # Taken as a message with anything after them
 ALONE = ('id', 'usage', 'copy', 'help', 'detach', 'restart', 'rewind', 'branch')
+# What Claude Code and Codex call it. A command or skill of the project with the name goes first
+THEIRS = {'clear': 'a new thread, as /new', 'resume': 'the threads, as ctrl-p',
+          'diff': 'the changes, as ctrl-t', 'status': 'the ids, as /id',
+          'tasks': 'where to see what runs in the background'}
 # In the box of a new thread: these go to its settings
 SETS = (('project', '', 'where it runs'), ('account', '', 'the login it runs on'),
         ('model', '', 'its model'), ('effort', '', 'its effort'))
@@ -128,7 +133,28 @@ class Lists:
             if r['name'] not in names:
                 names.add(r['name'])
                 rows.append(r)
-        return rows
+        return rows + [dict(name=n, hint='', about=a, put='/' + n, ours=True)
+                       for n, a in THEIRS.items() if n not in names and not self.panel]
+
+    def by_their_name(self, text):
+        """True when the box had one of these names and nothing else, and it is done"""
+        name = text[1:]
+        if text[:1] != '/' or name not in THEIRS or \
+                not any(r['name'] == name and r.get('ours') for r in self.commands()):
+            return False
+        self.editor.set('')
+        if name == 'clear':
+            self.open_panel('new')
+        elif name == 'resume':
+            self.open_picker()
+        elif name == 'diff':
+            self.changes()
+        elif name == 'status':
+            self.identify()
+        else:
+            self.say('What runs in the background stands over the box, ctrl-o has each · '
+                     'subagents are in ctrl-p', 12)
+        return True
 
     def file_rows(self, word):
         folder = self.running_in()[1]
@@ -149,7 +175,8 @@ class Lists:
     def typed_word(self):
         """(/ or @, where it starts, the rest of it up to the cursor)"""
         e = self.typed_in()
-        if not e or e.mode not in ('', 'INSERT') or e.text[e.at:e.at + 1].strip():
+        if not e or is_shell(e.text) or e.mode not in ('', 'INSERT') or \
+                e.text[e.at:e.at + 1].strip():
             return None
         m = re.search(r'(?:\A(/)|(?:\A|(?<=\s))(@))([^\s/@][^\s@]*|)\Z',
                       e.text[max(0, e.at - 400):e.at])

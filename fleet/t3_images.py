@@ -409,7 +409,7 @@ class Images:
     def with_images(self, text):
         """An earlier message as it was sent"""
         found = next((i.get('attachments') for i in reversed(self.thread.items())
-                      if i['type'] == 'user_message' and i.get('text') == text), None)
+                      if i['type'] == 'user_message' and self.is_typed(i, text)), None)
         marks = []
         for a in found or []:
             if a.get('type') == 'image':

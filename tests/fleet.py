@@ -782,7 +782,7 @@ esac
         self.coord('result','core',attempt('core'),'done','see core.out',**green)
         self.coord('verify','core','--','grep','-qx','expected','core.out')
         self.coord('dispatch','data','--new','codex')
-        self.assertIn('spawn --pane-id 11',self.log())
+        self.assertIn('move-pane-to-new-tab --pane-id 14 --window-id 1',self.log())
         self.assertIn('CC_CODEX_NAME=meiosim-data',self.log())
         worker=self.extra_codex(14,'meiosim-data')
         data_args=dict(sid=worker,pane=14)

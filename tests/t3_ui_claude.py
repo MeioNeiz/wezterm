@@ -1,5 +1,5 @@
 """The T3 UI with the real Claude Code, its model a script on loopback: no login, no network,
-no tokens. python3 -B tests/t3_ui_claude.py, about 15s. t3_link.unread trusts what Claude does
+no tokens. python3 -B tests/t3_ui_claude.py, about 40s. t3_link.unread trusts what Claude does
 with a message that waits as its turn is stopped: run this after an update of either"""
 import json
 import os
@@ -86,6 +86,37 @@ class Stopped(Case):
         log = '\n'.join(p.read_text() for p in self.server.home.glob('.claude/projects/*/*.jsonl'))
         self.assertIn(r'It said {\"action\": \"accept', log)
 
+    def test_what_may_be_said_next(self):
+        t = self.server.start('hello', 'Hints', mode='approval-required')
+        self.assertTrue(wait_until(lambda: t.runs and not t.active() and not t.queued(), 30))
+        u = self.ui(t.id)
+        u.until('Echo: hello')
+        u.send('hint\r')
+        u.until('❯ check the tests')
+        u.until('tab takes the suggestion')
+        # Not by enter alone, as in Claude Code, and there in a window that opens later
+        u.send('\r')
+        v = self.ui(t.id)
+        v.until('❯ check the tests')
+        self.assertEqual(len(t.runs), 2)
+        v.send('\t now\r')
+        v.until('Echo: check the tests now')
+        self.assertEqual(self.asked()[-2:], ['hint', 'check the tests now'])
+        u.until('Echo: check the tests now')
+        u.until('❯ Message')
+        # Gone with the turn it was for
+        u.send('hint again\r')
+        u.until(lambda s: 'Echo: hint again' in s and 'tab takes the suggestion' in s)
+        u.send('/rewind\r')
+        u.until('Go back')
+        u.send('\x1b[A\r')
+        u.until('Enter again')
+        time.sleep(.8)
+        u.send('\r')
+        u.until('❯ hint again')
+        u.send('\x03')
+        u.until('❯ Message')
+
     def test_back_to_before_a_message_and_a_fork_from_there(self):
         t = self.server.start('hello', 'Gears', mode='approval-required')
         self.assertTrue(wait_until(lambda: t.runs and not t.active() and not t.queued(), 30))
@@ -151,6 +182,19 @@ class Stopped(Case):
         # By this go_before() knows after a lost answer that T3 has it
         self.assertTrue(t.thread['rollbackRequestId'].startswith('cc-t3-ui:'))
 
+    def test_a_command_of_his_reaches_it_with_the_message(self):
+        t = self.server.start('hello', 'Shelled', mode='approval-required')
+        u = self.ui(t.id)
+        u.until('Echo: hello')
+        self.assertTrue(wait_until(lambda: u.pump(.02) or not t.active(), 15))
+        u.send('!echo from here\r')
+        u.until('goes with your next message')
+        u.send('what now\r')
+        u.until('Echo: ')
+        self.assertTrue(wait_until(lambda: self.server.requests()[-1] and any(
+            '<bash-stdout>from here</bash-stdout>' in x and x.endswith('what now')
+            for r in self.server.requests() for x in r.get('said', [])), 15))
+
     def test_a_fork_leaves_out_a_turn_that_was_stopped(self):
         t = self.server.start('hello', 'Cut', mode='approval-required')
         self.assertTrue(wait_until(lambda: t.runs and not t.active() and not t.queued(), 30))
@@ -191,6 +235,172 @@ class Stopped(Case):
         v.until('Echo: more')
         said = self.asked()
         self.assertEqual([said[0], said[1], *said[-2:]], ['hello', 'slower', 'next', 'more'])
+
+
+def call(*calls):
+    """To the scripted model: use these tools, in one go"""
+    return 'call ' + json.dumps(calls)
+
+
+def agent(name, prompt, **more):
+    return ['Agent', dict(description=name, prompt=prompt, subagent_type='general-purpose', **more)]
+
+
+def bash(command, about, **more):
+    return ['Bash', dict(command=command, description=about, **more)]
+
+
+class Subagents(Case):
+    """Claude Code's own. Unasked it puts one in the background, and its turn is over at once"""
+    @classmethod
+    def setUpClass(cls):
+        if not os.environ['T3_TEST_CLAUDE']:
+            raise unittest.SkipTest('no Claude Code here')
+        cls.server = Server(claude=True)
+        cls.addClassCleanup(cls.server.close)
+
+    def begin(self, title, *calls):
+        self.addCleanup(os.environ.pop, 'WEZTERM_PANE', None)
+        os.environ['WEZTERM_PANE'] = '77'
+        self.t = self.server.start(call(*calls), title, mode='approval-required')
+        return self.ui(self.t.id, size=(36, 110))
+
+    def go(self, name):
+        (self.server.home/name).touch()
+
+    def rests(self, u):
+        """The screens until nothing of it runs, for what is only there for a moment"""
+        seen, end = [], time.time() + 15
+        while time.time() < end and not (
+                self.t.state() == 'idle' and '● idle' in u.screen.text()):
+            u.pump(.02)
+            seen.append(u.screen.text())
+        self.assertIn('● idle', u.screen.text())
+        return seen
+
+    def record(self):
+        return json.loads((self.server.home/'.claude/fleet/t3-panes/77.json').read_text())['state']
+
+    def test_two_go_on_after_the_turn(self):
+        u = self.begin('Two', agent('mill', 'hold mill'), agent('barn', 'hold barn'))
+        u.until(lambda s: '◌ 2 subagents · mill · barn' in s and '● parked' in s)
+        self.assertTrue(wait_until(lambda: self.record() == 'shell'))
+        # One opened: the pane is its parent's, and as busy
+        u.send('\x10barn')
+        u.until('└ barn')
+        u.send('\r')
+        u.until(lambda s: 'subagent of @two' in s and '● working' in s and 'hold barn' in s)
+        end = time.time() + 1.5
+        while time.time() < end:
+            u.pump(.05)
+            self.assertEqual(self.record(), 'shell')
+        u.send('\x07')
+        u.until(lambda s: '◌ Agent barn' in s and '● parked' in s)
+        u.send('/rewind\r')
+        u.until('Something of it still runs in the background')
+        u.send('and you\r')
+        u.until('Echo: and you')
+        for name, left in ('mill', '◌ barn'), ('barn', None):
+            self.go(name)
+            seen = []
+            u.until(lambda s: seen.append(s) or f'● Subagent "{name}" finished' in s and
+                    f'● Agent {name}  Echo: hold {name}' in s and (
+                        left in s if left else '● idle' in s), 15)
+            for text in seen:
+                self.assertNotIn('In the background', text)
+                self.assertNotIn('Background task completed', text)
+        self.assertTrue(wait_until(lambda: self.record() == 'idle'))
+        self.assertEqual(u.screen.unknown, [])
+
+    def test_who_asks_for_a_permission(self):
+        u = self.begin('Boss', agent('mill', call(bash('touch a.txt', 'Make a'))),
+                       agent('barn', call(bash('touch b.txt', 'Make b'))))
+        u.until(lambda s: 'Permission · Command' in s and '(1 more after it)' in s)
+        done = []
+        for _ in range(2):
+            u.until('↑↓ to move')
+            text = u.screen.text()
+            name, file = ('mill', 'a.txt') if 'touch a.txt\n' in text else ('barn', 'b.txt')
+            self.assertIn(f'Permission · Command · {name} asks', text)
+            self.assertFalse((self.server.repo/file).exists())
+            u.send('1')
+            self.assertTrue(wait_until(lambda: u.pump(.02) or (self.server.repo/file).exists()))
+            done.append(name)
+        self.assertEqual(sorted(done), ['barn', 'mill'])
+        self.rests(u)
+
+    def test_one_of_a_subagent(self):
+        u = self.begin('Chief', agent('mill', call(agent('wheel', call(bash('touch c.txt', 'Make c'))))))
+        # T3 has both under the thread itself, and so does ours
+        u.until(lambda s: '◌ 2 subagents · mill' in s and 'Permission · Command · wheel asks' in s)
+        u.until('↑↓ to move')
+        u.send('1')
+        self.rests(u)
+        u.send('\x10')
+        u.until(lambda s: '└ mill' in s and '└ wheel' in s)
+        u.send('wheel\r')
+        # What it ran T3 does not keep, only what it said
+        u.until(lambda s: 'wheel · subagent of @chief' in s and '● Echo: ' in s)
+        u.send('\x07')
+        u.until('● Agent wheel')
+
+    def test_one_the_turn_waits_for_is_stopped_with_it(self):
+        u = self.begin('Waits', agent('mill', 'hold never', run_in_background=False))
+        u.until(lambda s: '◌ Agent mill' in s and '◌ mill' in s and '● working' in s)
+        u.send('\x1b')
+        u.until(lambda s: '■ Stopped' in s and '● idle' in s and '◌' not in s)
+        u.send('hello\r')
+        u.until('Echo: hello')
+
+    def stops_one(self, title, **more):
+        u = self.begin(title, agent('mill', 'slower', **more))
+        u.until('◌ Agent mill')
+        u.send('\x10mill\r')
+        u.until('esc twice stops it')
+        # What it writes T3 only has once it is whole
+        self.assertTrue(wait_until(lambda: any(
+            r.get('main') and r['said'][-1:] == ['slower'] for r in self.server.requests()), 15))
+        time.sleep(.5)
+        before = [r for r in self.server.requests() if r.get('cut')]
+        u.send('\x1b')
+        u.until('esc again stops this subagent')
+        time.sleep(.8)
+        u.send('\x1b')
+        u.until('is told')
+        self.assertTrue(wait_until(
+            lambda: len([r for r in self.server.requests() if r.get('cut')]) > len(before), 5))
+        u.send('\x07')
+        self.rests(u)
+        return u
+
+    def test_one_the_turn_waits_for_is_stopped_alone(self):
+        self.stops_one('Alone', run_in_background=False)
+        self.assertEqual([r['status'] for r in self.t.runs.values()], ['completed'])
+
+    def test_one_in_the_background_is_stopped_alone(self):
+        self.stops_one('Behind')
+        self.assertEqual([i['status'] for i in self.t.turnItems.values()
+                          if i['type'] == 'subagent'], ['cancelled'])
+        self.assertTrue(any('was stopped by user' in text for r in self.server.requests()
+                            for text in r.get('said', [])))
+
+    def test_one_is_written_to_again(self):
+        u = self.begin('Again', agent('mill', 'hello'))
+        u.until('● Agent mill  Echo: hello')
+        self.rests(u)
+        key = next(i for i in self.t.turnItems.values() if i['type'] == 'subagent')[
+            'nativeItemRef']['nativeId']
+        u.send(call(['SendMessage', dict(to=key, summary='more', message='and more')]) + '\r')
+        u.until(lambda s: '→ mill\n  and more' in s and s.count('"mill" finished') == 2, 15)
+        self.assertNotIn('→ @', u.screen.text())
+
+    def test_what_ends_without_its_answer(self):
+        u = self.begin('Ends', agent('mill', 'refuse'), bash('sleep 1', 'Doze', run_in_background=True))
+        u.until(lambda s: '✗ Agent mill' in s and '✗ Subagent "mill" failed' in s, 15)
+        if '↑↓ to move' in u.screen.text() or 'You can answer' in u.screen.text():
+            u.until('↑↓ to move')
+            u.send('1')
+        u.until('● Command "Doze" finished', 15)
 
 
 if __name__ == '__main__':

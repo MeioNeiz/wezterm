@@ -155,7 +155,7 @@ class Demo:
             projects = [dict(id='meio', title='MeioSim', workspaceRoot='/demo/MeioSim')]
             self.on_event(name, dict(kind='snapshot', snapshot=dict(
                 threads=threads, projects=projects)))
-        else:
+        elif name == 'thread ' + args['threadId']:
             self.publish(args['threadId'])
 
     def unsubscribe(self, name):

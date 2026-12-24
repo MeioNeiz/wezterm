@@ -158,6 +158,10 @@ new session starts with the source's name (the source becomes `<name>-old` first
 messages to the name reach it, not the source; if the source had a draft in its box, it
 starts as `<name>-next` and takes the name once it is on the brief.
 
+**Into T3 it is `cc-handover --new --t3`, never `t3 thread start`**, which leaves two sessions
+with one name. It keeps the source's folder. For another one, from a native session, first
+`ccx --give-name <pane> <sid> <name>`, then `cc-spawn --t3 --name <name> --cwd <dir>`.
+
 **A bare word in a cc-spawn argument list ends the options** and the rest becomes the
 prompt, `--dry-run` included. Flags first; `--name <repo>-<topic>` is required, and refused while a live session holds it.
 
@@ -207,14 +211,13 @@ limit moves the same way, and a new session starts on the other account once the
 is at its warning. A refusal that does not say it is moving is final: stop and tell
 Jacob, never switch account or retry to get round it.
 
-**Coordinators pace the 5h window: `cc-pace` in the periodic check.** The aim is to spend
-the window about 15 minutes before it resets, then carry on after, never to track it
-closely. Silent when on pace (costs nothing); else one line: `slow` give idle sessions
-work or start more, `fast` park sessions that can wait, `capped` the pool is spent, so after
-the reset nudge the sessions the cap stopped ("carry on"; still warm, so no handover). The
-pool is the folder's account plus its fallback: with a `fallback` line in account-limits
-both windows are spent, without it sessions stop at the cap. That line is Jacob's switch;
-an account that must last the week gets a per-day 7d stop there, not a rule in a prompt.
+**Coordinators pace the 5h window: `cc-pace` in the periodic check.** Jacob's target for each
+account by itself: the share of its window that is gone plus 20 points, so 40% one hour in, and
+all of it about an hour before the reset. Silent when on target; else one line: `under` give
+idle sessions real work or start more, `over` start nothing new on that account and let running
+work finish (never stop an agent midway), `spent` after the reset nudge the sessions the cap
+stopped ("carry on"; still warm, so no handover). `-v` says it always. An account that must last
+the week gets a per-day 7d stop in account-limits, not a rule in a prompt.
 Never add a cron or wakeup for it: one call in the existing check is enough.
 
 **Claude panes go side by side, not stacked.** A session reads down: its output, diffs
@@ -226,7 +229,7 @@ to second-guess it, and leave `--new-tab` and `--squeeze` (split anyway) to Jaco
 A `--shell` pane watching a log is the exception.
 
 **Choose `--effort` when you write the brief.** Effort is per session, so spawn time is
-the only moment it can be set; the default is xhigh. `low` for a lookup, a verifier, a
+the only moment it can be set; the default is medium. `low` for a lookup, a verifier, a
 one-shot answer or a standby session; leave it out for real work. `--model` likewise.
 
 **Give a worker its limits as a list it can check.** A Codex worker told "replace X only

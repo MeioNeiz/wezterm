@@ -114,7 +114,7 @@ class Loop(unittest.TestCase):
         self.coord('decision','scope','duplicate',fail=True)
         self.coord('plan','audit','worker','inspect fixture')
         self.coord('dispatch','audit','--new','codex')
-        self.assertIn('spawn --pane-id 11', f.log())
+        self.assertIn('move-pane-to-new-tab --pane-id 14 --window-id 1', f.log())
         self.assertNotIn('--sandbox', f.log())
         self.assertNotIn('--ask-for-approval', f.log())
         first = self.task()['attempt']
@@ -244,7 +244,7 @@ class Loop(unittest.TestCase):
         self.tick(fail=True)
         (f.cc/'fleet/hold'/f.sid).unlink()
         ctx=f.cc/'cache/context'/f.sid
-        put(ctx,'10 1000 99 100')
+        put(ctx,'10\t1000\t99\t100')
         self.tick(fail=True)
         ctx.unlink()
         self.assertEqual(self.wakes(),0)

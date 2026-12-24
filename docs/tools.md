@@ -315,7 +315,14 @@ Two things that are not obvious and cost a while to find:
   (closed again at once) are exempt, and so is a cc-handover `--new` beside its source,
   which closes and gives the width back. Nothing repacks by itself when panes close or the
   screen changes: `wz reflow --fill` does. Tests: `mux-mock/layout.sh`.
-- **WSL agent tabs open in the background** at the end of the destination window.
+- **a spawn never takes focus** (Jacob, 2026-12-22), `--shell` included. A new tab opens in
+  a temporary workspace and moves in with `move-pane-to-new-tab`, which does not select it.
+  A split always takes focus, so cc-spawn gives it and a zoom back, also in a tab at the
+  back: keys typed in between land in the new pane, about 40ms on the Mac and one
+  wezterm.exe call (0.4s) on WSL. `--replace` of the active pane leaves it in the successor.
+  Not by `list-clients`: on the PC its one client read as idle for 36 hours, with a stale
+  focused pane.
+- **WSL agent tabs open** at the end of the destination window.
   This includes a narrow split that becomes a tab. A quiet Windows notification names
   the agent. LEADER+T goes to the latest notification. A direct spawn selects the tab,
   so cc-spawn creates a waiting shell in a temporary workspace and uses
@@ -624,14 +631,13 @@ never bounces between two; one move per session (`cache/limits/moving-<sid>`, 15
 switch that fails stops it as before. Jacob's rule was `work * fallback personal` only
 (2026-10-29); now each falls back to the other, personal spent to 100% first, work to 90%.
 
-**Pacing the 5h window: `cc-pace [dir] [-v]`.** For a coordinator's periodic check: is
-the pool (dir's account plus its fallback, if account-limits gives one) on course to reach
-every 5h stop `PACE_EARLY` (900s) before the earliest reset? One line when not (`slow`,
-`fast` with a rough share to park, `capped`), nothing when on pace, `-v` always. Burn per
-account from `cache/pace` (its own samples, `epoch acct 5h_pct 5h_resets`, last 400 kept;
-the oldest 20-90 min back in the same window), else the window's average. A window past
-its reset counts as empty and unburnt; an account stopped on a weekly cap counts no room.
-Accounts are summed as equal-sized points: rough on purpose.
+**Pacing the 5h window: `cc-pace [dir] [-v]`.** For a coordinator's periodic check: each account
+by itself against `min(5h stop, % of its window gone + PACE_AHEAD)`, 20 points ahead of even use
+(Jacob, 24 Dec 2026; until then both accounts were summed, which called 82% and 18% on pace).
+One line when any is `over`, more than `PACE_SLACK` (5) `under`, `spent` or capped on its week,
+nothing otherwise, `-v` always. The burn it names is from `cache/pace` (its own samples, `epoch
+acct 5h_pct 5h_resets`, last 400 kept; the oldest 20-90 min back in the same window), else the
+window's average. A window past its reset counts as empty.
 
 **A turn that dies on the usage limit** fires StopFailure (`error: rate_limit`) and no
 prompt or tool hook, so the refusals above never see it: Claude just waits for the reset

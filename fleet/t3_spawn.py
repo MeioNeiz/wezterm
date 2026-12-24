@@ -31,6 +31,7 @@ PATIENCE = 20
 KEPT = 7 * 86400
 TRIES, AGAIN = 5, 60
 LONGEST = 20000
+WAKES_IN = 3  # s for T3 to start the turn that what ended in the background wakes
 HELD_FOR = 5  # s a job waits behind a stopped turn before it counts as held
 US = '\x1f'
 
@@ -116,6 +117,8 @@ def add(t3, tid, mid, text):
     several reports are one turn. None when it needs a turn itself. Under alone()"""
     t = t3.thread(tid)
     last = (t.queued() or [{}])[-1]
+    if last.get('queueHeld'):
+        return None  # in there it would wait too, a turn of its own lets all go
     m = t.messages.get(last.get('userMessageId')) or {}
     said = m.get('text') or ''
     whole = f'{said}\n\n{text}'
@@ -545,13 +548,20 @@ def launch(a):
 
 
 def outcome(t, mid):
-    """What to say of the turn that message began, None while it is not over"""
+    """What to say of the turn that message began, None while it is not over. Its result may
+    only come in a turn that its subagents or commands woke"""
     run = next((r for r in t.runs.values() if r.get('userMessageId') == mid), None)
-    if not run or run['status'] in ACTIVE + ('queued',) or \
-            t.provider().get('pendingBackgroundTasks'):
+    if not run or t.in_background():
         return None
+    woken = [r for r in t.runs.values() if r['ordinal'] > run['ordinal'] and
+             r['status'] != 'rolled_back' and
+             (t.messages.get(r.get('userMessageId')) or {}).get('creationSource') == 'provider']
+    turns = [run] + sorted(woken, key=lambda r: r['ordinal'])
+    if any(r['status'] in ACTIVE + ('queued',) for r in turns):
+        return None
+    run, ids = turns[-1], {r['id'] for r in turns}
     said = [i.get('text') or '' for i in sorted(t.turnItems.values(), key=lambda i: i['ordinal'])
-            if i.get('runId') == run['id'] and i['type'] == 'assistant_message']
+            if i.get('runId') in ids and i['type'] == 'assistant_message']
     last = ' '.join(clean(said[-1]).split()) if said else ''
     if run['status'] == 'completed':
         word = 'finished with a question' if last.endswith('?') else 'finished'
@@ -636,12 +646,13 @@ def notes():
 
 
 def waits(t, mid):
-    """Queued behind a turn that was stopped, which T3 does not go on from by itself"""
+    """Queued behind a turn that was stopped or a restart of T3, which it does not go on from by
+    itself"""
     run = next((r for r in t.runs.values() if r.get('userMessageId') == mid), {})
     ran = [r for r in t.runs.values() if r['status'] != 'queued']
     last = max(ran, key=lambda r: r['ordinal'], default={})
-    return run.get('status') == 'queued' and not t.active() and last.get('status') in (
-        'interrupted', 'cancelled')
+    return run.get('status') == 'queued' and not t.active() and (
+        bool(run.get('queueHeld')) or last.get('status') in ('interrupted', 'cancelled'))
 
 
 def step(t3, path, note, seen, failed):
@@ -676,6 +687,12 @@ def step(t3, path, note, seen, failed):
                 write(path, dict(note, held=True))
             return
         seen.pop((key, 'waits'), None)
+        if not text and t.in_background():
+            seen[key, 'woken'] = None
+        elif text and (key, 'woken') in seen:
+            since = seen[key, 'woken'] = seen[key, 'woken'] or time.monotonic()
+            if time.monotonic() - since < WAKES_IN:
+                return
     except Uncertain:
         return
     except Unsent:

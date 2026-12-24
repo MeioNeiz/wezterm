@@ -126,7 +126,7 @@ class Spawn(Agents):
                         f'--name {kind.lower()}-worker -- "job one"')
         self.assertIn('rc 0', out)
         self.assertRegex(self.mux(f'{kind.lower()}-worker'),
-                         rf'(split-pane --pane-id {n} |spawn --pane-id {n} )')
+                         rf'(split-pane --pane-id {n} |spawn --new-window --workspace __cc_spawn_)')
         want = f'[from {kind.lower()}-worker] finished: Echo: job one'
         self.assertTrue(wait_until(lambda: want in self.heard(t), 20), self.heard(t))
         # A second job by message is told of as well, and nobody answers an answer

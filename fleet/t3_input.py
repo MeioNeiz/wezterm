@@ -229,6 +229,12 @@ class Editor:
             self.at = at if at <= a else at + len(new) - len(old)
         self.run = None
 
+    def become(self, text):
+        """All of it another, which one undo takes back"""
+        self.run = self.column = None
+        self._splice(0, len(self.text), text)
+        self.run = None
+
     def _step(self):
         self.steps.append([])
         del self.steps[:-self.UNDOS]

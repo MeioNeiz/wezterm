@@ -158,6 +158,13 @@ class Vim(Editor):
             self.mode = 'NORMAL'
         self._clamp()
 
+    def become(self, text):
+        super().become(text)
+        self.pending, self.typing, self.goal = '', None, None
+        if self.mode[0] == 'V':
+            self.mode = 'NORMAL'
+        self._clamp()
+
     def key(self, name):
         text = self.text
         if self.typing and not self.replaying and name not in ('c-_', 'c--'):

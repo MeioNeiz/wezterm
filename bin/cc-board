@@ -857,7 +857,7 @@ merge_t3() {
 	[[ -n $T3_ROWS$FAR_ROWS ]] || return 0
 	drop_t3
 	T3_BASE=${#E_PANE[@]}
-	while IFS="$US" read -r thread sid name state _ cwd at; do
+	while IFS="$US" read -r thread sid name state _ cwd at _; do
 		[[ -n $thread && $at =~ ^[0-9]+$ ]] || continue
 		[[ $sid == "-" ]] && sid=""
 		if [[ -n $sid ]]; then
@@ -962,7 +962,7 @@ start_far() { # [now]
 			-o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
 			"$FAR_HOST" '~/.local/bin/cc-t3 list' </dev/null 2>"$work/far.err" >"$work/far.tsv"
 		rc=$?
-		awk -F'\t' -v OFS="$US" -v h="$FAR_HOST" 'NF == 7 { $1 = h "!" $1; $2 = "-"; print }' \
+		awk -F'\t' -v OFS="$US" -v h="$FAR_HOST" 'NF >= 7 { $1 = h "!" $1; $2 = "-"; print }' \
 			"$work/far.tsv" >"$work/far"
 		echo "$rc" >"$work/far.part" && mv -f "$work/far.part" "$work/far.rc"
 	) 2>/dev/null &

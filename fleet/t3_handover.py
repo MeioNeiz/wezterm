@@ -35,6 +35,7 @@ TYPED = CC/'cache/context-nag'
 ASKING = 'approval-required'
 STOPPED = ('idle', 'errored')
 WAIT = 3600  # for a source's turn to end
+WAKES_IN = 3  # s for T3 to start the turn that what ended in the background wakes
 UNSEEN = 60  # for a prompt T3 did not confirm to show up
 KEEP_IDLE = 600  # cc-handover's
 SHELL_GRACE = 900  # ccx's
@@ -462,8 +463,7 @@ def heirs(e, sid):
 # and after
 
 def settled(t):
-    return bool(t.runs) and not (t.active() or t.queued() or t.pending()
-                                 or t.provider().get('pendingBackgroundTasks'))
+    return bool(t.runs) and not (t.active() or t.queued() or t.pending() or t.in_background())
 
 
 def last_words(t):
@@ -500,7 +500,7 @@ def undo(t3, e, why):
 def watch(token):
     # `accept` starts a second, which takes over should the first have been killed
     with only(token, wait=True):
-        e, begun = entry_of(token), time.monotonic()
+        e, begun, since = entry_of(token), time.monotonic(), None
         while e and e['state'] == 'pending':
             try:
                 with asking() as t3:
@@ -510,7 +510,9 @@ def watch(token):
                         # A look at the ledger after the turn, or an accept just made is missed
                         e = entry_of(token)
                         if e and e['state'] == 'pending':
-                            if settled(t) and undo(t3, e, 'it stopped without accepting' + last_words(t)):
+                            since = (since or time.monotonic()) if settled(t) else None
+                            if since and time.monotonic() - since >= WAKES_IN and \
+                                    undo(t3, e, 'it stopped without accepting' + last_words(t)):
                                 return
                             if not t.runs and time.monotonic() - begun > UNSEEN and \
                                     undo(t3, e, 'T3 never started it'):

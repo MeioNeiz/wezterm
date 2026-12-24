@@ -6,6 +6,7 @@
                         again opens only what is missing. Closes nothing
   cc-far open THREAD    that one's tab, opened if need be. Prints the pane
   cc-far show THREAD    what such a tab runs. Comes back by itself after a lost connection
+  cc-far list           all its threads, as cc-t3 list there prints them
 
 Its workspace "x" is "<name>-x" here, apart from this machine's own "x". The agents run on
 over there: closing a tab here stops nothing. Unsent text is kept over there, apart from
@@ -165,6 +166,14 @@ def one(thread):
     print(pane if pane is not None else spawn(thread, *(['--pane-id', me] if me else [])))
 
 
+def threads():
+    _, host = machine()
+    try:
+        print(run(*SSH, host, '~/.local/bin/cc-t3 list', seconds=20), end='')
+    except subprocess.TimeoutExpired:
+        raise ValueError('no answer') from None
+
+
 def window(host, thread):
     """Runs one until it ends. (exit code, why there was no connection)"""
     since = time.time()
@@ -209,6 +218,8 @@ def show(thread):
 def main(args):
     if args in ([], ['--dry-run']):
         return everything(bool(args))
+    if args == ['list']:
+        return threads()
     if len(args) == 2 and args[0] in ('open', 'show') and THREAD.fullmatch(args[1]):
         return {'open': one, 'show': show}[args[0]](args[1])
     print(__doc__.strip())

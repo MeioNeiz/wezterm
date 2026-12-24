@@ -17,6 +17,7 @@ case $* in
 *"-O check"*) [[ ! -e $HOME/apart ]] ;;
 *-fN*) [[ -e $HOME/offline ]] || exec rm "$HOME/apart"; echo 'ssh: no route' >&2; exit 255 ;;
 *"t3 panes"*) cat "$HOME/there" ;;
+*"cc-t3 list"*) [[ -e $HOME/offline ]] || exec cat "$HOME/list"; echo 'ssh: no route' >&2; exit 255 ;;
 *cc-t3-ui*)
 	n=$(grep -c cc-t3-ui "$HOME/ssh.log")
 	printf '\033[?1049h\033[?25lUI %s ' "$n"
@@ -94,6 +95,17 @@ class Far(unittest.TestCase):
         self.assertEqual(out.splitlines(), ['pc-shop\ttwo', 'pc-shop\tone', 'pc-yard\tthree',
                                             '3 to open, 0 open already'])
         self.assertEqual(self.mux(), [])
+
+    def test_the_list_as_it_is_there(self):
+        rows = 't:1\tsid\tone\tidle\twork\t/x\t1790000000\n'
+        (self.home/'list').write_text(rows)
+        self.assertEqual(self.far('list'), rows)
+        sent = (self.home/'ssh.log').read_text().splitlines()
+        self.assertEqual(len(sent), 1)
+        self.assertIn('BatchMode=yes', sent[0])
+        self.assertTrue(sent[0].endswith(' box ~/.local/bin/cc-t3 list'), sent[0])
+        (self.home/'offline').touch()
+        self.assertEqual(self.far('list', rc=1), 'cc-far: ssh: no route\n')
 
     def test_again_opens_only_what_is_missing(self):
         self.panes(pane(1, 'shop', 1), pane(20, 'pc-shop', 2, 4, '/dev/pts/20'))

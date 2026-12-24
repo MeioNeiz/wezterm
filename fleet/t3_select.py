@@ -7,11 +7,16 @@ subagent opens it."""
 import base64
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
+from pathlib import Path
+from urllib.parse import quote
 
 from t3_view import (
-    ASIDE, COLUMN, ENDASIDE, JOIN, KEPT, RESET, SKIP, SOURCE, UNLINK, cell, width)
+    ANSI, ASIDE, COLUMN, CONTROL, ENDASIDE, ENDWEB, JOIN, KEPT, RESET, SKIP, SOURCE, UNLINK, WEB,
+    cell, keep, width)
 
 # Around what a click copies, as CLICK is in kept rows. paint() takes these out and keeps the
 # cells between them
@@ -24,6 +29,36 @@ WORD = re.compile(r'[^\s()\[\]{}<>"\'`|,;│]+')
 CHOSEN, UNCHOSEN = '\x1b[48;2;88;91;112m', '\x1b[49m'
 END = 10**6
 AGAIN = 0.4  # seconds, for a second and a third click
+WAITS = 10  # seconds for a browser to say it cannot
+
+
+def web(address):
+    """One the terminal may open, else ''"""
+    address = CONTROL.sub('', ''.join((address or '').split()))
+    return quote(address, safe="%/:?#[]@!$&'()*+,;=~") \
+        if re.match(r'https?://[^/]', address, re.I) else ''
+
+
+def browser():
+    """What opens a page in front of whoever clicks. None over ssh: it would open over there"""
+    if os.getenv('SSH_CONNECTION'):
+        return None
+    # Not wslview: it puts the address into a line of PowerShell
+    names = ('open',) if sys.platform == 'darwin' else ('brave', 'xdg-open')
+    path = os.pathsep.join((os.getenv('PATH', ''), str(Path.home()/'.local/bin')))
+    return next(filter(None, (shutil.which(n, path=path) for n in names)), None)
+
+
+def linking(line):
+    """A row with the terminal's links (OSC 8) for the marks, none open past its end. The id
+    makes the parts of a wrapped one light up together"""
+    if '\x1b[901' not in line:
+        return line
+
+    def mark(m):
+        to = m[1] and web(KEPT.get(int(m[1])))
+        return f'\x1b]8;id=t3-{m[1]};{to}\x1b\\' if to else '\x1b]8;;\x1b\\'
+    return re.sub(r'\x1b\[901(?:0;(\d+)|1)m', mark, line) + '\x1b]8;;\x1b\\'
 
 
 def parse(row, box=False):
@@ -92,6 +127,8 @@ def invert(row, low, high):
 class Select:
     def setup_select(self):
         self.links, self.hits, self.copied = [], {}, ('', 0)
+        self.browsed = 0
+        self.turned = set()  # rows a click has made the other way round from the rest
         # body: which rows of which text the screen shows. doc: all rows of a view but chat's
         self.sel = self.pressed = self.body = None
         self.doc, self.shown_items, self.raw = [], [], []
@@ -119,11 +156,15 @@ class Select:
                 what = 'path' if whole and whole[0] in '/~' else 'link' if whole and re.search(
                     '[/#]', whole) else 'name'
                 open_ = (x, (what, whole)) if whole else None
+                if web(whole):
+                    out.append(WEB % keep(whole))
             elif part == UNLINK and not open_:
                 # Said again at the start of a wrapped row
                 pass
             elif part == UNLINK:
                 hits.append((open_[0], x, *open_[1]))
+                if web(open_[1][1]):
+                    out.append(ENDWEB)
                 open_ = None
             else:
                 out.append(part)
@@ -147,19 +188,25 @@ class Select:
     # press, drag, release
 
     def pointer(self, kind, x, y):
-        """Selects, copies, opens a subagent or puts the cursor in the box, and never anything
-        else: it must not answer, send or scroll"""
+        """Selects, copies, opens a subagent or a row, or puts the cursor in the box, and never
+        anything else: it must not answer, send or scroll"""
         if self.frozen is not None:
             return
         p = self.pressed
         if kind == 'press':
             now, count = time.monotonic(), 1
-            # A second click on an id is that id again, not the short word it is drawn as
-            if p and p['at'] == (x, y) and now - p['time'] < AGAIN and not self.hit(x, y):
+            # A second click on an id is that id again, not the short word it is drawn as. But a
+            # row that the first one opened may have a link here, which nobody clicked on
+            if p and p['at'] == (x, y) and now - p['time'] < AGAIN and (
+                    p['turned'] or not self.hit(x, y)):
                 count = p['count'] % 3 + 1
+            if count > 1 and p['turned']:
+                # The first of two clicks on a word turned its row: back to what he clicked on
+                self.turned, self.body, self.top, self.follow, self.unseen = p['turned']
+                self.cache = {}
             self.sel = None
-            self.pressed = dict(at=(x, y), time=now, count=count, down=True,
-                                place=self.place(x, y))
+            self.pressed = dict(at=(x, y), time=now, count=count, down=True, turned=None,
+                                place=self.place(x, y), hit=self.hit(x, y))
             if count > 1:
                 self.select()
         elif p and p['down']:
@@ -182,9 +229,15 @@ class Select:
             if hit and hit[2] == 'open':
                 if hit[3]:
                     self.open(hit[3])
+            elif hit and web(hit[3]):
+                # Not one that came under the pointer since, and not twice for a double click
+                if (self.pressed['hit'] or ())[2:] == hit[2:] and \
+                        self.pressed['time'] - self.browsed >= AGAIN:
+                    self.browsed = self.pressed['time']
+                    self.browse(web(hit[3]), hit[3])
             elif hit:
                 self.copy(hit[3], f'copied {hit[2]}')
-            else:
+            elif not self.click_row():
                 self.click_box(x, y)
             return
         s['b'] = self.pointed()
@@ -194,6 +247,58 @@ class Select:
             self.copy(text, f'copied {len(text)} character' + 's' * (len(text) != 1))
         else:
             self.sel = None
+
+    def browse(self, url, said):
+        command, key = browser(), 'cmd' if sys.platform == 'darwin' else 'ctrl'
+        if not command:
+            self.copy(said, f'copied link, {key}-click opens it')
+            return
+
+        def run():
+            # From / as brave takes what is a file here for one. The first browser stays till it is
+            # closed, so it is neither waited for nor ended with the window
+            child = subprocess.Popen([command, url], cwd='/', start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+            try:
+                if child.wait(WAITS):
+                    raise OSError(child.returncode)
+            except subprocess.TimeoutExpired:
+                pass
+
+        def done(result):
+            if isinstance(result, Exception):
+                self.copy(said, f'not opened, copied link, {key}-click opens it')
+        # All of it: a label can say anything
+        self.say(f'Opening {url}', 5)
+        self.apart(run, done)
+
+    def click_row(self):
+        """Opens what ctrl-o opens, for the one row, and closes it by its first line only: lower
+        down a click may be the first of two on a word, or just bring the keyboard here"""
+        view, where, _ = self.pressed['place']
+        items, limit = self.shown_items, self.size[1] - self.inset
+        if not view.startswith('chat') or where[1] == END:
+            return False
+        name, n = where[0]
+        i = next((i for i, item in enumerate(items) if item['id'] == name), None)
+        if i is None or items[i].get('childThreadId'):
+            return False
+        rows = [ANSI.sub('', row).strip() for row in self.lines(items, i, limit)]
+        if not any(rows[n:n + 1]) or self.expanded != (name in self.turned) and any(rows[:n]):
+            return False
+        was = self.turned, self.body, self.top, self.follow, self.unseen
+        self.turned, self.cache = self.turned ^ {name}, {}
+        now = [ANSI.sub('', row).strip() for row in self.lines(items, i, limit)]
+        if now == rows:
+            self.turned = was[0]
+            return False
+        # It opens downwards, under the pointer. The end is followed again if it is still in
+        # sight, which is known once T3 has sent the output
+        self.pressed['turned'] = was
+        self.top, self.follow = self.page_top or self.top, False
+        self.scrolled = self.bodies.get((name, items[i].get('updatedAt')), 0) is not None
+        return True
 
     def click_box(self, x, y):
         """The cursor to where the message box was clicked, and the keyboard with it"""

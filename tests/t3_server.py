@@ -111,7 +111,8 @@ class Server:
                                        REPO/'tests/fixtures/fake_claude.py')
         self.env = {'HOME': str(self.home), 'PATH': f'{self.bin}:/usr/bin:/bin', 'TERM':
                     'xterm-256color', 'LANG': 'C.UTF-8', 'T3CODE_HOME': str(self.base),
-                    'T3CODE_TELEMETRY_ENABLED': 'false'}
+                    'T3CODE_TELEMETRY_ENABLED': 'false',
+                    'SSH_CONNECTION': 'test'}  # a click on a link opens no browser
         os.environ.update(self.env)
         git = ['git', '-C', self.repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid']
         subprocess.run([*git, 'init', '-q'], check=True)

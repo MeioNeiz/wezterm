@@ -535,6 +535,9 @@ def deliver(want, sid, text, allow_cold=False, mid=None, idle=False, t3=None, no
                         t3_spawn.promise(thread, into, name)
                     t3_spawn.start_watch()
                 return name + ': added to the message that waits as its next turn'
+            # After a stop or a restart of T3. It takes this message for the user's, whoever
+            # sends it, and with one of those it lets all of them go: what Jacob typed as well
+            held = sum(bool(r.get('queueHeld')) for r in t.queued())
             deadline, sent = time.monotonic() + 20, False
             while not sent:
                 try:
@@ -553,8 +556,10 @@ def deliver(want, sid, text, allow_cold=False, mid=None, idle=False, t3=None, no
             promised = t3_spawn.promise(thread, mid, name)
         if promised:
             t3_spawn.start_watch()
-        return name + (': queued as its next turn' if t.active() or t.pending()
-                       else ': given to T3 as a turn')
+        said = 'queued as its next turn' if t.active() or t.pending() else 'given to T3 as a turn'
+        if held:
+            said += f' · the {held} held in its queue go on after it'
+        return f'{name}: {said}'
 
 
 def last(want, as_json=False):

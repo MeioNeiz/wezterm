@@ -20,13 +20,15 @@ usage() {
 cc-t3 - T3 Code threads in the fleet
 
   cc-t3 list [--json]   every project's threads, newest first. TSV, absent is `-`:
-                        thread, sid, name, state, account, cwd, updated_epoch
+                        thread, sid, name, state, account, cwd, updated_epoch, waiting
                         state: busy idle asking errored, as T3 knows it (native Claude
-                        activity shows in cc-roster only)
+                        activity shows in cc-roster only). waiting: messages in its
+                        queue that it has not read
   cc-t3 start [--account A] [--name N] [--model M] [--cwd D] [--worktree REF] <prompt|->
                         prints thread<TAB>sid. --cwd is inside a T3 project
   cc-t3 send <T> <text|-> [--wait] [--force]
-                        busy: its next turn. asking: the answer. --wait prints the reply
+                        busy: its next turn, one a message; wz send is read within the
+                        running one. asking: the answer. --wait prints the reply
   cc-t3 chat <T> [--force]    chat through T3 in this terminal
   cc-t3 open <T> [--native|--synced] [--force] [cc-spawn placement flags]
                         the thread in a pane; prints the pane. Default: native Claude
@@ -68,6 +70,7 @@ need_server() {
 #   rows         every thread, with the state T3's own CLI would derive
 #   notice <run> what T3 noted on a run: a hook's refusal lands here, not in the reply
 #   asks <thread> its open questions
+#   waiting <thread> how many messages are in its queue
 t3_db() {
 	local db="$T3_DATA/statev2.sqlite" p=orchestration_v2_projection sql out arg=${2:-}
 	arg=${arg//\'/\'\'}
@@ -91,6 +94,8 @@ t3_db() {
 					AND r.status <> 'rolled_back'),
 			'finished', EXISTS (SELECT 1 FROM ${p}_runs r
 				WHERE r.thread_id = t.thread_id AND r.status = 'completed'),
+			'waiting', (SELECT count(*) FROM ${p}_runs r
+				WHERE r.thread_id = t.thread_id AND r.status = 'queued'),
 			'state', CASE
 				WHEN EXISTS (SELECT 1 FROM ${p}_runtime_requests q
 					WHERE q.thread_id = t.thread_id AND q.status = 'pending') THEN 'asking'
@@ -98,6 +103,14 @@ t3_db() {
 					AND r.status NOT IN ('completed', 'failed', 'interrupted', 'cancelled',
 						'rolled_back'))
 					OR json_array_length(pt.payload_json, '\$.pendingBackgroundTasks') > 0
+					OR EXISTS (SELECT 1 FROM ${p}_turn_items i
+						LEFT JOIN ${p}_runs r ON r.run_id = i.run_id
+						WHERE i.thread_id = t.thread_id AND i.type = 'subagent'
+							AND i.status IN ('preparing', 'starting', 'running', 'waiting')
+							AND json_extract(i.payload_json, '\$.origin') = 'provider_native'
+							AND r.status IS NOT 'rolled_back')
+						AND EXISTS (SELECT 1 FROM ${p}_provider_session_bindings b
+							WHERE b.thread_id = t.thread_id)
 					THEN 'busy'
 				WHEN (SELECT r.status FROM ${p}_runs r WHERE r.thread_id = t.thread_id
 					ORDER BY r.ordinal DESC LIMIT 1) = 'failed' THEN 'errored'
@@ -118,6 +131,8 @@ t3_db() {
 		ORDER BY t.updated_at DESC;" ;;
 	notice) sql="SELECT json_extract(payload_json, '\$.message') FROM ${p}_turn_items
 		WHERE run_id = '$arg' AND type = 'system_notice' ORDER BY ordinal;" ;;
+	waiting) sql="SELECT count(*) FROM ${p}_runs
+		WHERE thread_id = '$arg' AND status = 'queued';" ;;
 	asks) sql="SELECT json_extract(j.value, '\$.question') || coalesce(' (' ||
 			(SELECT group_concat(json_extract(o.value, '\$.label'), ' | ')
 				FROM json_each(j.value, '\$.options') o) || ')', '')
@@ -164,8 +179,8 @@ with_providers() { # [jq options] <filter>
 		"${@:1:$#-1}" "$JQ_PROVIDERS ${!#}"
 }
 
-# Threads as JSON lines: thread, sid, name, state, account, cwd, updated_epoch, driver, ran, and
-# next, next_ran: the session its next turn resumes, another one after a move back to an account
+# Threads as JSON lines: thread, sid, name, state, account, cwd, updated_epoch, waiting, driver, ran,
+# and next, next_ran: the session its next turn resumes, another one after a move back to an account
 threads() {
 	local raw
 	raw=$(t3_db rows) || exit 1
@@ -178,7 +193,7 @@ threads() {
 			account: (if (.driver // "claudeAgent") == "claudeAgent"
 				then first($providers[] | select(.id == $i) | .account) // null
 				else .driver end),
-			cwd, updated_epoch: .updated, driver, ran, next, next_ran, next_driver}' 2>/dev/null ||
+			cwd, updated_epoch: .updated, waiting, driver, ran, next, next_ran, next_driver}' 2>/dev/null ||
 		die "T3's database or settings no longer read as in 0.1.18: t3_db in cc-t3 needs updating"
 }
 
@@ -248,7 +263,7 @@ cmd_list() {
 	if $json; then
 		jq -s 'map(del(.driver, .ran, .next, .next_ran, .next_driver))' <<<"$rows"
 	else
-		jq -r '[.thread, .sid, .name, .state, .account, .cwd, .updated_epoch]
+		jq -r '[.thread, .sid, .name, .state, .account, .cwd, .updated_epoch, .waiting]
 			| map(. // "-") | @tsv' <<<"$rows"
 	fi
 }
@@ -304,6 +319,16 @@ cmd_start() {
 	printf '%s\t%s\n' "$T_THREAD" "$why"
 	[[ $why != - ]] || die "the thread is there but T3 has not started Claude on it:" \
 		"t3 thread show $T_THREAD"
+}
+
+# After a send: a queue is read one message a turn, so what it says may be long out of date by then
+tell_waiting() {
+	local n
+	[[ $T_STATE == busy ]] || return 0
+	n=$(t3_db waiting "$T_THREAD" 2>/dev/null)
+	[[ $n =~ ^[1-9][0-9]*$ ]] || return 0
+	echo "cc-t3: read only after the running turn$( ((n == 1)) || echo " and $((n - 1)) that" \
+		"waited before it, a turn each"). wz send ${T_NAME:-$T_THREAD} is read within the running turn" >&2
 }
 
 # What a finished `t3 thread send --wait --json` means. T3 exits 0 on a hook's refusal
@@ -367,6 +392,7 @@ cmd_send() {
 		explain "$out" && return 0
 	elif ((rc == 0)); then
 		printf '%s\n' "$out"
+		tell_waiting
 		return 0
 	fi
 	need_server

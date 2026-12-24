@@ -20,7 +20,7 @@ ctrl-y, up and down inside several lines, a recalled message then down to an emp
 | `/` | list of commands | same | plain text | list, filtered as typed |
 | `@` | files | files and more | agents only | files and agents in one list |
 | `?` in an empty box | shortcuts | same | types ? | shortcuts |
-| `!` first | shell mode | same | types ! | later: T3 has no call for it found |
+| `!` first | shell mode | same | types ! | shell mode, run by the window |
 | alt-d | deletes the next word | same | nothing | deletes it |
 | ctrl-_ | undo | nothing | nothing | undo |
 | drag | not tested | not tested | nothing (Jacob: "highlighting doesnt work yet") | selects and copies |
@@ -118,6 +118,25 @@ a message is given to a turn only when it can take it (`reads_now`), else it wai
 - While a turn stops or compacts. It goes into the next turn, with those typed after it
 - While a turn asks: it would be the answer. Not moved up once answered either, the next
   question may be open by then. The next enter takes it along, ahead of the new one
+
+## `!` first in the box (24 Dec)
+
+Claude Code 2.1.358 in tmux with a fake model: `!` first, also at the head of a paste of several
+lines, makes the box a command line. The box stays free while it runs, esc ends it, during a turn
+it waits for the end of that. What it wrote goes in as `<bash-input>`, `<bash-stdout>` and
+`<bash-stderr>`, no exit code, and past 30,000 characters as the first 2 KB and a file. **The
+model answers it at once** (its `respondToBashCommands`).
+
+Ours is the same, but for:
+
+- It costs no turn: the output waits for the next message. Not before a `/command`, which has to
+  come first
+- During a turn it runs at once. Esc is then for the command, the next one, not within .8s, for
+  the turn. Ctrl-c in an empty box ends it too
+- The exit code goes along, and the first 8 and last 22 KB: errors come last
+- `!` stays in the text, so ctrl-s, undo, vim and up know of no mode. A space before it makes it
+  a message, which is also how one that began with `!` comes back into the box
+- In a subagent, and as the first message of a new thread, it is refused and the text stays
 
 ## Copying (Jacob, 24 Dec)
 

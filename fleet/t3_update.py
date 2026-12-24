@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+from t3_bang import keep_drains
+
 HERE = Path(__file__).resolve().parent
 LOOK, SETTLED = 2, 5  # s between looks, and how long the files must have been left alone
 QUIET, QUIET_DRAFT = 5, 25  # s without a key, without and with something in the box
@@ -87,6 +89,9 @@ class Update:
         self.new_spread = random.uniform(0, 4)
 
     def ask_restart(self):
+        if self.commands_on:
+            self.say('A command still runs · esc stops it, then /restart')
+            return
         self.restart_asked, self.new_refused = True, None
         self.say('Restarting this window. The agent carries on', 30)
         self.try_out(stamp(self.new_files))
@@ -114,7 +119,8 @@ class Update:
         return bool(t and t.loaded and not (
             self.going or self.for_now() or self.starting or self.sending or self.taking or self.lost or self.posting or self.later or
             self.changing or self.early or self.recall or self.keys.buffer or
-            self.on_worker or self.image_reads or self.image_fetching) and
+            self.edit_asked or self.outside or self.on_worker or self.commands_on or
+            self.image_reads or self.image_fetching) and
             self.client.link_up.is_set())
 
     def unused(self, now):
@@ -154,6 +160,7 @@ class Update:
             # However long the start takes, no other window on the thread finds it free
             os.environ[HELD] = str(self.drafts.lock.fileno())
             os.set_inheritable(self.drafts.lock.fileno(), True)
+        keep_drains()
         words = [self.thread.id] + ['--pick'] * (self.remember is None) + \
             (['--base', base] if base else [])
         os.execv(sys.executable, [sys.executable, '-B', sys.argv[0], *words])

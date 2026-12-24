@@ -101,8 +101,52 @@ twice goes back to before one, tab forks there, `/branch` forks from now. In `t3
   0.8 s without any, and the second is the last. With vim keys the one that leaves insert is not
   counted, as in Claude Code (tried: the third opens its list)
 
+## What may be said next
+
+Grey in the empty box after a turn, in `t3_suggest.py`. As in Claude Code 2.1.358 (tried): tab or
+the right arrow takes it, enter alone does nothing, what is typed hides it and an empty box shows
+it again. T3 has the agent write one after every turn, window or not (`promptSuggestionsEnabled`
+in its settings, on by default), and **never takes one back**: not for a new turn, a stop or
+after going back. So it shows only while its `runId` is the newest turn and that is completed.
+
+## Your own editor for the box
+
+ctrl-x ctrl-e, in `t3_outside.py`. Claude Code also has ctrl-g for it, which is the previous
+thread here. As there (2.1.358, tried): `$VISUAL`, one ended line taken off, an error's exit or a
+missing file leaves the box as it was, an emptied file empties it and ctrl-y brings it back.
+
+- **A pane mostly has no `VISUAL`**: it is started without a shell, and it is `.zshrc` that sets
+  it. So the first time an interactive `$SHELL` is asked, some 0.3 s, in a session of its own: with
+  the terminal it would take it over, and the window would then read nothing
+- The loop goes on behind the editor, for the tab's state and what T3 says, but reads no keys and
+  draws nothing. No new version restarts the window meanwhile
+- Images are their `[Image 1]` in the file and images again after, wherever they went
+- What was written there but did not come back (`:cq`, a crash, the window closed) is in the
+  thread's record like cleared text: up has it. Claude Code drops it. Nano's unsaved text too;
+  vim's is in its swap file, so that folder stays for a week and the record names it. A closing
+  window gives the editor 1 s before it signals: a second one within 0.1 s of the terminal's
+  makes vim delete that file (measured)
+- The enter that closed the editor may still be held, so one counts only after 0.6 s
+- Ctrl-z stops both, as it should: in a pane without a shell it does nothing
+
+## Effort and model by a key
+
+Shift-up and shift-down, alt-p, in `t3_dial.py`, as in Claude Code 2.1.358 (its docs; alt-p tried).
+They work in both of vim's modes, so an esc and a p read together open the list too.
+
+- Steps are low to max. What T3 has beyond them (ultrathink, ultra) is for `/effort`
+- A press does not wait for T3's answer: the next one counts from it, and what was pressed
+  meanwhile goes as one change. A message sent right after goes after the change
+- Another effort leaves the cache of Claude Opus 5.5, Fable 5.1, Sonnet 5.5, Haiku 5.5 and later
+  as it is. With older ones the keys open the list instead, as Claude Code asks there
+- Another model always loses the cache, so alt-p only opens the list
+- They took shift-up and shift-down from scrolling by a line
+
 ## Names
 
+- `/clear`, `/resume`, `/diff`, `/status` and `/tasks` are the window's only alone in the box and
+  while T3 lists none of that name. Claude's own list for T3 has none of them (2.1.358, asked
+  without a model), so one in it is the project's or his. Until the list is here they are ours
 - T3 writes the title from the first message, in about 4s. `titleSeed`, the first line cut at
   50, stays when it fails. Its writer is T3's setting `textGenerationModelSelection`
 - A name is an address, which T3 does not know. So a title another agent has gets a number, and
@@ -128,9 +172,9 @@ No file is all native. It is Jacob's to change.
 - A folder below the project's root, or a worktree, is where the thread runs
 - The starter is told when the first turn ends. One watcher does that for all launches, from
   notes in `~/.claude/fleet/t3-finish`; after a reboot the next launch starts it
-- **Typing `claude` or `codex`** in a WSL shell opens the /new box on what cc-spawn would pick;
-  a prompt with a space in it starts at once. `__t3_typed` in `~/.zshrc`, copied by hand to
-  the claude-config repo (`wsl/zshrc`). Any flag it does not know, or an agent's own shell: native.
+- **Typing `claude` or `codex`** opens the /new box on what cc-spawn would pick; a prompt with
+  a space in it starts at once. `shell/agents.zsh`, sourced by `~/.zshrc` on each machine.
+  `--native`, any flag it does not know, or an agent's own shell: native.
   Exit 3 from cc-t3-ui means nothing was started, so native is safe
 
 ## cc-mail
@@ -171,6 +215,27 @@ running `dynamic_tool` item, shown when only one fits. A form that needs words, 
 cancels by itself and the turn goes on: nothing reaches the window. With the real two:
 `tests/t3_ui_codex.py`, `tests/t3_ui_claude.py`.
 
+## `!`, a command of his own
+
+T3 has no call for it, so the window runs it (`t3_bang.py`), in the thread's folder with
+`$SHELL -c`: no aliases, `cd` does not stay. Why as it is: `t3-keys.md`.
+
+- Once sent it is the head of the message, in Claude Code's tags, and drawn from there by every
+  window. T3's web page and its search show the tags
+- Until then it is in the draft's file (`ran`), with the id of the message it left with, so a
+  message that never arrived gives it back
+- What comes of one goes to a file of its own (`shell….ran`), locked by the window that runs it:
+  by then another window may have the thread. Unlocked and empty, its window was killed
+- It has no terminal: a password prompt fails at once instead of taking the keyboard
+- The window kills it on closing, and does not move to a new version while one runs. Killed
+  itself (`kill -9`) it leaves the command running and says that the result is not known
+- Esc ends its whole process group, TERM and 2 s later KILL. The shell may be over at TERM while
+  something deaf to it goes on, so it counts as stopped only once the group is empty
+- What it left with `&` goes on, till the window closes if it still writes there. A restart of the
+  window hands the open pipes on (`DRAINS`), or an update would end it
+- A `!` picture of Markdown, `![x](`, is no command: no shell takes that
+- An esc right after one ended was meant for it, and leaves the turn alone
+
 ## Subagents
 
 - A permission one of `delegate_task` asks for is on its own thread only, and nothing in its
@@ -178,8 +243,38 @@ cancels by itself and the turn goes on: nothing reaches the window. With the rea
   them. A native one's permission is its parent's
 - What it asks in words goes to its parent agent, as T3 has it, so nobody is told here. It can
   be answered in it all the same, after tab
-- A native one has no turns. Whether it works is in its row in the shell: `activityRunStatus`
-- The fleet does not see that one asks: its parent is idle or busy in cc-roster, tab and board
+- A native one has no turns. Whether it works is in its row in the shell: `activityRunStatus`.
+  The thread's `pendingBackgroundTasks` has it only as it ends, without its thread, so
+  `Thread.in_background()` goes by its item. What ends with its agent or with T3, T3 marks by
+  itself. Archive a Codex thread while one works and T3 hears of it again only from the next
+  turn on. Had it ended before that, it counts as at work till T3 starts again, its row for good
+- Claude puts its own in the background unless told not to: the turn is over at once, the thread
+  parked. Esc in a later turn ends them too, that is T3's doing
+- Claude's permission says which of them asks (`appName`), Codex's does not
+- One of a subagent is under the thread itself with Claude, and T3 keeps what it said but not
+  what it ran. With Codex it is under the one that started it
+- Esc twice in one stops it alone (`end_one`). Tried with the real Claude Code 2.1.358 and a fake
+  model: `subagent.stop` cuts its model call within .5s. In the foreground it shows as failed and
+  its agent's turn goes on. In the background it is cancelled, and Claude starts a turn of its own
+  about it: one model call
+- **For one of `delegate_task` T3 says yes to `subagent.stop` and does nothing.** `run.interrupt`
+  on its own thread ends it, and T3 tells the parent. So the window looks whether it has ended
+- **One of Codex's own T3 refuses to stop** ("cannot be stopped on this run"). Settled: no way
+  round it, the window does not offer it and says why. Esc in its parent stops it with the turn
+- A Codex thread archived while its subagent works, unarchived and used again: the thread is idle
+  once that one is done, but T3's list goes on calling it running, and so does its row
+- The fleet does not see that one asks: its parent is idle, parked or busy in cc-roster, tab
+  and board
+- With the real two: `Subagents` in `tests/t3_ui_claude.py` and `tests/t3_ui_codex.py`
+
+## The other machine in ctrl-p
+
+- `fleet/t3_far.py`, over the line in `~/.config/wezterm/t3-far` that the board and `cc-far` go
+  by (`docs/tools.md`), so a machine lists the other one if it can ssh to it. Enter is
+  `cc-far open`: a tab with that machine's own window in it, as only its T3 can show a thread
+- One look as ctrl-p opens, then every 15 s while it is open, twice as long after each failure
+  up to 4 min. No key asks. A state is only shown from a list under a minute old
+- `@` is not this: it goes by the lists that `cc-mail relay` brings
 
 ## Measured, 23 Dec 2026
 
@@ -191,6 +286,15 @@ A thread of 400 turns with the real Claude (his longest has 322), 200 with Codex
 loopback: opens in 0.7 s, the list of `/rewind` in 0.2 s, a fork in 0.1 s, back over 200 turns or
 all of them in 0.5 s.
 
+## Links
+
+A web address goes to the terminal as its own link (OSC 8), whole on each row it takes, so
+ctrl-click opens it, also behind a label. Only http and https: a label can say anything.
+A plain click opens it too, by the browser command of the machine the window runs on, and the
+notice says the whole address. In a window over ssh (`cc-far`) that would be the wrong machine:
+there it is copied and only ctrl-click (cmd on a Mac) opens it. An address of 127.0.0.1 from an
+agent on the other machine means that machine, and opens nothing here.
+
 ## Not there
 
 - The change itself in Claude's permission to change a file: T3 has only the name until it is
@@ -198,5 +302,4 @@ all of them in 0.5 s.
 - An image in an answer to a question or in a message to an agent
 - Going back with the files, or to a message given to a running turn
 - Putting a thread in the archive
-- Stopping one subagent: T3 takes `subagent.stop`, whether it works was never seen
 - Ctrl-r over all threads: T3's search gives an excerpt of the best hit in each, not the messages

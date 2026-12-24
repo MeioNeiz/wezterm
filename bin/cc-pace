@@ -1,22 +1,20 @@
 #!/bin/bash
-# cc-pace - is the fleet on pace to spend its 5h window just before it resets?
+# cc-pace - may more work start on each account's 5h window, or should it wait?
 #
-#   cc-pace [dir] [-v]   one line when off pace, else nothing (-v: always)
+#   cc-pace [dir] [-v]   one line when an account is off its target, else nothing (-v: always)
 #
-# The pool is dir's account (cc-account for) plus its fallback when account-limits gives
-# one there: with `work * fallback personal` a session moves on at work's cap, so both
-# windows are spent; without it sessions stop at the cap and wait for the reset. Toggling
-# that line is the switch between the two. Target: every 5h stop in the pool reached
-# PACE_EARLY (15 min) before the earliest reset. Accounts count as equal-sized, in points.
-# Burn is per account from samples in cache/pace (this script's own, ~25 min back), else
-# the window's average so far. Made for a coordinator's periodic check: silent when on
-# pace, so it costs nothing then. An account stopped on a weekly cap has no room: give one
-# that must last the week a per-day 7d stop in account-limits (see ~/personal/meiolol's).
+# Each account by itself against its own window. Target, in % used: how much of the window is
+# gone plus PACE_AHEAD (20), at most its 5h stop in account-limits for dir. So one hour in it
+# is 40, and the window is spent about an hour before it resets. over: start nothing new on
+# it, let what runs finish. under: more than PACE_SLACK (5) points of room, so add work.
+# The burn is from samples in cache/pace (this script's own, ~25 min back), else the window's
+# average so far. Made for a coordinator's periodic check: silent when on target.
 # Figures are the statusLine's; once those are STALE, a running T3 Code's if newer.
 
 source "$HOME/.claude/bin/cc-account" --lib
 set -u
-PACE_EARLY=${PACE_EARLY:-900}
+PACE_AHEAD=${PACE_AHEAD:-20} PACE_SLACK=${PACE_SLACK:-5}
+WINDOW=18000
 STALE=600 # as old as wezterm.lua's right status still shows
 SAMPLES="$ACCT_HOME/cache/pace"
 dir=$PWD verbose=false
@@ -34,9 +32,6 @@ done
 acct_load
 acct_t3_limits
 acct_for "$dir"
-pool=$ACCT
-acct_fallback "$ACCT" "$dir"
-[[ -n $ACCT_FALLBACK ]] && pool="$pool $ACCT_FALLBACK"
 now=$(date +%s)
 
 hhmm() { date -d "@$1" +%H:%M 2>/dev/null || date -r "$1" +%H:%M; }
@@ -89,8 +84,11 @@ from_t3() {
 	r5=${got% *} r5_at=${got#* }
 }
 
-room=0 rate=0 end=0 parts="" known=true
-for acct in $pool; do
+line="" off=false
+tell() { # account, text
+	line+="${line:+ | }$1 $2"
+}
+for acct in ${ACCT_NAMES:-$ACCT}; do
 	acct_suffix "$acct"
 	r5=0 r5_at=0 at=0 r7_at=0 via=""
 	f="$ACCT_HOME/cache/rate-limits$ACCT_SUFFIX"
@@ -98,63 +96,44 @@ for acct in $pool; do
 	[[ $r5 =~ ^[0-9]+$ && $r5_at =~ ^[0-9]+$ ]] || r5=0 r5_at=0
 	[[ $at =~ ^[0-9]+$ ]] || at=0
 	[[ $r7_at =~ ^[0-9]+$ ]] || r7_at=0
-	((now - at > STALE)) && from_t3 "$acct" "$at" "$r7_at" && via=" by T3"
+	((now - at > STALE)) && from_t3 "$acct" "$at" "$r7_at" && via=", by T3"
 	stop=$(stop5 "$acct")
 	acct_limits "$acct" "$dir"
 	if [[ $LIM_STOP == *" week "* ]]; then
-		parts+="${parts:+, }$acct capped on its week"
+		off=true
+		tell "$acct" "capped on its week"
 		continue
 	fi
-	# a window past its reset starts at the next response: empty, unburnt, ending 5h on
+	burn=""
 	if ((r5_at <= now)); then
-		room=$((room + stop))
-		((end == 0 || now + 18000 < end)) && end=$((now + 18000))
-		parts+="${parts:+, }$acct 0/$stop% not started$via"
-		continue
-	fi
-	printf '%s\t%s\t%s\t%s\n' "$now" "$acct" "$r5" "$r5_at" >>"$SAMPLES"
-	((stop > r5)) && room=$((room + stop - r5))
-	((end == 0 || r5_at < end)) && end=$r5_at
-	parts+="${parts:+, }$acct $r5/$stop% to $(hhmm "$r5_at")$via"
-	# points per hour x100: the oldest sample 20-90 min back in this window, else the
-	# window's average since it began
-	r=$(awk -F'\t' -v a="$acct" -v at="$r5_at" -v now="$now" -v p="$r5" '
-		$2 == a && $4 == at && now - $1 >= 1200 && now - $1 <= 5400 && !t { t = $1; q = $3 }
-		END {
-			if (t) print int((p - q) * 360000 / (now - t))
-			else if (now - (at - 18000) >= 1200) print int(p * 360000 / (now - (at - 18000)))
-			else print "-"
-		}' "$SAMPLES")
-	[[ $r == - ]] && known=false || rate=$((rate + r))
-done
-tail -n 400 "$SAMPLES" >"$SAMPLES.$$" && mv "$SAMPLES.$$" "$SAMPLES"
-
-target=$((end - PACE_EARLY))
-left=$((target - now))
-say() {
-	$verbose || [[ $1 != on ]] || exit 0
-	printf '5h pace %s: %s (%s)\n' "$1" "$2" "$parts"
-}
-if ((end == 0)); then
-	say capped "every account capped on its week: nothing to pace"
-elif ((room == 0)); then
-	say capped "pool spent; resets $(hhmm "$end"): carry on stopped sessions after it"
-elif ((left <= 0)); then
-	say on "$room pts left, in the last $((PACE_EARLY / 60)) min"
-elif ! $known || ((rate == 0)); then
-	say on "$room pts left, burn not known yet"
-else
-	# need: points an hour x100 to land on target; out: when the pool runs dry at this burn
-	need=$((room * 360000 / left))
-	out=$((now + room * 360000 / rate))
-	pct=$((rate * 100 / need))
-	((pct)) || pct=1
-	detail="$room pts left, burning $((rate / 100)).$(((rate % 100) / 10))/h, need $((need / 100)).$(((need % 100) / 10))/h"
-	if ((pct > 125)); then
-		say fast "$detail: dry ~$(hhmm "$out"), park ~$((100 - 10000 / pct))% of the work"
-	elif ((pct < 75)); then
-		say slow "$detail: add ~$((10000 / pct - 100))% more work"
+		# a window past its reset starts at the next response
+		r5=0 gone=0 until="not started"
 	else
-		say on "$detail"
+		gone=$(((WINDOW - (r5_at - now)) * 100 / WINDOW)) until="to $(hhmm "$r5_at")"
+		((gone < 0)) && gone=0
+		printf '%s\t%s\t%s\t%s\n' "$now" "$acct" "$r5" "$r5_at" >>"$SAMPLES"
+		# points per hour: the oldest sample 20-90 min back in this window, else its average
+		burn=$(awk -F'\t' -v a="$acct" -v at="$r5_at" -v now="$now" -v p="$r5" -v w="$WINDOW" '
+			$2 == a && $4 == at && now - $1 >= 1200 && now - $1 <= 5400 && !t { t = $1; q = $3 }
+			END {
+				if (!t && now - (at - w) >= 1200) t = at - w
+				if (t) printf ", %d/h", (p - q) * 3600 / (now - t)
+			}' "$SAMPLES")
 	fi
+	target=$((gone + PACE_AHEAD))
+	((target > stop)) && target=$stop
+	if ((r5 >= stop)); then
+		verdict="spent: carry on after the reset" off=true
+	elif ((r5 > target)); then
+		verdict="over: start nothing new" off=true
+	elif ((target - r5 > PACE_SLACK)); then
+		verdict="under: room for $((target - r5))" off=true
+	else
+		verdict="on target"
+	fi
+	tell "$acct" "$r5/$stop%, target $target, $verdict ($until$burn$via)"
+done
+[[ -f $SAMPLES ]] && tail -n 400 "$SAMPLES" >"$SAMPLES.$$" && mv "$SAMPLES.$$" "$SAMPLES"
+if $verbose || $off; then
+	echo "5h pace: $line"
 fi

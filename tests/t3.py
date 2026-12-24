@@ -21,6 +21,7 @@ create table {P}_provider_threads (provider_thread_id, thread_id, driver, payloa
 create table {P}_runs (run_id, thread_id, ordinal, status, completed_at, provider_thread_id,
     provider_instance_id, payload_json);
 create table {P}_runtime_requests (thread_id, status);
+create table {P}_provider_session_bindings (provider_session_id, thread_id);
 create table {P}_turn_items (run_id, thread_id, ordinal, type, status, payload_json);
 create table projection_projects (project_id, workspace_root, deleted_at);
 '''
@@ -176,9 +177,19 @@ class T3(unittest.TestCase):
         self.thread(5, 'recovered', 'failed', 'completed', age=50)
         self.thread(6, 'parked', tasks=[{'taskId': 'a'}], age=60)
         self.thread(7, 'new status', 'hatching', age=70)
+        for n, origin, status in ((8, 'provider_native', 'running'),
+                                  (9, 'provider_native', 'completed'), (10, 'app_owned', 'running'),
+                                  (11, 'provider_native', 'running')):
+            self.thread(n, f'subagent {n}', age=n * 10)
+            self.item(n, 'subagent', status, origin=origin)
+            if n < 11:  # archived since, 11 has let go of its session
+                self.db.execute(f'insert into {P}_provider_session_bindings values (?,?)',
+                                ('s', f'mcp:{n}'))
+        self.db.commit()
         rows = self.rows()
         self.assertEqual([r[3] for r in rows],
-                         ['idle', 'busy', 'asking', 'errored', 'idle', 'busy', 'busy'])
+                         ['idle', 'busy', 'asking', 'errored', 'idle', 'busy', 'busy', 'busy', 'idle',
+                          'idle', 'idle'])
         self.assertEqual(rows[0][:6], ['mcp:1', sid(1), 'fix-the-parser', 'idle', 'work', str(self.repo)])
         self.assertAlmostEqual(int(rows[0][6]), time.time() - 10, delta=3)
 
@@ -192,7 +203,8 @@ class T3(unittest.TestCase):
         self.assertEqual((rows[1][4], rows[1][5]), ('home', '/w/t'))
         self.assertEqual([rows[2][4], rows[3][4]], ['-', 'codex'])
         first = json.loads(self.run_t3('list', '--json'))[0]
-        self.assertEqual(list(first), ['thread', 'sid', 'name', 'state', 'account', 'cwd', 'updated_epoch'])
+        self.assertEqual(list(first), ['thread', 'sid', 'name', 'state', 'account', 'cwd', 'updated_epoch',
+                                       'waiting'])
         self.assertIsNone(first['sid'])
 
     def test_list_leaves_out_archived_and_subagents(self):
@@ -254,6 +266,23 @@ class T3(unittest.TestCase):
         self.assertEqual(self.run_t3('send', 'a', '--', '--odd text'), 'Sent.\n')
         self.assertEqual(self.sent(), ['thread', 'send', 'mcp:1', '-'])
         self.assertEqual((self.home/'t3.stdin').read_text(), '--odd text')
+
+    def test_a_send_to_a_busy_thread_says_what_waits_before_it(self):
+        """The planted queue has the message sent in it"""
+        self.t3_says('Queued.\n')
+        env = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'en_GB.UTF-8',
+               'T3CODE_HOME': str(self.home/'t3')}
+        for n, (runs, words) in enumerate((
+                (('running', 'queued'), 'after the running turn. wz send a1 '),
+                (('running', 'queued', 'queued', 'queued'), 'turn and 2 that waited before it'),
+                (('running',), ''), (('completed',), '')), 1):
+            self.thread(n, f'a{n}', *runs)
+            r = subprocess.run([self.bin/'cc-t3', 'send', f'a{n}', 'x'], env=env, text=True,
+                               capture_output=True, timeout=30)
+            self.assertEqual((r.returncode, r.stdout), (0, 'Queued.\n'))
+            self.assertIn(words, r.stderr)
+            self.assertEqual(r.stderr.count('\n'), bool(words))
+        self.assertEqual([r[7] for r in sorted(self.rows())], ['1', '3', '0', '0'])
 
     def test_send_refuses_a_held_session(self):
         self.thread(1, 'a')

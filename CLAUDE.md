@@ -25,7 +25,7 @@ wezterm.lua and the hooks call the scripts by their `~/.claude/bin` paths.
 | `bin/cc-spawn`, `cc-handover` | same | starts a session cleanly; moves work to a fresh one |
 | `bin/cc-restore` | same | what a shutdown closed: lists it, resumes warm ones, hands cold ones over |
 | `bin/cc-account` | same | which claude.ai login a session runs on, by folder; switches one |
-| `bin/cc-pace` | same | coordinators: on course to spend the 5h window just before reset? |
+| `bin/cc-pace` | same | coordinators: is each account ahead of or behind its 5h target? |
 | `bin/cc-doctor` | same | drift between copies; new values in a Claude Code binary |
 | `bin/cc-t3` | same | T3 Code threads: list, start, send, open in a pane, see `docs/tools.md` |
 | `bin/ccx` | same | closes what a handover came from: `--new` itself, a gather on `!ccx` |
@@ -33,6 +33,7 @@ wezterm.lua and the hooks call the scripts by their `~/.claude/bin` paths.
 | `bin/cc-privacy` | same | a toast when an app lights the privacy dot; its history |
 | `bin/cc-share-snap` | same | Windows: the hot state in one file, so the GUI reads the share once |
 | `bin/cc-toast` | same | built by setup.sh from `toast/`, gitignored |
+| `shell/agents.zsh` | sourced by `~/.zshrc` | a typed `claude` or `codex`: T3 or native |
 | `wsl/wezterm` | same, WSL only | `wezterm` in WSL: drives the Windows wezterm.exe |
 | `skills/fleet` | `~/.claude/skills/fleet` | the skill sessions use to drive all of it |
 | `statusline.sh`, `hooks/*` | `~/.claude/`, `~/.claude/hooks/` | the line under each pane; state |

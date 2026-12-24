@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import t3_client  # noqa: E402
 import t3_safety  # noqa: E402
+from t3_bang import Bang  # noqa: E402
 from t3_client import (Client, GONE_IN, T3Error, Uncertain, Unsent, VERIFIED, new_id,  # noqa: E402
                        wait_until)
 import t3_link  # noqa: E402
@@ -29,26 +30,25 @@ from t3_input import Editor, Keys, drawn, flat  # noqa: E402
 from t3_accounts import (  # noqa: E402
     Accounts, colour as identity_colour, named_colour, pins)
 from t3_setup import ACCESS, COMMANDS, SURE, Setup, effort, is_command  # noqa: E402
+from t3_dial import Dial  # noqa: E402
+from t3_far import Far  # noqa: E402
 from t3_find import NO_ANSWER, Find  # noqa: E402
 from t3_lists import Lists  # noqa: E402
+from t3_outside import CAPTURE, ENTER, LEAVE, RELEASE, Outside  # noqa: E402
 from t3_rewind import Rewind  # noqa: E402
 from t3_read import REFUSALS, UNREAD, Reading, letters, row_after  # noqa: E402
-from t3_select import Select  # noqa: E402
+from t3_select import Select, linking  # noqa: E402
 from t3_subagents import Subagents  # noqa: E402
+from t3_suggest import Suggest  # noqa: E402
 from t3_update import BEFORE, HELD, SAID, Update, check  # noqa: E402
 from t3_usage import Usage  # noqa: E402
 from t3_vim import editor  # noqa: E402
 from t3_view import (  # noqa: E402
     ANSI, BLUE, BOLD, DIM, DONE, FAINT, GREEN, JOIN, SKIP, MAUVE, PEACH, RED, RESET, RULE,
     Shell, TEAL, TEXT, Thread, USER_BG, YELLOW, age, aside, clean, clip, cut, draw, epoch, fit, flow,
-    fold, from_agent, heard_lines, is_subagent, message_out, result_tells, shell_state,
-    spell, tabs, timed, trim, user_block, when, width, wrap)
+    fold, from_agent, heard_lines, is_subagent, message_out, notice, result_tells,
+    shell_state, spell, tabs, timed, trim, user_block, when, width, wrap)
 
-# 1002: drags too, for t3_select
-CAPTURE = '\x1b[?1002h\x1b[?1006h'
-RELEASE = '\x1b[?1006l\x1b[?1002l'
-ENTER = '\x1b[?1049h\x1b[?2004h' + CAPTURE
-LEAVE = RELEASE + '\x1b[?2004l\x1b[?25h\x1b[0m\x1b[?1049l'
 SPIN = '◐◓◑◒'
 STATES = {'working': (YELLOW, 'working'), 'asking': (PEACH, 'asking'), 'errored': (RED, 'errored'),
           'parked': (MAUVE, 'parked'), 'idle': (GREEN, 'idle')}
@@ -67,11 +67,19 @@ HELP = '''**Sending**
   only writes is cut short
 - ctrl-s: put the text aside. Again: bring it back
 - shift-enter, alt-enter or ctrl-j: new line
+- ctrl-x ctrl-e: the text in your own editor, $VISUAL. Saved and closed, it is back in the box.
+  Closed with an error, as :cq does, the box stays as it was
 - ctrl-v: the image on the clipboard. An image file dropped here, or its path pasted, goes
   in as the image too. Backspace takes it out whole
+- tab or the right arrow in an empty box: takes the grey words, the agent's guess at what you
+  say next. Enter does not send them until they are taken
 - up: takes back what is queued, all of it, to edit: enter sends it, tab queues it again.
   With nothing queued, earlier messages and cleared text. Down brings the draft back
 - alt-q: send a queue held by a stop
+- ! first in the box: a command. Enter runs it here, in the thread's folder, also while a turn
+  runs. Your next message takes it along, with the end of a long output. Esc stops it, and
+  closing the window does. It has no keyboard and cd does not stay. A space before the ! makes
+  it a message
 
 **Questions and permissions**
 - with nothing in the box a question takes the keyboard, a moment after the last key
@@ -99,19 +107,24 @@ HELP = '''**Sending**
 - wheel, pgup, pgdn, home, end: scroll. Shift-drag selects text in WezTerm
 - click in the box: the cursor goes there
 - drag: select and copy. Two clicks take a word, three a line. Any key ends it
-- click a name or an id: copy all of it
+- click a link: the browser opens it. A name, an id or a path: copy all of it
+- click a tool's row, or any that is cut short: all of it, there. Its first line closes it
 - Alt-C or /copy: freeze the screen, for WezTerm's own selecting. Esc goes live
 - /new, or the first row of ctrl-p: type the first message, enter starts the thread
+- /clear, /resume, /diff and /status, alone in the box, are /new, ctrl-p, ctrl-t and /id
 - /model, /effort, /mode: change this one. Shift-tab: plan mode
+- shift-up, shift-down: its effort, by one. Alt-p: the list of models. As well for a new one
 - /rename NAME: this thread. Alone: T3 writes a name from what was said
 - /id: the full thread and session IDs
 - /usage: the limits of each account, and when they reset. Nothing goes to the agent
 - /restart: this window on the newest version. Left alone for a while it does so by itself
 - ctrl-t: review file changes. a: all turns. tab: next file. esc: back
 - ctrl-o: tool output and reasoning in full
-- ctrl-p: threads. Typing finds them by name, archived ones too, and by what was said in them
+- ctrl-p: threads. Typing finds them by name, archived ones too, and by what was said in them.
+  NAME@pc is one of the other machine (~/.config/wezterm/t3-far): enter opens it in a tab
 - a subagent's row, or the line over the box while any work: a click opens it, as does ctrl-p,
-  below its thread. It is only read, but what it asks is answered there. Ctrl-g goes back
+  below its thread. It is only read, but what it asks is answered there. Esc twice stops it
+  alone, and its agent goes on, but not one of Codex's own. Ctrl-g goes back
 - ctrl-g: previous. ctrl-x: toggle thread list. ctrl-l: redraw
 - ? in an empty box, or /help: this page
 - /: commands and skills, @: files, as you type. Enter or tab takes the one marked, esc closes
@@ -259,7 +272,8 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 ID = re.compile(rf'(\s*)[\'"`]?\b((?:[\w-]+:)*{UUID}(?::[\w-]+)*)[\'"`]?')
 
 
-class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents, Usage):
+class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images, Subagents,
+          Usage, Suggest, Outside, Dial):
     def __init__(self, client, want=None, mail=None):
         self.client, self.want, self.mail = client, want, mail
         self.events = queue.SimpleQueue()
@@ -289,11 +303,16 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         self.setup_select()
         self.setup_lists()
         self.setup_find()
+        self.setup_far()
         self.setup_rewind()
         self.setup_usage()
+        self.setup_suggest()
+        self.setup_outside()
+        self.setup_dial()
         self.setup_reading()
         self.setup_update()
         self.setup_images()
+        self.setup_bang()
         self.stash, self.before, self.cleared, self.recalled = '', '', [], None
         self.asked, self.ask_top, self.ask_page = None, 0, 0
         self.focus = None
@@ -427,6 +446,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         self.put_up(Thread(tid), self.kept(tid))
         self.client.subscribe(self.stream(self.thread), 'orchestration.subscribeThread',
                               {'threadId': tid})
+        self.listen()
 
     def cache_folder(self):
         return cache_folder(self.cache_root)
@@ -438,12 +458,12 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         self.thread, self.drafts, tid = thread, drafts, thread.id
         self.partial, self.bodies = {}, {}
         self.notice = ''
-        self.expanded = False
+        self.expanded, self.turned = False, set()
         self.panel = self.moving = self.changing = self.warned = None
         self.given, self.stop_next, self.left = set(), set(), set()
         # Those it was left with go on ahead of new ones
         self.eager, self.behind = dict.fromkeys(self.meant.pop(tid, ())), {}
-        self.early = None
+        self.early = self.guess = None
         self.search = self.shut = None
         kept = self.read_since(drafts.load() if kept is None else kept)
         self.editor = editor(kept.get('draft', ''), kept.get('at'))
@@ -459,6 +479,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                     self.eager.setdefault(m['mid'])
             (self.sending if still else self.lost).append(still or m)
         self.untaken = kept.get('taking') or []
+        self.open_ran(tid, kept)
         self.half_answers = kept.get('answers') or []
         self.fill_in(self.half_answers)
         self.cache, self.focus, self.recall, self.stopping, self.cold = {}, None, None, None, None
@@ -510,6 +531,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         self.take_answers(kept.get('answers') or [])
         self.lost += kept.get('sending') or []
         self.untaken += kept.get('taking') or []
+        self.ran = self.ran_joined(self.ran_kept(kept), self.ran)
         self.save()
         if self.lost or self.untaken:
             # Only a new snapshot tells settle() whether they arrived
@@ -549,12 +571,15 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
 
     def leave(self):
         if self.thread:
+            self.mind_dial(True)
             self.closed_words(True)
             self.save()
+            self.leave_ran()
             waits = self.thread.loaded and self.reads_now() and set(self.eager) & (
                 self.coming() | {q.get('userMessageId') for q in self.thread.queued()})
             tid, mids, end = self.thread.id, list(self.eager), time.monotonic() + 10
             self.client.unsubscribe(self.stream(self.thread))
+            self.client.unsubscribe(self.guesses(self.thread))
             self.drafts.close()
             self.sending = []
             self.thread = None
@@ -567,6 +592,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
     def finish(self):
         """Closing: T3 gets what was sent just now, if it answers soon"""
         if self.thread:
+            self.mind_dial(True)
             given, tid, mids = threading.Event(), self.thread.id, list(self.eager)
             end = time.monotonic() + 1
             if mids and self.reads_now():
@@ -607,9 +633,11 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             text, at = self.before, len(self.before)
         elif self.before.strip():
             cleared = [*cleared, [len(self.sent()), self.before]]
+        if self.half_edited() and not self.panel:
+            cleared = [*cleared, [self.given_count(), self.half_edited()]]
         return dict(recipient=self.recipient, draft=text, at=at, sending=self.lost + pending,
                     stash=self.stash, cleared=cleared, answers=self.unanswered(),
-                    taking=self.untaken + (self.taking or []))
+                    taking=self.untaken + (self.taking or []), ran=self.ran_record())
 
     def unanswered(self):
         """What is filled in so far of the questions still open here, as JSON has it"""
@@ -682,6 +710,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         for m in self.lost:
             if not self.thread.has_message(m['mid']):
                 self.put_back(m['text'])
+                self.ran_back(m['mid'])
                 self.say('a message from last time was never accepted: it is in the box')
         steered, runs = self.steered(), self.thread.runs
         back = [q['text'] for q in self.untaken if q['mid'] not in steered and
@@ -773,6 +802,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                     self.focus['gone'] = True
                 self.say('that question is closed')
             self.closed_words()
+            self.ran_with()
             if self.stopping and self.stopping not in [r['id'] for r in t.runs.values()
                                                        if r['status'] not in ('completed', 'failed',
                                                                               'interrupted',
@@ -784,6 +814,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 self.stop_what_starts()
             if self.eager:
                 self.hurry()
+        elif self.thread and name == self.guesses(self.thread):
+            self.guess = value
         self.dirty = True
 
     def guard(self, allow_cold=False):
@@ -807,10 +839,15 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         if self.recipient:
             self.mail_send(text, self.recipient)
             return
+        if self.in_shell():
+            self.run_typed()
+            return
         if text.strip() in ('/help', '/id', '/copy', '/quit', '/exit', '/detach', '/restart',
                             '/rewind', '/branch', '/usage') or \
                 text.startswith('/mail ') and not self.subagent():
             self.slash(text.strip())
+            return
+        if self.by_their_name(text.strip()):
             return
         if re.fullmatch(rf"/({'|'.join(COMMANDS)})( [^\n]*)?", text.strip()) or \
                 re.fullmatch(r'/new\s.*', text.strip(), re.DOTALL):
@@ -855,6 +892,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         elif now:
             # Not moved up by itself once answered: it might answer the next question
             self.behind[message['mid']] = None
+        message['ahead'] = self.takes_along(text, message['mid'])
         self.lay_by()
         self.cold = self.taken = self.warned = None
         self.editor.set('')
@@ -951,6 +989,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         return any(m in queued for m in itertools.takewhile(lambda m: m != mid, self.eager))
 
     def dispatch(self, message):
+        self.mind_dial(True)
         message['state'] = 'sending'
         self.on_worker[message['mid']] = message
         self.given.add(message['mid'])
@@ -991,7 +1030,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 self.release(tid)
                 message['held'] = False
             message.setdefault('tried', True)
-            return t3_client.message(self.client, tid, message['mid'], spelled(text),
+            return t3_client.message(self.client, tid, message['mid'],
+                                     message.get('ahead', '') + spelled(text),
                                      message['cid'], message['mode'], by='user',
                                      attachments=message['attachments'], **intent)
 
@@ -1012,6 +1052,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 self.given.discard(message['mid'])
                 self.stop_next.discard(message['mid'])
                 self.put_back(message['text'])
+                self.ran_back(message['mid'])
                 if isinstance(result, t3_safety.Refused) and result.kind in ('cold', 'archived'):
                     # Confirmation belongs only to the rejected draft. The user
                     # may have typed more while the guard was running.
@@ -1061,7 +1102,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         is cut short for it"""
         t, text = self.thread, self.editor.text
         run = t and t.loaded and not self.recipient and not self.starting and t.active()
-        if not run or not self.reads_now() or is_command(text):
+        if not run or not self.reads_now() or is_command(text) or self.in_shell():
             self.submit()
             return
         self.eager.update((mid, None) for mid in self.for_this_turn())
@@ -1094,7 +1135,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 i.get('title') not in ('Preparing workspace', 'Workspace ready')]
 
     def interrupt(self, hold=True):
-        if self.only_reads():
+        if self.subagent():
+            self.stop_subagent()
             return
         t = self.thread
         run = t.active()
@@ -1136,7 +1178,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
 
         def done(texts):
             if self.thread is t and texts and not isinstance(texts, Exception):
-                self.give_back('\n'.join(texts))
+                self.give_back('\n'.join(map(self.words_back, texts)))
         if given:
             self.list_do(lambda: t3_link.unread(sid, given), done)
 
@@ -1263,7 +1305,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         """A line each, ahead of the draft, where the cursor keeps its place"""
         if self.from_history():
             self.go_back()
-        e, text = self.editor, '\n'.join(texts)
+        e, text = self.editor, '\n'.join(map(self.words_back, texts))
         if e.text.strip():
             e.set(f'{text}\n{e.text}', len(text) + 1 + e.at)
         else:
@@ -1354,7 +1396,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             self.dirty = True
 
     def may_attend(self):
-        return not (self.focus or self.editor.text or self.waved == self.asked_at[0] or
+        return not (self.outside or self.focus or self.editor.text or self.waved == self.asked_at[0] or
                     self.for_its_parent() or
                     self.recipient or self.picker or self.help or self.usage or self.panel or self.search or
                     self.show_mail or self.review or self.posting or self.starting or self.sel or
@@ -2036,8 +2078,11 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             return
         if self.help_key(kind, value):
             return
+        if self.edit_key(kind, value) or self.dial_key(kind, value):
+            return
         if self.panel:
-            self.panel_key(kind, value)
+            if not self.too_soon(kind, value):
+                self.panel_key(kind, value)
             return
         if self.addressing is not None:
             self.address_key(kind, value)
@@ -2084,18 +2129,22 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         if value == 'esc' and self.early:
             self.early, self.notice = None, ''
             return
+        if self.focus and (kind, value) == ('key', 'esc') and self.stop_command():
+            return
         if self.focus and self.focus_key(kind, value):
             return
         if self.list_key(kind, value):
             return
         e, empty = self.editor, not self.editor.text
-        if kind == 'key' and value in ('enter', 'c-enter', 'tab') and self.touched < self.brought:
-            self.brought = self.touched + SURE  # one held down goes on
-            self.say('This has only just come here: again to send it')
+        if self.too_soon(kind, value):
+            return
+        if kind == 'key' and value in ('tab', 'right') and self.take_guess():
             return
         if e.take(kind, value, self.key):
             if (kind, value) == ('key', 'esc'):
                 self.vims_esc()
+            return
+        if self.bang_key(kind, value):
             return
         if self.recipient:
             if kind == 'key' and value in ('esc', 'c-c'):
@@ -2116,8 +2165,6 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 return
         if kind in ('text', 'paste'):
             e.insert(value)
-        elif value in ('s-up', 's-down'):
-            self.scroll(1 if value == 's-down' else -1)
         elif empty and value in ('home', 'end'):
             self.follow, self.top = value == 'end', (0, 0)
             self.unseen, self.page_top, self.scrolled = 0, None, True
@@ -2141,8 +2188,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         elif value == 'esc' and self.starting:
             self.abandon()
         elif value == 'esc':
-            if self.only_reads():
-                pass
+            if self.subagent():
+                self.stop_subagent()
             elif self.thread and self.thread.active() and not self.stopping:
                 self.interrupt()
             elif self.thread and self.coming():
@@ -2162,7 +2209,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         elif value == 'tab':
             self.enter_focus()
         elif value == 'c-o':
-            self.expanded = not self.expanded
+            self.expanded, self.turned = not self.expanded, set()
             self.cache = {}
         elif value == 'c-t':
             self.changes()
@@ -2183,10 +2230,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         elif value == 'c-x':
             self.crossed, self.sidebar = time.monotonic(), not self.sidebar
         elif value == 'c-p':
-            self.backdrop = self.screen.copy()
-            self.picker = True
-            self.filter.set('')
-            self.picked, self.marked = self.first_pick(), None
+            self.open_picker()
         elif value == 'm-q':
             if self.thread and any(r.get('queueHeld') for r in self.thread.queued()) and \
                     not self.only_reads():
@@ -2199,6 +2243,20 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             self.vertical(value)
         else:
             e.key(value)
+
+    def too_soon(self, kind, value):
+        if kind != 'key' or value not in ('enter', 'c-enter', 'tab') or \
+                self.touched >= self.brought:
+            return False
+        self.brought = self.touched + SURE  # one held down goes on
+        self.say('This has only just come here: again to send it')
+        return True
+
+    def open_picker(self):
+        self.backdrop = self.screen.copy()
+        self.picker = True
+        self.filter.set('')
+        self.picked, self.marked = self.first_pick(), None
 
     def from_history(self):
         return self.recall is not None and self.editor.text == self.recalled
@@ -2230,8 +2288,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
 
     def earlier(self):
         """What was sent, and between it what was cleared unsent, oldest first"""
-        rows = [(i, 1, text) for i, text in enumerate(self.sent())]
-        rows += [(i, 0, text) for i, text in self.cleared]
+        rows, ran = self.typed_before()
+        rows += [(i, 0, text) for i, text in self.cleared] + ran
         return [text for *_, text in sorted(rows, key=lambda r: r[:2])]
 
     def clear(self, text):
@@ -2291,7 +2349,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         words = ' '.join(self.filter.text.lower().split())
         new = [None] if 'new thread'.startswith(words) and self.shell.loaded else []
         return new + self.with_family(self.shell.rows(self.filter.text), self.filter.text) + \
-            self.further()
+            self.far_matches(self.filter.text) + self.further()
 
     def first_pick(self):
         rows = self.picks()
@@ -2313,7 +2371,9 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             self.say('That thread has left the list', 3)
         elif value == 'enter' and rows:
             row = rows[self.picked]
-            if row:
+            if row and row.get('far'):
+                self.open_far(row)
+            elif row:
                 self.open(row['id'])
             else:
                 self.open_panel('new')
@@ -2339,9 +2399,10 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             self.today = today
             self.cache.clear()
         item = self.followed(items[i])
-        sending = not self.expanded and message_out(item)
+        expanded = self.opened_up(item)
+        sending = not expanded and message_out(item)
         if item.get('outputOmitted') and (
-                self.expanded or sending and (item.get('status') == 'failed' or result_tells(item))):
+                expanded or sending and (item.get('status') == 'failed' or result_tells(item))):
             item = self.whole(item)
         kept = self.cache.get(item['id'])
         # Updates replace the whole item, so the same object is the same text
@@ -2349,7 +2410,11 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             return kept[2]
         try:
             last = self.partial if i == len(items) - 1 else None
-            out = draw(item, limit, self.expanded, last, self.accent(), self.hue)
+            to = message_out(item) if item['type'] == 'dynamic_tool' else None
+            child = to and self.thread.native_subagent(to[0])
+            out = self.ran_lines(item, limit) or draw(
+                dict(item, subagent=child) if child else item, limit, expanded, last,
+                self.accent(), self.hue)
             message = self.thread.messages.get(item.get('messageId')) or {}
             out = timed(item, out, limit, message.get('createdAt'))
         except (KeyError, TypeError, ValueError, AttributeError, IndexError):
@@ -2361,10 +2426,13 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         self.cache[item['id']] = (item, limit, out)
         return out
 
+    def opened_up(self, item):
+        return self.expanded != (item['id'] in self.turned)
+
     def compact(self, item):
         """Tools stand close together, what somebody said does not"""
         return item['type'] in ('command_execution', 'file_change', 'file_search', 'subagent') and \
-            (self.expanded or not message_out(item))
+            (self.opened_up(item) or not message_out(item))
 
     def whole(self, item):
         """T3 leaves tool output out of the stream. Fetched once a version, when looked at"""
@@ -2373,6 +2441,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             self.bodies[key] = None
 
             def done(result):
+                self.scrolled = self.scrolled or item['id'] in self.turned
                 if isinstance(result, Exception):
                     self.say(f'no output from T3: {result}')
                 else:
@@ -2394,7 +2463,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 off = min(off, max(len(rows) - 1, 0)) if (i, off) == start else 0
                 out += rows[off:]
                 i += 1
-            if len(out) >= height:
+            if len(out) > height or len(out) == height and not (scrolled and i == len(items)):
                 return out[:height]
             # A larger window shows the end too. The place is kept for when it is smaller again
             self.follow, self.unseen = scrolled, 0
@@ -2474,13 +2543,16 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
     def chat_items(self):
         """Ctrl-O lets long queued messages scroll without changing delivery."""
         t = self.thread
-        items = t.items()
+        items = self.with_ran(t.items())
         if not self.expanded:
             return items
         queued = []
         for run in t.queued():
             m = t.messages.get(run['userMessageId'], {})
-            if from_agent(m):
+            if m.get('notification'):
+                queued.append(dict(m['notification'], type='notification',
+                                   id='queued:' + run['id']))
+            elif from_agent(m):
                 queued.append(dict(m, type='user_message', id='queued:' + run['id'],
                                    messageId=run['userMessageId'],
                                    queueSender=self.queued_sender(m),
@@ -2760,6 +2832,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 name = ' '.join(clean(item.get('appName') or '').split())
                 what = 'Push hooks' if item.get('pushHooks') else \
                     f'MCP server {name}' if name else 'An MCP server'
+            elif item.get('appName'):
+                what += f' · {flow(clean(item["appName"]))} asks'  # a subagent, by its name
             return aside(f'  {BOLD}{PEACH}Permission{RESET}{FAINT} · {fit(what, w - 16)}{RESET}')
         names = [' '.join(clean(q.get('header') or '').split()) or f'Question {i}'
                  for i, q in enumerate(questions, 1)]
@@ -2901,8 +2975,9 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         for run in t.queued():
             m = t.messages.get(run['userMessageId']) or {}
             word = 'held' if run.get('queueHeld') else 'queued'
-            blocks.append(heard_lines(m, word, w, self.hue, self.queued_sender(m))
-                          if from_agent(m) else user_block(m.get('text'), w, DIM, DIM))
+            blocks.append(notice(m['notification'], w, queued=word) if m.get('notification') else
+                          heard_lines(m, word, w, self.hue, self.queued_sender(m))
+                          if from_agent(m) else self.queued_lines(m.get('text'), w))
         for m in self.sending:
             blocks.append(user_block(spelled(m['text']), w, DIM, DIM) + [
                 note('Not confirmed by T3 yet', YELLOW)] * (m['state'] == 'unconfirmed'))
@@ -2925,7 +3000,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         """Queued and unsent messages, then what is going on"""
         t = self.thread
         out, run = self.waiting_rows(w), t.active()
-        out += self.background_rows(w) + self.subagent_row(w)
+        out += self.background_rows(w) + self.subagent_row(w) + self.command_line(w)
         later = self.later_words()
         if later:
             out.append(f'{MAUVE}◌{RESET} {DIM}{fit(later, w - 3)}{RESET}')
@@ -2933,7 +3008,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             spin = SPIN[int(time.time() * 4) % 4]
             for_ = spell(time.time() - epoch(run.get('startedAt') or run['requestedAt']))
             word = 'Stopping' if self.stopping else 'Waiting for you' if t.pending() else 'Working'
-            hint = '' if self.stopping or self.subagent() else ' · esc to stop'
+            hint = '' if self.stopping or self.subagent() or self.command_on() else \
+                ' · esc to stop'
             out.append(f'{YELLOW}{spin}{RESET} {DIM}{word} {for_}{FAINT}{hint}{RESET}')
         elif not out:
             out += self.worked(w)
@@ -2954,7 +3030,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                     if width(text + more) <= w:
                         text += more
                 out.append(text + RESET)
-        return out
+        return out + self.along_line(w)
 
     def worked(self, w):
         """How long the last turn took and when it ended, where Working was"""
@@ -2971,7 +3047,9 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         """What the agent has running in the background, during its turn and after"""
         said = [' '.join(clean(j.get('description') or j.get('command') or 'a job').split())
                 for j in self.thread.provider().get('pendingBackgroundTasks') or []
-                if j.get('childThreadId') not in self.shell.threads]
+                if j.get('childThreadId') not in self.shell.threads
+                # About to end, a subagent is in it without its thread
+                and not self.thread.native_subagent(j.get('taskId'))]
         if not said:
             return []
         if self.expanded and len(said) > 1:
@@ -2981,12 +3059,13 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         return [f'{MAUVE}◌{RESET} {DIM}{trim(head + ": " + " · ".join(said), w - 2)}{RESET}']
 
     def composer(self, h, w):
-        return self.box(self.editor, h, w, FAINT if self.focus else self.accent(),
+        return self.box(self.editor, h, w, FAINT if self.focus else TEAL if self.in_shell() else
+                        self.accent(),
                         'Press up to edit queued messages'
                         if self.to_edit() and not self.cleared_last() else
                         f'Only to read, and to answer what it asks · ctrl-g back to '
                         f'{self.works_for()[1]}' if self.subagent() else
-                        self.only_read() if self.archived() else
+                        self.only_read() if self.archived() else self.suggested() or
                         'Message' if not self.thread.active() else 'Message, read in this turn'
                         if self.reads_now() else 'Message, queued after this turn')
 
@@ -3159,6 +3238,8 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         if self.recipient and self.recipient.get('told'):
             text = 'The first version was sent · enter sends this one too · esc back'
             return f' {YELLOW}{fit(text, w - 2)}{RESET}'
+        if self.in_shell():
+            return self.shell_words(w)
         if self.sending:
             text = ('Sent as soon as the thread is there' if self.starting else
                     'Waiting for T3 to confirm delivery'
@@ -3183,13 +3264,16 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                                                  'brings it back')
             return f' {DIM}{fit(text, w - 2)}{RESET}'
         if self.subagent():
-            return f' {DIM}{fit("ctrl-g back · ctrl-p threads · /id · ? shortcuts", w - 2)}{RESET}'
+            words = 'ctrl-g back · ' + 'esc twice stops it · ' * self.can_stop() + \
+                'ctrl-p threads · /id · ? shortcuts'
+            return f' {DIM}{fit(words, w - 2)}{RESET}'
         if self.recipient:
             return f' {DIM}{fit("enter sends it to the agent · esc back to this thread", w - 2)}{RESET}'
         if t and t.ended:
             return f' {DIM}{fit("ctrl-p threads · /id · ? shortcuts", w - 2)}{RESET}'
         hints = ['enter sends · tab queues · ctrl-enter cuts in' if self.reads_now() else
-                 'enter queues' if t.active() else 'enter sends',
+                 'enter queues' if t.active() else 'tab takes the suggestion' if self.suggested()
+                 else 'enter sends',
                  'ctrl-p threads', '@ message · /id · ? shortcuts']
         return f' {DIM}{fit(" · ".join(hints), w - 2)}{RESET}'
 
@@ -3280,14 +3364,16 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         room = max(1, min(13, h - 8))
         start = max(0, min(self.picked - room // 2, len(rows) - room))
         title = 'Switch thread' if self.thread else 'T3 threads'
-        out = [f' {BOLD}{TEXT}{title}  {DIM}{sum(map(bool, rows))}{RESET}',
+        head = f' {BOLD}{TEXT}{title}  {DIM}{sum(bool(t) and not t.get("far") for t in rows)}{RESET}'
+        out = [head + self.far_note(size - width(head)),
                f' {BLUE}/{RESET} {self.filter.text}', f'{RULE}{"─" * size}{RESET}']
         for i, t in enumerate(rows[start:start + room], start):
             if not t:
                 mark = f'{USER_BG}{BLUE}▎' if i == self.picked else ' '
                 out.append(f'{mark} {BLUE}+ New thread' + ' ' * max(0, size - 14) + RESET)
                 continue
-            draw_row = self.found_row if t.get('archivedAt') or t.get('quote') else self.thread_row
+            draw_row = self.far_row if t.get('far') else self.found_row \
+                if t.get('archivedAt') or t.get('quote') else self.thread_row
             out.append(draw_row(t, size, i == self.picked, size >= 55))
         if not any(rows):
             word = self.link if self.link is not True else 'Loading…' if not self.shell.loaded \
@@ -3369,7 +3455,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
         for i, line in enumerate(lines):
             if line != self.screen[i]:
                 # Erased first: after a full row the cursor is still on its last cell
-                out.append(f'\x1b[{i + 1};1H\x1b[0m\x1b[K{line}\x1b[0m')
+                out.append(f'\x1b[{i + 1};1H\x1b[0m\x1b[K{linking(line)}\x1b[0m')
         self.screen = lines
         if self.cursor and self.cursor[0] < h:
             out.append(f'\x1b[{self.cursor[0] + 1};{min(self.cursor[1], w - 1) + 1}H\x1b[?25h')
@@ -3395,8 +3481,12 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             now = time.monotonic()
             self.poll_mail(now)
             self.look(now)
+            self.mind_far(now)
             self.mind_back(now)
             self.mind_usage(now)
+            self.mind_commands(now)
+            self.mind_outside(fd)
+            self.mind_dial()
             self.changed()
             self.update(now)
             if self.pane_link:
@@ -3411,7 +3501,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
             if self.pull(now):
                 self.dirty, painted = True, 0
             # Coalesce server updates. Local edits bypass this deadline.
-            if self.dirty and now - painted >= 0.033:
+            if self.dirty and not self.outside and now - painted >= 0.033:
                 self.dirty = False
                 self.paint()
                 painted = now
@@ -3425,14 +3515,15 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                 saved = now
             wait = 0.04 if self.keys.buffer else 0.05 if self.asked_at[0] and self.may_attend() \
                 else 0.25
-            if self.dirty:
+            if self.dirty and not self.outside:
                 wait = min(wait, max(0, painted + 0.033 - time.monotonic()))
-            if self.pulling() or self.looking() or self.open_at:
+            if self.pulling() or self.looking() or self.open_at or self.outside or self.edit_asked:
                 wait = min(wait, 0.05)
             if not self.events.empty():
                 wait = 0
             try:
-                ready = select.select([fd, self.wake_r], [], [], wait)[0]
+                ready = select.select([self.wake_r] if self.outside else [fd, self.wake_r],
+                                      [], [], wait)[0]
             except InterruptedError:
                 continue
             if fd in ready:
@@ -3451,7 +3542,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
                     self.dirty = pending
                 else:
                     painted = 0
-            elif self.keys.buffer and time.time() - escape > 0.03:
+            elif self.keys.buffer and not self.outside and time.time() - escape > 0.03:
                 painted = 0
                 for kind, value in self.keys.flush():
                     self.key(kind, value)
@@ -3472,7 +3563,7 @@ class App(Setup, Select, Lists, Find, Rewind, Reading, Update, Images, Subagents
 
 def run(app, typed=False):
     fd = sys.stdin.fileno()
-    before = termios.tcgetattr(fd)
+    before = app.terminal = termios.tcgetattr(fd)
     failed = None
 
     def stop(*_):
@@ -3498,6 +3589,8 @@ def run(app, typed=False):
         failed = traceback.format_exc()
     finally:
         try:
+            app.end_outside()
+            app.end_commands()
             if app.thread:
                 app.closed_words(True)
             app.save()

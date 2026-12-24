@@ -7,6 +7,7 @@ import re
 import time
 
 import t3_safety
+from t3_bang import parted, typed_of, words_of
 from t3_accounts import naming
 from t3_client import Uncertain, Unsent, new_id
 from t3_images import MARK, meant
@@ -49,7 +50,8 @@ def points(t):
             continue
         # T3 sends us all turns. Should it ever cut them, the first here is not the first there is
         sure = last or known.issuperset(range(1, run['ordinal']))
-        out.append(dict(id=item['messageId'], text=item.get('text') or '', run=run, last=last,
+        out.append(dict(id=item['messageId'], text=words_of(item.get('text')), run=run, last=last,
+                        ran=['!' + r['command'] for r in parted(item.get('text'))[0]],
                         first=bool(sure and not last), at=epoch(run.get('requestedAt')),
                         mark=marks.get(last['ordinal'] if last else 0) if sure else None))
     return out
@@ -75,7 +77,7 @@ def busy(t):
     if any(i['type'] == 'user_message' and i.get('status') == 'pending' and
            i.get('runId') not in gone for i in t.turnItems.values()):
         return 'It has not read your last message yet'
-    if t.provider().get('pendingBackgroundTasks'):
+    if t.in_background():
         return 'Something of it still runs in the background'
     return ''
 
@@ -288,12 +290,12 @@ class Rewind:
         tid, last, mark = t.id, newest(t), row['mark']
         gone = {r['id'] for r in t.runs.values() if r['ordinal'] >= row['run']['ordinal']}
         text = self.with_images(row['text'])
-        later = [i['text'] for i in self.lost_with(row) if i['type'] == 'user_message' and
+        later = [x for i in self.lost_with(row) if i['type'] == 'user_message' and
                  not from_agent(i) and i.get('creationSource') != 'provider' and
-                 i.get('messageId') != row['id'] and (i.get('text') or '').strip()]
+                 i.get('messageId') != row['id'] for x in typed_of(i.get('text')) if x.strip()]
         # On disk before T3 lets go of them: up brings them back, whatever ends this window.
         # All of them: only the next one he clears cuts the list again
-        mine = [[self.given_count(), x] for x in (text, *later)]
+        mine = [[self.given_count(), x] for x in (*row['ran'], text, *later)]
         self.cleared = [*self.cleared, *mine]
         self.save()
         self.close_back()
@@ -346,7 +348,7 @@ class Rewind:
                 self.say('Back to before that message · files are as they were · '
                          'up has what went', 15)
                 return
-            self.recalled_now(as_read(text), len(mine))
+            self.recalled_now(as_read(text), len(mine) - len(row['ran']) + len(self.ran))
             self.brought = time.monotonic() + SURE
             self.say('Back to before that message · files are as they were')
         self.do(run, done)

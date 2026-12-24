@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -18,14 +19,22 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO/'fleet'))
+os.environ['SSH_CONNECTION'] = 'test'  # a click on a link opens no browser
+import t3_bang  # noqa: E402
 import t3_client  # noqa: E402
+import t3_dial  # noqa: E402
+import t3_far  # noqa: E402
 import t3_handover  # noqa: E402
 import t3_images  # noqa: E402
 import t3_input  # noqa: E402
 import t3_link  # noqa: E402
+import t3_outside  # noqa: E402
 import t3_rewind  # noqa: E402
 import t3_safety  # noqa: E402
+import t3_select  # noqa: E402
 import t3_setup  # noqa: E402
+import t3_view  # noqa: E402
+import t3_spawn  # noqa: E402
 import t3_ui  # noqa: E402
 import t3_usage  # noqa: E402
 import t3_vim  # noqa: E402
@@ -35,8 +44,8 @@ from t3_select import CHOSEN, invert  # noqa: E402
 from t3_setup import title_of  # noqa: E402
 from t3_read import letters  # noqa: E402
 from t3_view import (  # noqa: E402
-    ANSI, BOLD, DIM, ITALIC, RESET, SOURCE, Shell, Thread, clean, cut, draw, epoch, fit, inline,
-    markdown, width, wrap)
+    ANSI, BOLD, DIM, ITALIC, RESET, SOURCE, Shell, Thread, clean, clip, cut, draw, epoch, fit,
+    inline, markdown, width, wrap)
 
 # Not whoever runs this: their editorMode would turn typing into commands
 t3_vim.SETTINGS = Path(os.devnull)
@@ -874,6 +883,9 @@ class Click(Pointer):
             for y in range(35):
                 for x in range(0, 120, 7):
                     self.click(app, x, y)
+            # A tool's row may have been opened. Closed, the talk stands where it did
+            app.turned, app.cache = set(), {}
+            self.paint(app)
             self.assertEqual((app.editor.text, repr(app.focus), app.thread.id, app.recipient,
                               app.help, app.review, app.top, app.follow), before, state)
             self.assertEqual((app.jobs.qsize(), app.mail_jobs.qsize()), jobs, state)
@@ -1296,6 +1308,181 @@ class Selecting(Pointer):
         self.assertEqual(len(t3_view.KEPT), len(t3_view.NUMBERS))
 
 
+class OpenRow(Pointer):
+    """A click on one row does for it what ctrl-o does for all"""
+    show, spot, clicks = Selecting.show, Selecting.spot, Selecting.clicks
+    message, both = Selecting.message, Selecting.both
+
+    def ran(self, command, lines=3, **more):
+        return dict(type='command_execution', input=command,
+                    output='\n'.join(f'{command} says {n}' for n in range(lines)), **more)
+
+    def seen(self, app, *words):
+        rows = '\n'.join(self.paint(app, app.size[0], app.size[1]))
+        return [w in rows for w in words]
+
+    def test_it_opens_and_closes_only_that_row(self):
+        for app, rows, w in self.both(self.ran('one'), self.ran('two'), self.message('Done.')):
+            for want in (True, False, True):
+                self.assertIsNone(self.click(app, *self.spot(rows, 'Bash one')))
+                self.assertEqual(self.seen(app, 'one says 2', 'two says'), [want, False])
+            app.key('key', 'c-o')
+            self.assertEqual(self.seen(app, 'one says 2', 'two says 2'), [True, True])
+            self.click(app, *self.spot(self.paint(app, 60, w), 'Bash two'))
+            self.assertEqual(self.seen(app, 'one says 2', 'two says'), [True, False])
+            app.key('key', 'c-o')
+            self.assertEqual(self.seen(app, 'one says', 'two says'), [False, False])
+
+    def test_whatever_is_cut_short(self):
+        long = '\n\n'.join(f'part {n}' for n in range(20))
+        for item, at in ((self.ran('make', 30, status='failed', exitCode=2), 'more lines'),
+                         (dict(type='reasoning', text='First this\n\npart 19'), 'First this'),
+                         (dict(type='user_message', text=f'[from anna] {long}'), 'more line'),
+                         (dict(type='file_change', fileName='a.py', diffStr='+part 19'), 'a.py'),
+                         (dict(type='dynamic_tool', toolName='Read', input=dict(path='/x'),
+                               output='part 19'), 'Read'),
+                         (dict(type='shell', state='done', command='ls', mid='', code='0', secs=1,
+                               output='\n'.join(f'part {n}' for n in range(99))), 'more lines')):
+            app = self.app()
+            rows = self.show(app, item)
+            want = 'make says 19' if 'exitCode' in item else 'part 19'
+            self.assertNotIn(want, '\n'.join(rows))
+            self.click(app, *self.spot(rows, at))
+            self.assertEqual(self.seen(app, want), [True], item['type'])
+
+    def test_the_output_is_fetched_once_and_only_for_it(self):
+        app, asked = self.app(), []
+        whole = {f'i{n}': dict(self.ran(name), id=f'i{n}', status='completed')
+                 for n, name in enumerate(('one', 'two'))}
+        app.client.call = lambda tag, given: asked.append((tag, given['itemId'])) or dict(
+            item=whole[given['itemId']])
+        rows = self.show(app, *(dict(self.ran(x), output=None, outputOmitted=True)
+                                for x in ('one', 'two')))
+        at = self.spot(rows, 'Bash two')
+        self.click(app, *at)
+        self.seen(app)
+        self.assertTrue(app.jobs.qsize())
+        while not app.jobs.empty():
+            run, done = app.jobs.get()
+            done(run())
+        self.assertEqual(self.seen(app, 'one says', 'two says 2'), [False, True])
+        self.assertTrue(app.follow)
+        for _ in range(2):
+            self.click(app, *at)
+            self.seen(app)
+        self.assertEqual((asked, app.jobs.qsize()), ([('orchestration.getTurnItem', 'i1')], 0))
+
+    def talk(self, lines=40, **more):
+        app = self.app()
+        rows = self.show(app, *(self.message(f'word {n}') for n in range(30)),
+                         self.ran('one now', lines, **more), self.message('Done.'), h=30)
+        self.assertTrue(app.follow)
+        return app, rows, self.spot(rows, 'Bash one')
+
+    def test_it_stays_under_the_pointer_and_the_end_is_followed_again(self):
+        for lines in (2, 40):
+            app, before, at = self.talk(lines)
+            self.click(app, *at)
+            rows = self.paint(app, 30, 110)
+            self.assertEqual(rows[:at[1] + 1], before[:at[1] + 1])
+            self.assertEqual(rows[at[1] + 1].strip(), '│ one now says 0')
+            self.assertFalse(app.follow)
+            self.click(app, *at)
+            self.assertEqual(self.paint(app, 30, 110), before)
+            self.assertTrue(app.follow)
+
+    def test_in_a_short_talk_it_does_not_jump_when_the_output_comes(self):
+        app = self.app()
+        rows = self.show(app, self.ran('one', 0, outputOmitted=True), h=30)
+        app.client.call = lambda tag, given: dict(item=dict(
+            self.ran('one', 90), id='i0', status='completed'))
+        at = self.spot(rows, 'Bash one')
+        self.click(app, *at)
+        self.paint(app, 30, 110)
+        while not app.jobs.empty():
+            run, done = app.jobs.get()
+            done(run())
+        rows = self.paint(app, 30, 110)
+        self.assertIn('one says 0', '\n'.join(rows))
+        self.assertEqual(self.spot(rows, 'Bash one'), at)
+
+    def test_two_clicks_still_take_a_word(self):
+        for opened in (False, True, 'end'):
+            app, before, at = self.talk(9)
+            if opened:
+                self.click(app, *at)
+                before = self.paint(app, 30, 110)
+            if opened == 'end':  # closing it moves all of the talk
+                app.key('key', 'end')
+                before = self.paint(app, 30, 110)
+            was = app.turned, app.top, app.follow
+            at = self.spot(before, 'one now', True)
+            app.pressed = None
+            for n, want in ((1, None), (2, 'now'), (3, 'one now')):
+                self.assertEqual(self.mouse(app, ('press', at), ('release', at)), want)
+                rows = self.paint(app, 30, 110)
+                # Not the last one, which says what was copied
+                self.assertEqual(rows[:-1] == before[:-1], n > 1, (opened, n))
+            self.assertEqual((app.turned, app.top, app.follow), was)
+
+    def test_two_clicks_open_no_link_that_the_first_brought(self):
+        app = self.app()
+        link = '\n\n'.join(['https://a.invalid/' + 'x' * 40] * 20)
+        rows = self.show(app, dict(type='user_message', text=f'[from anna] {link}'), h=30)
+        at = self.spot(rows, 'more lines')
+        self.assertIsNone(app.hit(*at))
+        app.pressed = None
+        with patch.object(app, 'browse') as browse:
+            for hit in None, 'link', None:
+                self.assertEqual((app.hit(*at) or (0, 0, None))[2], hit)
+                self.mouse(app, ('press', at), ('release', at))
+                self.paint(app, 30, 110)
+            browse.assert_not_called()
+
+    def test_a_message_to_an_agent_opens_as_the_command_it_is(self):
+        app = self.app()
+        rows = self.show(app, self.ran("wz send anna 'y'", 1), self.ran('one'), h=30)
+        y = next(y for y, row in enumerate(rows) if row.startswith('→ @anna'))
+        self.assertEqual([r.strip() for r in rows[y + 1:y + 4]], ['y', '', '● Bash one'])
+        self.click(app, 60, y)
+        self.assertEqual([r.strip() for r in self.paint(app, 30, 110)[y:y + 3]], [
+            "● Bash wz send anna 'y'", "│ wz send anna 'y' says 0", '● Bash one'])
+
+    def test_what_does_not_turn_it(self):
+        app, before, at = self.talk(5)
+        self.click(app, *self.spot(before, 'word 29'))
+        self.assertEqual((app.turned, app.follow), (set(), True))
+        self.click(app, *at)
+        rows = self.paint(app, 30, 110)
+        blank = next(y for y, row in enumerate(rows) if y and not row.strip())
+        for spot in (self.spot(rows, 'now says 0'), self.spot(rows, 'word 29'), (3, blank)):
+            self.click(app, *spot)
+            self.assertEqual(self.paint(app, 30, 110), rows)
+        # A drag, and one that ends somewhere else
+        end = at[0] + 6, at[1]
+        self.assertEqual(self.mouse(app, ('press', at), ('drag', end), ('release', end)), 'on')
+        app.key('key', 'esc')
+        self.assertEqual(self.paint(app, 30, 110)[:-1], rows[:-1])
+        # Below the talk, the blank row under a message, and beside a subagent's name
+        app = self.app()
+        text = '\n\n'.join(f'part {n}' for n in range(20))
+        rows = self.show(app, dict(type='user_message', text=f'[from anna] {text}'), dict(
+            type='subagent', title='mill', childThreadId='t', prompt='Do it', result='Did it'),
+            self.ran('one'), h=30)
+        end = self.spot(rows, 'Bash one')[1]
+        for spot in ((5, end + 3), (5, self.spot(rows, 'more line')[1] + 1),
+                     (100, self.spot(rows, 'Agent mill')[1])):
+            self.click(app, *spot)
+            self.assertEqual(app.turned, set(), spot)
+
+    def test_another_thread_opens_with_all_closed(self):
+        app, _, at = self.talk()
+        self.click(app, *at)
+        self.assertTrue(app.turned)
+        app.open(demo_id('codex'))
+        self.assertFalse(app.turned)
+
+
 class Talk(Pointer):
     """Agents' messages, as they were in two real threads but for the names"""
     show, spot, drag = Selecting.show, Selecting.spot, Selecting.drag
@@ -1392,6 +1579,127 @@ of lines of each file. Tell me when both are checked."""
                 self.assertEqual(self.click(app, *self.spot(rows, words)), want)
             self.assertIsNone(self.click(app, *self.spot(rows, 'worker')))
             self.assertIsNone(self.click(app, *self.spot(rows, 'finished')))
+
+    def test_a_click_on_a_link_opens_it_where_he_sits(self):
+        said = 'Up at http://127.0.0.1:8127/. Or `http://b.invalid/x`, [here](https://c.invalid/d)'
+        for app, rows, w in self.both(self.message(said)):
+            jobs = []
+            app.apart = lambda run, done=None: jobs.append((run, done))
+            with patch.object(t3_select, 'browser', return_value='/b/brave'), \
+                    patch.object(t3_select.subprocess, 'Popen') as ran:
+                ran.return_value.wait.return_value = 0
+                for words, want in (('127.0', 'http://127.0.0.1:8127/'),
+                                    ('b.inv', 'http://b.invalid/x'),
+                                    ('here', 'https://c.invalid/d')):
+                    app.browsed = 0
+                    for _ in range(2):  # a double click is one
+                        self.assertIsNone(self.click(app, *self.spot(rows, words)))
+                    self.assertEqual((len(jobs), app.notice), (1, f'Opening {want}'))
+                    run, done = jobs.pop()
+                    run()
+                    self.assertEqual(ran.call_args[0][0], ['/b/brave', want])
+            with patch.object(app, 'copy') as copy:
+                done(None)
+                copy.assert_not_called()
+                done(OSError('gone'))
+            self.assertEqual(copy.call_args[0][0], 'https://c.invalid/d')
+
+    def test_a_browser_that_stays_is_left_alone_and_one_that_fails_is_told_of(self):
+        app = self.app()
+        with tempfile.TemporaryDirectory() as folder, patch.object(t3_select, 'WAITS', .5), \
+                patch.object(app, 'copy') as copy:
+            brave, pid = Path(folder)/'brave', Path(folder)/'pid'
+            for script, told in (f'echo $$ > {pid}; exec sleep 30', 0), ('exit 1', 1):
+                brave.write_text('#!/bin/sh\n' + script)
+                brave.chmod(0o755)
+                with patch.object(t3_select, 'browser', return_value=str(brave)), \
+                        patch.object(app, 'apart', lambda run, done: done(self.outcome(run))):
+                    app.browse('https://a.invalid/', 'https://a.invalid/')
+                self.assertEqual(copy.call_count, told)
+            os.kill(int(pid.read_text()), signal.SIGKILL)  # raises had it been ended
+
+    @staticmethod
+    def outcome(run):
+        try:
+            return run()
+        except Exception as error:
+            return error
+
+    def test_a_link_that_moves_under_the_pointer_is_not_opened(self):
+        app, rows, w = next(iter(self.both(self.message('see https://a.invalid/x'))))
+        x, y = self.spot(rows, 'a.inv')[:2]
+        with patch.object(app, 'browse') as browse:
+            link = app.hit(x, y)
+            for before, opened in (None, 0), ((*link[:3], 'https://b.invalid/'), 0), (link, 1):
+                app.browsed = 0
+                with patch.object(app, 'hit', side_effect=lambda *_: before):
+                    app.pointer('press', x, y)
+                app.pointer('release', x, y)
+                self.assertEqual(browse.call_count, opened)
+                app.pressed = None
+
+    def test_which_browser(self):
+        with patch.object(t3_select.shutil, 'which', side_effect=lambda n, path: '/x/' + n):
+            self.assertIsNone(t3_select.browser())  # over ssh, as all tests
+            with patch.dict(os.environ):
+                del os.environ['SSH_CONNECTION']
+                for system, want in (('darwin', '/x/open'), ('linux', '/x/brave')):
+                    with patch.object(t3_select.sys, 'platform', system):
+                        self.assertEqual(t3_select.browser(), want)
+
+    def test_what_ends_the_sentence_is_not_of_the_address(self):
+        for text, rest in (('http://a.invalid/.', '.'), ('http://a.invalid/x?', '?'),
+                           ('http://a.invalid', ''), ('http://a.invalid/a_(b)', ''),
+                           ('http://a.invalid/a_(b)).', ').'), ('http://a.invalid/x,', ','),
+                           ('http://a.invalid/?q=1&r=[2]', '')):
+            self.assertEqual(t3_view.address(text), (text[:len(text) - len(rest)], rest))
+
+    def written(self, app):
+        """[(address, the words the terminal has under it)] of all that was put on the screen"""
+        got, lines = [], app.screen
+        with patch.object(t3_ui.sys, 'stdout'), patch.object(
+                t3_ui.os, 'write', side_effect=lambda fd, d: got.append(d) or len(d)):
+            app.screen = []
+            app.write(lines)
+        out = []
+        for row in re.split(r'\x1b\[\d+;1H', b''.join(got).decode()):
+            parts = re.split(r'\x1b\]8;([^\x1b]*)\x1b\\', row)
+            self.assertNotIn('\x1b[90', ''.join(parts[::2]))
+            out += [(to.split(';', 1)[1], ANSI.sub('', words).rstrip())
+                    for to, words in zip(parts[1::2], parts[2::2]) if to != ';']
+            self.assertEqual(parts[-2] if len(parts) > 1 else ';', ';', 'closed in its row')
+        return out
+
+    def test_the_terminal_gets_the_whole_address(self):
+        long = 'https://example.invalid/' + 'way/' * 30 + 'end'
+        for app, rows, w in self.both(self.message(
+                f'[the docs](https://example.invalid/a_b) or <{long}>, or http://x.invalid/c.')):
+            got = self.written(app)
+            self.assertEqual(got[0], ('https://example.invalid/a_b', 'the docs'))
+            parts = [words for to, words in got if to == long]
+            self.assertGreater(len(parts), 1)
+            self.assertEqual(''.join(parts), long)
+            self.assertIn('http://x.invalid/c', got[-1][0])
+            self.assertEqual(self.click(app, *self.spot(rows, 'way/')), long)
+            app.loading = app.screen[1:-4]  # shown again while another thread loads
+            for row in app.loading:
+                self.assertNotIn('\x1b]', row)
+                self.assertLessEqual(width(clip(row, 30)), 30)
+            cut = [clip(row, 5) + 'x' for row in app.loading if '\x1b[9010' in row]
+            self.assertTrue(cut)
+            self.assertTrue(all(t3_select.linking(row).endswith(
+                '\x1b]8;;\x1b\\x\x1b]8;;\x1b\\') for row in cut), 'nothing after it is one')
+
+    def test_no_other_link_than_a_web_address(self):
+        app = self.app()
+        self.show(app, self.message('[a](file:///etc/passwd) [b](nvim:///x:1) [c](/a/x.py) '
+                                    '[d](javascript:alert) [e](https://) [f](ssh://x)'))
+        self.assertEqual(self.written(app), [])
+        for given, want in (('https://a.b/\x1b]52;c;x\x07y', 'https://a.b/]52;c;xy'),
+                            ('https://a.b/ä?q=1&r=%20#x', 'https://a.b/%C3%A4?q=1&r=%20#x'),
+                            ('HTTP://a.b\n/c\x9b', 'HTTP://a.b/c'), ('xhttps://a.b', ''),
+                            ('', ''), (None, '')):
+            self.assertEqual(t3_select.web(given), want)
 
     def test_a_reply_shows_links_by_their_label_and_other_paths_whole(self):
         path = self.DIR + '/one.txt'
@@ -2619,6 +2927,202 @@ class Starting(Started):
         app.thread.runs['run']['status'] = 'running'
         self.slash(app, '/effort low')
         self.assertIn('from the next turn', app.notice)
+
+
+class Dialling(Started):
+    """shift-up, shift-down, alt-p"""
+    def app(self, *a):
+        app = super().app(*a)
+        app.with_models(lambda: None)
+        self.run_jobs(app)
+        self.told = []
+        app.client.set_model = lambda tid, selection: self.told.append(selection)
+        return app
+
+    def ups(self, app, *keys):
+        for key in keys:
+            app.key('key', key)
+
+    def set_to(self, app):
+        """What T3 was told, in order"""
+        self.run_jobs(app)
+        efforts, self.now = [t3_setup.effort(s) for s in self.told], self.told[-1:]
+        self.told.clear()
+        return efforts
+
+    def confirm(self, app):
+        app.thread.thread['modelSelection'], = self.now
+        app.changed()
+        app.mind_dial()
+
+    def test_the_first_press_waits_for_the_list(self):
+        app = self.app()
+        app.catalog = []
+        self.ups(app, 's-down', 's-down')
+        self.assertEqual(self.set_to(app), ['medium'])
+        self.confirm(app)
+        self.assertEqual(self.set_to(app), ['low'])
+
+    def test_one_step_a_press(self):
+        app = self.app()  # Opus 5.6 high
+        self.ups(app, 's-up')
+        self.assertIn('Effort xhigh', app.notice)
+        self.assertEqual(self.set_to(app), ['xhigh'])
+        self.confirm(app)
+        self.assertIn('Now Opus 5.6 xhigh', app.notice)
+        self.ups(app, 's-down')
+        self.assertEqual(self.set_to(app), ['high'])
+        self.assertFalse(app.sending or app.editor.text)
+
+    def test_presses_faster_than_t3_count_all_and_go_as_one(self):
+        app = self.app()
+        self.ups(app, 's-down', 's-down')
+        self.assertIn('Effort low', app.notice)
+        self.assertEqual(self.set_to(app), ['medium'])
+        self.confirm(app)
+        self.assertEqual(self.set_to(app), ['low'])
+        self.confirm(app)
+        self.assertIsNone(app.dialled)
+        # There and back before the first is known
+        self.ups(app, 's-up', 's-down')
+        self.assertEqual(self.set_to(app), ['medium'])
+        self.confirm(app)
+        self.assertEqual(self.set_to(app), ['low'])
+
+    def test_one_kept_for_after_the_turn_is_counted_from(self):
+        app = self.app()
+        with patch.object(app, 'try_later', lambda: None):
+            app.client.set_model = Mock(side_effect=t3_client.T3Error('it has an active turn'))
+            for key, want in ('s-down', 'medium'), ('s-down', 'low'), ('s-up', 'medium'):
+                self.ups(app, key)
+                self.run_jobs(app)
+                app.changed()
+                app.mind_dial()
+                self.assertIsNone(app.dialled)
+                self.assertEqual(t3_setup.effort(app.waiting('modelSelection')), want)
+
+    def test_a_message_right_after_goes_with_it(self):
+        app = self.app()
+        self.ups(app, 's-down', 's-up', 's-down', 's-down')
+        app.key('text', 'go on')
+        app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], ['go on'])
+        app.client.command = lambda kind, *a, **k: self.told.append(
+            {'options': [{'id': 'effort', 'value': kind}]})
+        self.assertEqual(self.set_to(app), ['medium', 'low', 'message.dispatch'])
+
+    def test_refused_during_a_turn_the_newest_is_what_waits(self):
+        for model, keys, want in (
+                ('claude-opus-5-6', ('s-down', 's-down'), 'low'),
+                ('claude-sonnet-5-6', ('s-down',), 'medium')):
+            app = self.app()
+            was = app.thread.thread['modelSelection']
+            app.client.set_model = Mock(side_effect=t3_client.T3Error('it has an active turn'))
+            if model != was['model']:
+                app.change('modelSelection', app.client.selection(
+                    'claudeAgent', model, effort='high'))
+            self.ups(app, *keys)
+            app.key('text', 'go')
+            app.key('key', 'enter')
+            self.run_jobs(app)
+            self.assertEqual(app.client.set_model.call_count, 2)
+            kept = app.waiting('modelSelection')
+            self.assertEqual((kept['model'], t3_setup.effort(kept)), (model, want))
+
+    def test_a_model_on_its_way_stays(self):
+        for at_once in (True, False):
+            app = self.app()
+            was = app.thread.thread['modelSelection']
+            other = next(m for m in app.catalog if m['model'] == 'claude-sonnet-5-6')
+            option, = [o for o in other['options'] if o['id'] == 'effort']
+            with patch.dict(option, {'values': ['low', 'high']}):
+                app.change('modelSelection', app.selected('model', other, was))
+                self.ups(app, 's-down')
+                self.assertIn('Effort low', app.notice, 'its steps, not those of the one before')
+                if at_once:
+                    app.key('text', 'go')
+                    app.key('key', 'enter')
+                else:
+                    app.jobs.get()
+                    app.thread.thread['modelSelection'] = app.changing['value']
+                    app.changed()
+                    app.mind_dial()
+                self.run_jobs(app)
+            self.assertEqual([(s['model'], t3_setup.effort(s)) for s in self.told],
+                             [('claude-sonnet-5-6', 'high')] * at_once +
+                             [('claude-sonnet-5-6', 'low')])
+
+    def test_one_that_waits_does_not_undo_it_later(self):
+        app = self.app()
+        app.later[app.thread.id] = dict(modelSelection=app.client.selection(
+            'claudeAgent', 'claude-sonnet-5-6', effort='max'))
+        app.change('interactionMode', 'plan')
+        self.ups(app, 's-down')
+        app.key('text', 'go')
+        app.key('key', 'enter')
+        self.assertFalse(app.later[app.thread.id])
+        self.run_jobs(app)
+        self.assertEqual([(s['model'], t3_setup.effort(s)) for s in self.told],
+                         [('claude-sonnet-5-6', 'xhigh')])
+
+    def test_it_ends_at_the_ends_and_names_what_is_beyond(self):
+        app = self.app()
+        model = next(m for m in app.catalog or app.client.models()
+                     if m['model'] == 'claude-opus-5-6')
+        option, = [o for o in model['options'] if o['id'] == 'effort']
+        with patch.dict(option, {'values': ['low', 'high', 'max', 'ultrathink']}):
+            app.catalog = [model]
+            self.ups(app, 's-up', 's-up')
+            self.assertIn('max is the highest · /effort has ultrathink', app.notice)
+            self.ups(app, 's-down', 's-down', 's-down')
+            self.assertIn('low is the lowest', app.notice)
+            self.assertEqual(app.dialled['value'], 'low')
+
+    def test_a_model_that_would_read_all_again_asks(self):
+        for model, asks in (('claude-opus-5-5', 0), ('claude-opus-5', 1), ('claude-opus-4-8', 1),
+                            ('claude-sonnet-5-5-20261001', 0), ('claude-sonnet-5-20261001', 1),
+                            ('claude-fable-5-1', 0), ('claude-fable-5', 1), ('gpt-6.2-sol', 0),
+                            ('claude-mythos-6', 0), (None, 0)):
+            self.assertEqual(t3_dial.steady(model), not asks, model)
+        app = self.app()
+        with patch.object(t3_dial, 'steady', lambda model: False):
+            self.ups(app, 's-up')
+        self.assertEqual((app.panel['kind'], app.dialled), ('effort', None))
+        self.assertIn('reads the whole talk again', app.notice)
+
+    def test_the_list_of_models_leaves_the_draft_alone(self):
+        for made in t3_input.Editor, t3_vim.Vim:
+            app = self.app()
+            app.editor = made('a draft')
+            self.ups(app, 'm-p')
+            self.assertEqual(app.panel['kind'], 'model')
+            self.ups(app, 'esc')
+            self.assertEqual((app.panel, app.editor.text), (None, 'a draft'))
+            self.assertEqual(app.editor.mode, 'INSERT' if made is t3_vim.Vim else '')
+
+    def test_in_the_panel_of_a_new_thread(self):
+        app = self.app()
+        before = app.thread.thread['modelSelection']
+        app.open_panel('new', 'first words')
+        self.run_jobs(app)
+        self.ups(app, 's-up')
+        self.assertEqual(t3_setup.effort(app.panel['values']['selection']), 'xhigh')
+        self.ups(app, 'm-p')
+        self.assertEqual(app.panel['field'], 'model')
+        self.ups(app, 'esc')
+        self.assertEqual((app.panel['field'], app.panel['text'].text), (None, 'first words'))
+        self.assertIsNone(app.dialled)
+        self.assertEqual(app.thread.thread['modelSelection'], before)
+
+    def test_not_in_what_is_only_read_nor_over_a_question(self):
+        app = self.app()
+        with patch.object(app, 'only_reads', lambda: True):
+            self.ups(app, 's-up', 'm-p')
+        self.assertEqual((app.panel, app.dialled), (None, None))
+        app = self.app('permission')
+        app.enter_focus()
+        self.ups(app, 's-up', 'm-p')
+        self.assertEqual((app.panel, app.dialled), (None, None))
 
 
 class Later(Started):
@@ -3887,10 +4391,53 @@ class Listing(Sample):
     def names(self, app, *keys):
         return [re.split(r'\s{2,}', row[3:])[0] for row in self.type(app, *keys)]
 
+    def test_what_claude_code_calls_it(self):
+        app = self.listing()
+        app.put_in = Mock()
+        done = {'/clear': lambda: app.panel['kind'] == 'new' and not app.panel['text'].text,
+                '/resume': lambda: app.picker, '/diff': lambda: app.changes.called,
+                '/status': lambda: app.identity is not None,
+                '/tasks': lambda: 'ctrl-o has each' in app.notice}
+        app.changes = Mock()
+        for word, there in done.items():
+            for known in False, True:  # whether T3's list has come
+                app.panel, app.picker, app.identity, app.notice = None, False, None, ''
+                app.changes.called = False
+                app.lists = app.lists if known else {}
+                app.editor.set(word)
+                app.submit()
+                self.assertTrue(there(), word)
+                self.assertEqual(app.editor.text, '')
+                self.answers(app)
+        app.put_in.assert_not_called()
+
+    def test_only_alone_and_not_one_of_the_project(self):
+        app = self.listing()
+        app.put_in = Mock()
+        for text in '/clear up the tests', '/diff\nof what?', 'and /clear', '/clearly', 'clear':
+            app.editor.set(text)
+            app.submit()
+            app.put_in.assert_called_once_with(text, False)
+            app.put_in.reset_mock()
+            self.assertIsNone(app.panel)
+        app.editor.set('')
+        self.assertEqual(self.names(app, '/cle'), ['/clear'])
+        theirs = dict(self.HERE, slashCommands=[dict(name='clear', description='Tidy up')],
+                      skills=[dict(name='diff', description='Compare', enabled=True)])
+        with patch.object(self, 'HERE', theirs):
+            app = self.listing()
+        app.put_in = Mock()
+        self.assertEqual(self.type(app, '/clear'), [' ❯ /clear  Tidy up'])
+        for text in '/clear', '/diff':
+            app.editor.set(text)
+            app.submit()
+            app.put_in.assert_called_once_with(text, False)
+            app.put_in.reset_mock()
+
     def test_commands_ours_and_theirs(self):
         app = self.listing()
         self.assertEqual(self.names(app, '/')[:3], ['/new', '/model', '/effort'])
-        for word, want in (('d', ['/detach', '/deploy', '/id', '/mode', '/model', '/rewind']), ('comp', ['/compact']),
+        for word, want in (('d', ['/detach', '/deploy', '/diff', '/id', '/mode', '/model', '/rewind']), ('comp', ['/compact']),
                            ('mod', ['/model', '/mode']), ('mode', ['/mode', '/model']),
                            ('hidden', []), ('off', []), ('usage', ['/usage']), ('home/jmu', [])):
             app.editor.set('')
@@ -4804,7 +5351,7 @@ class SecondThoughts(Sample):
         self.assertIn(SOURCE % 1, app.editor.shown(0, 4))
 
 
-class Rewinding(Pointer):
+class Said(Pointer):
     """A talk of three turns, the second with a message from another agent in it"""
     TEXTS = 'first', 'second', 'third'
 
@@ -4867,7 +5414,7 @@ class Rewinding(Pointer):
 
     def setUp(self):
         self.clock = 1000.0
-        for name in ('t3_rewind', 't3_ui'):
+        for name in ('t3_rewind', 't3_ui', 't3_outside'):
             fake = Mock(wraps=time, monotonic=lambda: self.clock)
             change = patch.object(sys.modules[name], 'time', fake)
             change.start()
@@ -4892,6 +5439,8 @@ class Rewinding(Pointer):
             result = error
         done(result)
 
+
+class Rewinding(Said):
     def test_two_esc_and_only_two(self):
         for gaps, opens in (((9, .2), True), ((9, .7), True), ((9,), False), ((9, 1), False),
                             ((9, .1, .1), False), ((9, .1, .1, .1), False),
@@ -5611,6 +6160,390 @@ class Rewinding(Pointer):
         self.assertTrue(app.thread.loaded)
         app.save()
         self.assertIn('own words', path.read_text())
+
+
+class Suggesting(Said):
+    """What T3 offers for the next message"""
+    def offered(self, run='run3', text='run the  tests\x1b[2J\n', **thread):
+        app = self.talk(**thread)
+        app.guess = dict(runId=run, text=text)
+        return app
+
+    def box(self, app):
+        rows = self.paint(app)
+        return next(row for row in rows if row.startswith('❯') and rows[rows.index(row) - 1][:1] == '─')
+
+    def test_grey_until_something_is_written(self):
+        app = self.offered()
+        self.assertEqual(self.box(app).strip(), '❯ run the tests')
+        self.assertIn('tab takes the suggestion', self.paint(app)[-1])
+        app.key('text', 'x')
+        self.assertEqual(self.box(app).strip(), '❯ x')
+        app.key('key', 'backspace')
+        self.assertEqual(self.box(app).strip(), '❯ run the tests')
+
+    def test_enter_never_sends_it(self):
+        app = self.offered()
+        for key in ('enter', 'c-enter', 'enter'):
+            app.key('key', key)
+        self.assertEqual((app.sending, app.editor.text), ([], ''))
+
+    def test_tab_or_right_takes_it_and_enter_then_sends(self):
+        for key in ('tab', 'right'):
+            for made in (t3_input.Editor, t3_vim.Vim):
+                for mode in ('INSERT', 'NORMAL')[:1 + (made is t3_vim.Vim)]:
+                    app = self.offered()
+                    app.editor = made()
+                    if made is t3_vim.Vim:
+                        app.editor.mode = mode
+                    for _ in range(4):  # held down
+                        app.key('key', key)
+                        self.clock += .03
+                    self.assertEqual((app.editor.text, app.sending), ('run the tests', []), (key, mode))
+                    app.key('key', 'enter')
+                    self.assertEqual([m['text'] for m in app.sending], ['run the tests'])
+                    self.assertEqual(app.suggested(), '')
+
+    def test_taken_it_is_a_draft(self):
+        app = self.offered()
+        app.key('key', 'tab')
+        app.key('text', ' again')
+        self.assertEqual(app.record()['draft'], 'run the tests again')
+        app.key('key', 'c-_')
+        app.key('key', 'c-_')
+        self.assertEqual((app.editor.text, app.suggested()), ('', 'run the tests'))
+
+    def test_only_for_what_was_said_last(self):
+        def put(name, value):
+            return lambda app: setattr(app, name, value)
+        for n, change in enumerate((
+                       lambda app: self.turn(app, 'fourth', 'running'),
+                       lambda app: self.turn(app, 'fourth', 'queued'),
+                       lambda app: self.turn(app, 'fourth'),
+                       lambda app: app.thread.runs['run3'].update(status='rolled_back'),
+                       lambda app: app.thread.runs['run3'].update(status='interrupted'),
+                       lambda app: app.thread.thread.update(archivedAt='x'),
+                       lambda app: app.shell.threads[app.thread.id].update(
+                           lineage=dict(relationshipToParent='subagent')),
+                       lambda app: app.thread.runs.clear(),
+                       put('given', {'x'}), put('going', 'Going back…'), put('guess', None),
+                       put('guess', dict(kind='ended', error='unknown')),
+                       put('sending', [dict(state='sending', cid='x', mid='x', text='x')]))):
+            app = self.offered()
+            change(app)
+            app.thread.timeline = None
+            self.assertEqual(app.suggested(), '', n)
+            app.key('key', 'tab')
+            self.assertEqual(app.editor.text, '')
+        # One taken back out of the queue
+        app = self.offered()
+        self.turn(app, 'fourth', 'cancelled')
+        self.assertEqual(app.suggested(), 'run the tests')
+
+    def test_a_question_that_outlived_its_turn_comes_first(self):
+        app = self.app(demo_id('permission'))
+        for run in app.thread.runs.values():
+            run['status'] = 'completed'
+        last = max(app.thread.runs.values(), key=lambda r: r['ordinal'])
+        app.guess = dict(runId=last['id'], text='run the tests')
+        self.assertEqual(app.suggested(), '')
+        app.key('key', 'tab')
+        self.assertTrue(app.focus)
+        self.assertEqual(app.editor.text, '')
+        app.thread.runtimeRequests.clear()
+        self.assertEqual(app.suggested(), 'run the tests')
+
+    def test_of_the_thread_that_is_open(self):
+        app = self.app()
+        app.on_t3('guess ' + app.thread.id, dict(runId='x', text='mine'))
+        self.assertEqual(app.guess['text'], 'mine')
+        app.on_t3('guess another', dict(runId='x', text='of another'))
+        self.assertEqual(app.guess['text'], 'mine')
+        asked = []
+        app.client.subscribe = lambda *a: asked.append(a)
+        app.client.unsubscribe = lambda name: asked.append(name)
+        was = app.thread.id
+        app.open(demo_id('permission'))
+        self.assertIsNone(app.guess)
+        self.assertIn('guess ' + was, asked)
+        self.assertIn(('guess ' + app.thread.id, 'orchestration.subscribePromptSuggestion',
+                       {'threadId': app.thread.id}), asked)
+
+    def test_a_long_one_is_cut_only_on_the_screen(self):
+        app = self.offered(text='word ' * 60)
+        self.assertLessEqual(max(map(width, self.paint(app, w=60))), 60)
+        app.key('key', 'tab')
+        self.assertEqual(len(app.editor.text.split()), 60)
+
+
+class InOwnEditor(Said):
+    """ctrl-x ctrl-e, with scripts for an editor: $1 is the file"""
+    def app(self, *a, **k):
+        app = super().app(*a, **k)
+        app.client.link_up = threading.Event()
+        app.client.link_up.set()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        master, self.tty = os.openpty()
+        for fd in (master, self.tty):
+            self.addCleanup(os.close, fd)
+        for change in (patch.object(t3_outside.sys, 'stdout', Mock(fileno=lambda: self.tty)),
+                       patch.object(t3_outside, 'PATIENCE', .2)):
+            change.start()
+            self.addCleanup(change.stop)
+        app.terminal = t3_outside.termios.tcgetattr(self.tty)
+        app.paint = lambda: None
+        self.opens_with(app, 'true')
+        return app
+
+    def opens_with(self, app, script):
+        path = self.folder/'edits'
+        path.write_text(script)
+        app.edits_with = ['sh', str(path)], dict(os.environ)
+
+    def ask(self, app):
+        app.key('key', 'c-x')
+        app.key('key', 'c-e')
+        app.mind_outside(self.tty)
+
+    def edited(self, app, script):
+        self.opens_with(app, script)
+        self.ask(app)
+        app.outside['child'].wait(10)
+        app.mind_outside(self.tty)
+        self.assertIsNone(app.outside)
+
+    def test_what_comes_back(self):
+        one, two = chr(t3_images.FIRST), chr(t3_images.FIRST + 1)
+        for had, script, text in (
+                ('a\nb', 'true', 'a\nb'), ('a\n', 'true', 'a\n'), ('', 'true', ''),
+                ('a', 'printf "b" > $1', 'b'), ('a', 'printf "b\\r\\nc\\n\\n" > $1', 'b\nc\n'),
+                ('', 'printf "new\\033[2J\\001\\n" > $1', 'new[2J'),
+                (f'{one} and {two}', 'true', f'{one} and {two}'),
+                (f'{one} and {two}', 'printf "[Image 2] [Image 3] [Image 0]" > $1',
+                 f'{two} [Image 3] [Image 0]'),
+                ('no [Image 1]', 'true', 'no [Image 1]'),
+                ('a', 'printf "\\364\\210\\200\\200 \\377" > $1', '\ufffd \ufffd'),
+                ('a', 'exit 3', 'a'), ('a', 'rm $1', 'a'),
+                ('a', 'printf "half" > $1; kill -9 $$', 'a')):
+            with self.subTest(had=had, script=script):
+                app = self.app()
+                app.key('paste', had) if had else None
+                app.editor.set(had)
+                self.edited(app, script)
+                self.assertEqual((app.editor.text, app.editor.at), (text, len(text)))
+                self.assertFalse(app.sending)
+                if text != had:
+                    app.editor.undo()
+                    self.assertEqual(app.editor.text, had)
+                else:
+                    self.assertFalse(app.editor.steps, 'nothing to undo')
+        self.assertEqual(app.editor.killed, 'half')
+        self.assertIn('ended with -9 · ctrl-y has', app.notice)
+        self.assertEqual(app.cleared[-1][1], 'half')
+        self.assertEqual(list((app.cache_folder()/'edits').iterdir()), [])
+
+    def test_an_emptied_box_can_be_had_again(self):
+        app = self.app()
+        app.key('text', 'all of it')
+        self.edited(app, ': > $1')
+        self.assertEqual((app.editor.text, app.cleared[-1][1]), ('', 'all of it'))
+        app.key('key', 'c-y')
+        self.assertEqual(app.editor.text, 'all of it')
+
+    KILLED = 'printf saved > $1; trap \'%s; exit 1\' TERM; : > ready; sleep 30 & wait'
+
+    def ended(self, app, script):
+        """The window ends while a script edits"""
+        ready = self.folder/'ready'
+        ready.unlink(missing_ok=True)
+        self.opens_with(app, script.replace(': > ready', f': > {ready}'))
+        self.ask(app)
+        self.assertTrue(t3_client.wait_until(ready.exists, 10))
+        app.end_outside()
+
+    def test_what_was_not_saved_is_kept_when_the_window_ends(self):
+        nano, vim = 'printf rescued > $1.save', 'printf x > ${1%/*}/.message.md.swp'
+        for panel in (False, True):
+            for left, words in ('true', 'saved'), (nano, 'rescued'), (vim, 'saved\n[sh left '):
+                with self.subTest(panel=panel, left=left):
+                    app = self.app()
+                    if panel:
+                        app.open_panel('new', 'first')
+                    else:
+                        app.key('text', 'first')
+                    self.ended(app, self.KILLED % left)
+                    if panel:
+                        app.save_words()
+                        self.assertIn('first\n' + words, app.words.load()['text'])
+                    else:
+                        record = app.record()
+                        self.assertEqual(record['draft'], 'first')
+                        self.assertTrue(record['cleared'][-1][1].startswith(words), record)
+                    folders = list((app.cache_folder()/'edits').iterdir())
+                    self.assertEqual([[p.name for p in f.iterdir() if p.name[0] == '.']
+                                      for f in folders], [['.message.md.swp']] * (left == vim))
+                    if left == vim:
+                        self.assertIn(f'left unsaved text in {folders[0]}]', app.record()[
+                            'cleared'][-1][1] if not panel else app.words.load()['text'])
+                        os.utime(folders[0], (1, 1))
+                        app.outside = app.edit_asked = None
+                        self.assertEqual(app.edits_folder().parent, folders[0].parent)
+                        self.assertFalse(folders[0].exists(), 'a week later')
+
+    def test_an_editor_told_by_the_terminal_is_not_told_again_at_once(self):
+        app = self.app()
+        app.key('text', 'first')
+        ready = self.folder/'ready'
+        # As vim: some time to write it, and all is gone with a second signal in it
+        self.opens_with(app, f"""trap 'rm -f $1.save; exit 1' TERM
+            trap 'printf rescued > $1.save' HUP
+            : > {ready}; sleep 30 & wait $!; kill $!; sleep .2 & wait $!; exit 1""")
+        self.ask(app)
+        self.assertTrue(t3_client.wait_until(ready.exists, 10))
+        saved = []
+        app.outside['child'].send_signal(signal.SIGHUP)
+        with patch.object(t3_outside, 'PATIENCE', 2), \
+                patch.object(app, 'save', lambda: saved.append(app.outside['child'].poll())):
+            app.end_outside()
+        self.assertEqual(app.cleared[-1][1], 'rescued')
+        self.assertEqual(saved, [None], 'what there is, before any waiting')
+
+    def test_an_esc_behind_it_is_not_for_the_window(self):
+        app = self.app()
+        app.key('text', 'x')
+        self.opens_with(app, 'true')
+        for kind, value in app.keys.feed(b'\x18\x05\x1b'):
+            app.key(kind, value)
+        app.mind_outside(self.tty)
+        self.assertTrue(app.outside)
+        self.assertEqual(app.keys.flush(), [])
+        app.end_outside()
+        # Half a paste is words: the editor opens once the rest is there
+        for kind, value in app.keys.feed(b'\x18\x05\x1b[200~more'):
+            app.key(kind, value)
+        app.mind_outside(self.tty)
+        self.assertIsNone(app.outside)
+        for kind, value in app.keys.feed(b' of it\x1b[201~'):
+            app.key(kind, value)
+        app.mind_outside(self.tty)
+        self.assertEqual(app.outside['had'], 'xmore of it')
+        app.end_outside()
+
+    def test_only_for_the_box_it_was_asked_for(self):
+        app = self.app()
+        app.key('text', 'here')
+        found, app.edits_with = app.edits_with, None
+        app.apart = lambda run, done: None
+        self.ask(app)
+        self.assertIsNone(app.outside)
+        app.open(demo_id('codex'))
+        self.process(app)
+        app.found_editor(found)
+        app.mind_outside(self.tty)
+        self.assertIsNone(app.outside)
+        self.assertTrue(app.edit_asked is None)
+
+    def test_vim_stays_in_its_mode(self):
+        for mode, at in ('INSERT', 7), ('NORMAL', 6):
+            app = self.app()
+            app.editor = t3_vim.Vim('first')
+            if mode == 'NORMAL':
+                app.key('key', 'esc')
+            self.edited(app, 'printf "changed" > $1')
+            self.assertEqual((app.editor.text, app.editor.mode, app.editor.at),
+                             ('changed', mode, at))
+            if mode == 'NORMAL':
+                app.key('text', 'u')
+                self.assertEqual(app.editor.text, 'first')
+
+    def test_the_list_stays_as_it_was_and_ctrl_e_alone_is_the_end_of_the_line(self):
+        app = self.app()
+        app.key('text', 'words')
+        shown = app.sidebar
+        self.ask(app)
+        self.assertTrue(app.outside)
+        self.assertEqual(app.sidebar, shown)
+        app.end_outside()
+        app.key('key', 'home')
+        app.key('key', 'c-x')
+        self.clock += 1.5
+        app.key('key', 'c-e')
+        app.mind_outside(self.tty)
+        self.assertEqual((app.outside, app.editor.at, app.sidebar), (None, 5, not shown))
+
+    def test_not_while_a_thread_is_made_nor_in_what_is_only_read(self):
+        app = self.app()
+        app.starting = {'launch': {}}
+        self.ask(app)
+        self.assertIsNone(app.outside)
+        self.assertIn('only being made', app.notice)
+        app.starting = None
+        with patch.object(app, 'only_reads', lambda: True):
+            self.ask(app)
+        self.assertIsNone(app.outside)
+
+    def test_it_waits_for_an_image_still_being_read(self):
+        app, mark = self.app(), chr(t3_images.FIRST)
+        app.image_reads[mark] = threading.Event()
+        app.key('paste', 'see ')
+        app.editor.insert(mark)
+        self.ask(app)
+        self.assertIsNone(app.outside)
+        self.assertFalse(app.safe())
+        app.image_read(mark, 'shot.png', '')
+        self.edited(app, 'true')
+        self.assertEqual(app.editor.text, 'see shot.png')
+
+    def test_what_comes_to_the_box_meanwhile_is_kept(self):
+        app = self.app()
+        app.key('text', 'mine')
+        self.opens_with(app, 'printf "mine, more" > $1')
+        self.ask(app)
+        self.assertFalse(app.safe() or app.may_attend())
+        app.put_back('was not sent')
+        app.outside['child'].wait(10)
+        self.assertEqual(app.record()['cleared'][-1][1], 'mine, more')
+        self.assertEqual(app.record()['draft'], 'was not sent\n\nmine')
+        app.mind_outside(self.tty)
+        self.assertEqual(app.editor.text, 'mine, more')
+        self.assertEqual(app.cleared[-1][1], 'was not sent\n\nmine')
+        self.assertIn('up brings it back', app.notice)
+
+    def test_the_enter_that_closed_it_sends_nothing(self):
+        for panel in (False, True):
+            app = self.app()
+            if panel:
+                app.open_panel('new', '')
+            app.key('text', 'mine')
+            self.edited(app, 'printf "mine, more" > $1')
+            app.key('key', 'enter')
+            self.assertFalse(app.sending or app.starting)
+            self.assertEqual(app.front_box().text, 'mine, more')
+            self.assertIn('only just come here', app.notice)
+
+    def test_which_editor(self):
+        seen = 'Welcome\ncc-t3-ui:VISUAL=\ncc-t3-ui:EDITOR=sh -e\n%\ncc-t3-ui:PATH=/bin:/usr/bin\n'
+        for env, said, want in (
+                (dict(VISUAL='sh -x', EDITOR='no'), '', ['sh', '-x']),
+                (dict(EDITOR='sh'), '', ['sh']), ({}, seen, ['sh', '-e']),
+                (dict(EDITOR='sh'), subprocess.TimeoutExpired('sh', 5, seen.encode()), ['sh', '-e']),
+                (dict(VISUAL='/no/such -w'), '', '/no/such is not there'),
+                (dict(VISUAL='sh "'), '', 'cannot be read')):
+            with self.subTest(env=env, said=said):
+                late = isinstance(said, Exception)
+                if late:
+                    env = dict(PATH='/nowhere')
+                run = Mock(side_effect=said) if late else \
+                    Mock(return_value=Mock(stdout=said.encode()))
+                with patch.dict(os.environ, {'PATH': os.environ['PATH'], **env}, clear=True), \
+                        patch.object(t3_outside.subprocess, 'run', run):
+                    if isinstance(want, str):
+                        with self.assertRaisesRegex(t3_client.T3Error, want):
+                            t3_outside.own_editor()
+                    else:
+                        self.assertEqual(t3_outside.own_editor()[0], want)
 
 
 class Approving(Pointer):
@@ -6778,6 +7711,8 @@ class Under(Pointer):
             runId='run', childThreadId=tid, startedAt=stamp(75),
             status='running' if state == 'working' else 'completed',
             origin='provider_native' if native else 'app_owned', **item or {})]
+        if data[up]['runs']:
+            data[up]['providerSessions'] = [dict(id='s', status='ready')]
         app.client.shell_row(tid)
         app.client.publish(up)
         app.client.shell_row(up)
@@ -6876,6 +7811,188 @@ class Under(Pointer):
         rows = [r.rstrip() for r in self.plain(app)]
         self.assertIn('◌ In the background: Build it', rows)
         self.assertIn('◌ mill', rows)
+        # As one ends, T3 has it as a task that names no thread
+        self.kid(app, 'fence', native=True, item=dict(nativeItemRef=dict(nativeId='a1')))
+        app.thread.provider()['pendingBackgroundTasks'] = [
+            dict(kind='background_task', taskId='a1', description='fence')]
+        self.assertEqual(app.background_rows(60), [])
+
+    def test_a_native_one_goes_on_after_the_turn(self):
+        said = 'Something of it still runs in the background'
+        for native, state, run, want in (
+                (True, 'working', 'completed', True), (True, 'done', 'completed', False),
+                # T3 wakes nobody for a turn that is gone, nor does ours wait for it
+                (True, 'working', 'rolled_back', False),
+                (False, 'working', 'completed', False)):
+            app = self.app()
+            app.demo = False
+            self.kid(app, 'mill', native=native, state=state)
+            t = app.thread
+            t.runs['run']['status'] = run
+            t.runs['later'] = dict(t.runs['run'], id='later', ordinal=99, status='completed',
+                                   userMessageId='m')
+            told = native, state, run
+            self.assertEqual(t.state(), 'parked' if want else 'idle', told)
+            self.assertEqual(t3_rewind.busy(t), said * want, told)
+            self.assertEqual(t3_handover.settled(t), not want, told)
+            self.assertEqual(t3_spawn.outcome(t, 'm') is None, want, told)
+
+    def test_one_that_nobody_listens_to_any_more(self):
+        app = self.app()
+        app.demo = False
+        mill = self.kid(app, 'mill', native=True)
+        self.kid(app, 'wheel', native=True, up=mill)
+        t = app.thread
+        t.runs['run']['status'] = 'completed'
+
+        def told(what, **payload):
+            t.apply(dict(kind='event', sequence=t.sequence + 1, event=dict(
+                type=f'provider-session.{what}', payload=payload)))
+            return t.state()
+
+        self.assertEqual(t.state(), 'parked')
+        self.assertEqual(told('detached', providerSessionId='of another'), 'parked')
+        self.assertEqual(told('detached', providerSessionId='s', reason='Archived'), 'idle')
+        self.assertEqual(told('attached', id='s', status='ready'), 'parked')
+        self.assertEqual(told('updated', id='s', status='ready'), 'parked')
+        # A subagent's own thread has none to lose
+        t = Thread(mill)
+        t.apply(dict(kind='snapshot', snapshotSequence=1, projection=app.client.data[mill]))
+        self.assertTrue(t.in_background())
+
+    def woken(self, status='completed'):
+        """A turn that started a subagent, and the one that its end woke"""
+        app = self.app()
+        app.demo = False
+        self.kid(app, 'mill', native=True, state='working')
+        t = app.thread
+        kid = next(i for i in t.turnItems.values() if i['type'] == 'subagent' and
+                   i.get('origin') == 'provider_native')
+        say = next(i for i in t.turnItems.values() if i['type'] == 'assistant_message')
+
+        def turn(name, ordinal, status, text, source):
+            t.runs[name] = dict(t.runs['run'], id=name, ordinal=ordinal, status=status,
+                                userMessageId=name)
+            t.messages[name] = dict(id=name, creationSource=source, text='')
+            t.turnItems[name] = dict(say, id=name, runId=name, ordinal=ordinal * 10**6, text=text)
+
+        turn('m', 98, 'completed', 'I have started it.', 'web')
+        return t, kid, lambda: turn('w', 99, status, 'All 12 pass.', 'provider')
+
+    def test_the_starter_hears_the_result(self):
+        for status, want in (('completed', 'finished: All 12 pass.'), ('running', None),
+                             ('failed', 'stopped on an error: All 12 pass.'),
+                             ('rolled_back', 'finished: I have started it.')):
+            t, kid, wake = self.woken(status)
+            self.assertIsNone(t3_spawn.outcome(t, 'm'))
+            kid['status'] = 'completed'
+            wake()
+            self.assertEqual(t3_spawn.outcome(t, 'm'), want, status)
+
+    def test_the_moment_before_the_turn_it_wakes(self):
+        t, kid, wake = self.woken()
+        now, seen, told = [100.0], {}, []
+        t3 = Mock(shell=Mock(threads={}), thread=lambda tid: t)
+        path = Path(tempfile.mkdtemp())/'note.json'
+        self.addCleanup(path.parent.rmdir)
+        note = dict(message='m', thread=t.id, name='n', parent={}, at=0)
+        with patch.object(t3_spawn.time, 'monotonic', lambda: now[0]), \
+                patch.object(t3_spawn, 'tell', lambda t3, note, text: told.append(text) or True):
+            def look(row):
+                t3.shell.threads[t.id] = row
+                t3_spawn.step(t3, path, note, seen, {})
+            look(1)
+            kid['status'] = 'completed'
+            look(2)
+            now[0] += 1
+            wake()
+            look(3)
+            self.assertEqual(told, [])
+            now[0] += t3_spawn.WAKES_IN
+            look(3)  # with no news
+            self.assertEqual(told, ['finished: All 12 pass.'])
+
+    def test_a_handover_waits_for_the_turn_it_wakes(self):
+        t, kid, wake = self.woken()
+        entry, now, undone = dict(state='pending', thread=t.id), [100.0], []
+
+        def wait(seconds):
+            now[0] += 1
+            self.assertLess(now[0], 200, 'never given up')
+            if kid['status'] != 'completed':
+                kid['status'] = 'completed'
+            elif 'w' not in t.runs:
+                wake()
+                t.runs['w']['status'] = 'running'
+            elif now[0] > 110:
+                t.runs['w']['status'] = 'completed'
+
+        t3 = Mock(thread=lambda tid: t, news=Mock(wait=wait))
+        with patch.object(t3_handover, 'only', lambda *a, **k: contextlib.nullcontext()), \
+                patch.object(t3_handover, 'entry_of', lambda token: entry), \
+                patch.object(t3_handover, 'asking', lambda: contextlib.nullcontext(t3)), \
+                patch.object(t3_handover.time, 'monotonic', lambda: now[0]), \
+                patch.object(t3_handover, 'undo', lambda *a: undone.append(now[0]) or True):
+            t3_handover.watch('token')
+        self.assertEqual(len(undone), 1)
+        self.assertGreater(undone[0], 110)
+
+    def test_what_woke_the_agent(self):
+        app, note = self.app(), dict(type='notification', summary='Subagent "mill" finished')
+        for outcome, mark in (('completed', '●'), ('failed', '✗'), ('cancelled', '■'),
+                              ('updated', '●'), (None, '●')):
+            rows = draw(dict(note, outcome=outcome), 60, False)
+            self.assertEqual([ANSI.sub('', r) for r in rows], [mark + ' Subagent "mill" finished'])
+        cut = dict(note, summary='T3 Code restarted', detail='- subagent: mill\n- subagent: barn')
+        self.assertEqual([ANSI.sub('', r) for r in draw(cut, 60, False)], ['● T3 Code restarted'])
+        self.assertEqual([ANSI.sub('', r) for r in draw(cut, 60, True)], [
+            '● T3 Code restarted', '  │ - subagent: mill', '  │ - subagent: barn'])
+        self.assertIn('Something in', ANSI.sub('', draw(dict(type='notification'), 60, False)[0]))
+        for w in range(8, 60):
+            for row in draw(dict(note, summary='x' * 90), w, False):
+                self.assertLessEqual(width(row), w)
+        # And before the turn it starts
+        t = app.thread
+        t.messages['q'] = dict(id='q', text='Background task completed.', createdBy='agent',
+                               creationSource='provider', notification=note)
+        t.runs['q'] = dict(id='q', ordinal=999, status='queued', userMessageId='q')
+        for expanded in (False, True):
+            app.expanded = expanded
+            shown = '\n'.join(self.plain(app))
+            self.assertIn('● Subagent "mill" finished', shown)
+            self.assertNotIn('Background task completed', shown)
+        self.assertEqual([ANSI.sub('', r) for r in app.waiting_rows(60)],
+                         ['● Subagent "mill" finished · queued'])
+
+    def test_a_message_to_one_names_it(self):
+        app = self.app()
+        app.size = (35, 120)
+        tid = self.kid(app, 'mill', native=True, state='done',
+                       item=dict(nativeItemRef=dict(nativeId='a1')))
+        for to, want in (('a1', '→ mill'), ('b2', '→ @b2')):
+            app.thread.turnItems['say'] = dict(
+                id='say', ordinal=999, runId='run', type='dynamic_tool', toolName='SendMessage',
+                status='completed', input=dict(to=to, message='go on'))
+            app.thread.timeline, app.cache = None, {}
+            rows = [r.rstrip() for r in self.plain(app)]
+            self.assertIn(want, rows)
+        app.thread.turnItems['say']['input']['to'] = 'a1'
+        app.cache = {}
+        self.paint(app)
+        rows = [r.rstrip() for r in self.plain(app)]
+        self.click(app, 4, rows.index('→ mill'))
+        self.assertEqual(self.went(app), tid)
+
+    def test_who_of_them_asks_is_in_the_question(self):
+        app = self.app('permission')
+        item = next(i for i in app.thread.turnItems.values() if i['type'] == 'approval_request')
+        for name, want in ((None, ''), ('mill', ' · mill asks'), ('a\x1b[2J\nmill', ' · a mill asks')):
+            item['appName'], want = name, 'Permission · Command' + want
+            self.assertIn(want, [r.strip() for r in self.plain(app)])
+        item['appName'] = 'A long name of one ' * 9
+        for w in range(20, 100, 7):
+            row = next(r for r in self.plain(app, 35, w) if 'Permission' in r)
+            self.assertLessEqual(width(row), w)
 
     def test_a_click_opens_it_and_selecting_does_not(self):
         app = self.app()
@@ -6961,7 +8078,7 @@ class Under(Pointer):
         app = self.app()
         self.kid(app, 'mill', native=True)
         app.key('key', 'c-p')
-        self.assertRegex('\n'.join(self.plain(app)), r'● Gear search .* idle')
+        self.assertRegex('\n'.join(self.plain(app)), r'◌ Gear search .* parked')
         self.kid(app, 'fence', asks='command', up='thread:sub:mill')
         shown = '\n'.join(self.plain(app))
         self.assertRegex(shown, r'\? Gear search .* asking')
@@ -7040,7 +8157,7 @@ class Under(Pointer):
                 app.jobs.get()
             app.client.command = Mock()
             app.key('text', '@gear do more')
-            for key in ('enter', 'c-enter', 'esc', 's-tab', *['tab'] * (not native)):
+            for key in ('enter', 'c-enter', 's-tab', *['tab'] * (not native)):
                 app.key('key', key)
                 self.assertIn('Only to read: @gear-search gives it its work',
                               self.plain(app)[-1], key)
@@ -7056,6 +8173,72 @@ class Under(Pointer):
             app.key('key', 'enter')
             self.assertIsNotNone(app.identity)
             app.key('key', 'esc')
+
+    def test_one_of_codex_is_not_offered_to_be_stopped(self):
+        for native in (True, False):
+            app = self.app()
+            tid = self.kid(app, 'mill', native=native)
+            app.client.data[tid]['providerThreads'] = [
+                dict(id='p', driver='codex', nativeThreadRef=dict(nativeId=SID))]
+            app.client.data[tid]['thread']['activeProviderThreadId'] = 'p'
+            app.open(tid)
+            self.process(app)
+            app.apart = Mock()
+            self.assertEqual('esc twice' in app.footer(120), not native)
+            for _ in range(2):
+                app.key('key', 'esc')
+                self.assertEqual("T3 cannot stop one of Codex's own · esc in @gear-search stops it "
+                                 'with its turn' in app.footer(120), native)
+                later(app)
+            self.assertEqual(app.apart.called, not native)
+
+    def test_esc_twice_stops_that_one_alone(self):
+        for native in (True, False):
+            app = self.app()
+            tid = self.kid(app, 'mill', native=native)
+            app.open(tid)
+            self.process(app)
+            jobs = []
+            app.apart = lambda run, done: jobs.append((run, done))
+            # A long parent has no row of it any more
+            app.client.projection = lambda of: dict(projection=dict(
+                turnItems=[dict(childThreadId=tid, subagentId='node', runId='run',
+                                status='cancelled')] if native else [],
+                runs=[dict(id='run', status='interrupted')] if of == tid else []))
+            app.client.command = Mock()
+            self.assertIn('esc twice stops it', app.footer(120))
+            app.key('key', 'esc')
+            self.assertIn('esc again stops this subagent · @gear-search goes on', app.footer(120))
+            app.key('key', 'esc')
+            app.touched -= 1
+            app.key('key', 'esc')
+            self.assertEqual(jobs, [], 'a key held down is no second press')
+            later(app)
+            app.key('key', 'esc')
+            later(app)
+            app.key('key', 'esc')
+            (run, done), = jobs
+            done(run())
+            self.assertEqual(app.client.command.call_args.args,
+                             ('subagent.stop' if native else 'run.interrupt',))
+            self.assertEqual(app.client.command.call_args.kwargs, dict(
+                threadId=demo_id('claude'), runId='run', subagentId='node') if native else dict(
+                threadId=tid, runId='run', reason='Stopped by the user in the terminal'))
+            self.assertIn('Stopped · @gear-search is told', app.footer(120))
+            done(False)
+            self.assertIn('it still works', app.footer(120))
+            done(t3_client.T3Error('no'))
+            self.assertIn('Not stopped: no', app.footer(120))
+
+    def test_esc_in_one_that_is_done_stops_nothing(self):
+        app = self.app()
+        app.open(self.kid(app, 'mill', state='done'))
+        self.process(app)
+        for _ in range(3):
+            later(app)
+            app.key('key', 'esc')
+            self.assertIn('Only to read', app.footer(120))
+        self.assertNotIn('esc twice', app.footnote(120).replace(app.notice, ''))
 
     def test_what_waits_in_its_queue_is_not_taken_back(self):
         app = self.app()
@@ -7082,10 +8265,12 @@ class Under(Pointer):
         app.client.subscribe.assert_not_called()
         app.open(kids[4])
         app.key('key', 'c-g')
-        self.assertEqual([c.args[2]['threadId'] for c in app.client.subscribe.call_args_list],
-                         [kids[4], demo_id('claude')])
+        # No next message is suggested where none can be sent
+        self.assertEqual([c.args[0] for c in app.client.subscribe.call_args_list],
+                         ['thread ' + kids[4], *(x + demo_id('claude') for x in ('thread ', 'guess '))])
         self.assertEqual([c.args[0] for c in app.client.unsubscribe.call_args_list],
-                         ['thread ' + demo_id('claude'), 'thread ' + kids[4]])
+                         [x + tid for tid in (demo_id('claude'), kids[4])
+                          for x in ('thread ', 'guess ')])
 
     def test_an_open_one_says_who_else_waits_for_an_answer(self):
         app = self.app()
@@ -7114,13 +8299,19 @@ class Under(Pointer):
             up.set()
             pane = t3_link.Pane(Mock(base='', link_up=up), app.shell, pane='')
             pane.writer = True
+            mill = self.kid(app, 'mill', native=True)
             pane.show(app.thread)
             had = dict(pane.wanted)
             self.assertIsNone(app.its_top())
-            app.open(self.kid(app, 'mill', native=True))
+            app.open(mill)
             self.process(app)
             top = app.its_top()
             self.assertEqual(top['id'], demo_id('claude'))
+            # What T3 has of a native one is the same state from either side
+            jobs = [dict(taskId='a1', kind='subagent', childThreadId=app.thread.id)]
+            pane.show(app.thread, dict(top, pendingBackgroundTasks=jobs))
+            self.assertEqual(pane.wanted, had)
+            self.assertEqual(had['state'], 'shell')
             for more, state in (({}, 'idle'), (dict(activityRunStatus='running'), 'busy'),
                                 (dict(activityRunStatus=None, pendingBackgroundTasks=[
                                     dict(taskId='x')]), 'shell'),
@@ -8198,6 +9389,221 @@ class UsagePanel(Pointer):
         self.assertEqual([True], [r.get('ours') for r in found])
 
 
+class OtherMachine(Sample):
+    """Its threads in ctrl-p, cc-far played by a function"""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.file = Path(home.name)/'.config/wezterm/t3-far'
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text('pc box\n')
+        self.now, self.jobs, self.calls = 1000.0, [], []
+        self.rows = [self.row('thread:p:aa-1a2b3c', 'orchard-one', 'busy', 60),
+                     self.row('mcp:bb-4d5e6f', 'gear-mill', 'asking', 7200)]
+        for p in (patch.object(t3_far.Path, 'home', lambda: Path(home.name)),
+                  patch.object(t3_far, 'ask', self.ask),
+                  patch.object(t3_far.time, 'monotonic', lambda: self.now),
+                  patch.dict(os.environ, WEZTERM_PANE='7')):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def row(self, tid, name, state, old):
+        return '\t'.join((tid, 'sid', name, state, 'work', '/x/shop', str(int(time.time()) - old)))
+
+    def ask(self, command, *args):
+        self.calls.append((command, *args))
+        if isinstance(self.rows, Exception):
+            raise self.rows
+        return {'list': 'motd\n' + '\n'.join(self.rows), 'open': 'x\n101\n'}.get(args[0], '')
+
+    def app(self):
+        app = super().app()
+        app.demo = False
+        app.apart = lambda run, done: self.jobs.append((run, done))
+        return app
+
+    def work(self, app, later=0):
+        self.now += later
+        app.mind_far(self.now)
+        while self.jobs:
+            run, done = self.jobs.pop(0)
+            try:
+                result = run()
+            except Exception as error:
+                result = error
+            done(result)
+
+    def far(self, app, words=''):
+        app.key('key', 'c-p')
+        self.work(app)
+        app.key('text', words)
+        return [t['title'] for t in app.picks() if t and t.get('far')]
+
+    def lists(self):
+        return sum(c[1] == 'list' for c in self.calls)
+
+    def test_below_this_ones_and_marked(self):
+        app = self.app()
+        app.key('key', 'c-p')
+        app.mind_far(self.now)
+        self.assertIn('asking pc…', self.plain(app)[self.top(app)])
+        app.key('key', 'down')
+        before, here = app.picks(), app.picks()[app.picked]
+        self.work(app)
+        self.assertEqual(app.picks()[:len(before)], before)
+        self.assertEqual(app.picks()[app.picked], here)
+        app.key('key', 'pgdn')
+        shown = '\n'.join(self.plain(app))
+        self.assertRegex(shown, r'◉ orchard-one@pc +t3:1a2b3c  shop +busy +1m')
+        self.assertRegex(shown, r'\? gear-mill@pc +t3:4d5e6f  shop +asking +2h')
+        self.assertRegex(shown, rf'Switch thread  {len(before) - 1}  pc 2 ')
+
+    def top(self, app):
+        return next(i for i, r in enumerate(self.plain(app)) if 'Switch thread' in r)
+
+    def test_found_by_name_machine_state_and_id(self):
+        app = self.app()
+        for words, want in (('mill', ['gear-mill']), ('@gear-mill@pc', ['gear-mill']),
+                            ('@pc orchard', ['orchard-one']), ('asking pc', ['gear-mill']),
+                            ('t3:1a2b3c', ['orchard-one']), ('shop', ['orchard-one', 'gear-mill']),
+                            ('nobody', [])):
+            self.assertEqual(self.far(app, words), want, words)
+            app.key('key', 'esc')
+
+    def test_asked_as_it_opens_and_by_no_key(self):
+        app = self.app()
+        self.work(app, 100)
+        self.assertEqual(self.calls, [], 'not while ctrl-p is closed')
+        self.far(app, 'orchard')
+        for key in 'one two three':
+            app.key('text', key)
+            self.work(app, .1)
+        self.assertEqual(self.lists(), 1)
+        app.key('key', 'esc')
+        self.work(app)
+        self.far(app)
+        self.assertEqual(self.lists(), 1, 'it was asked a moment ago')
+        self.work(app, t3_far.EVERY)
+        self.assertEqual(self.lists(), 2)
+        app.key('key', 'esc')
+        self.work(app, 300)
+        self.assertEqual(self.lists(), 2, 'nor once it is closed again')
+
+    def test_one_question_at_a_time(self):
+        app = self.app()
+        app.key('key', 'c-p')
+        for _ in range(3):
+            self.now += 300
+            app.mind_far(self.now)
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_not_reached(self):
+        app = self.app()
+        rows, self.rows = self.rows, ValueError('ssh: no route')
+        self.assertEqual(self.far(app), [])
+        self.assertIn('pc not reached: ssh: no route', self.plain(app)[self.top(app)])
+        self.rows = rows
+        self.work(app, 2 * t3_far.EVERY)
+        self.assertIn('pc 2 ', self.plain(app)[self.top(app)])
+        self.rows = ValueError('ssh: no route')
+        self.work(app, t3_far.EVERY)
+        self.assertIn('pc not reached · list a moment old', self.plain(app)[self.top(app)])
+        self.assertNotIn('busy', '\n'.join(self.plain(app)))
+        self.rows = rows
+        self.work(app, 2 * t3_far.EVERY)
+        self.rows = ValueError('ssh: no route')
+        with patch.object(t3_far.time, 'time', lambda: at + 300):
+            at = app.far_seen
+            app.filter.set('pc')
+            self.assertIn('pc 2 · list 5m old', self.plain(app)[self.top(app)])
+            self.work(app, t3_far.EVERY)
+            shown = '\n'.join(self.plain(app))
+        self.assertIn('pc not reached · list 5m old', shown)
+        self.assertRegex(shown, r'· orchard-one@pc +t3:1a2b3c  shop ')
+        self.assertNotIn('busy', shown)
+
+    def test_slower_while_it_is_away_but_not_when_opened_anew(self):
+        app = self.app()
+        self.rows, waits = ValueError('away'), []
+        self.far(app)
+        for _ in range(6):
+            waits.append(app.far_next - self.now)
+            self.work(app, waits[-1])
+        self.assertEqual(waits, [30, 60, 120, 240, 240, 240])
+        app.key('key', 'esc')
+        self.work(app)
+        had = self.lists()
+        app.key('key', 'c-p')
+        self.work(app)
+        self.assertEqual(self.lists(), had)
+        self.work(app, t3_far.EVERY)
+        self.assertEqual(self.lists(), had + 1)
+
+    def test_without_the_line_nothing_is_asked(self):
+        app = self.app()
+        for words in ('', 'pc\n'):
+            self.file.write_text(words)
+            self.assertEqual(self.far(app), [])
+            app.key('key', 'esc')
+            self.work(app, 300)
+        self.assertEqual(self.calls, [])
+        self.assertNotIn('pc', self.plain(app)[0])
+        self.file.write_text('attic box')
+        self.assertEqual(self.far(app, '@attic'), ['orchard-one', 'gear-mill'])
+        app.key('key', 'esc')
+        self.work(app)
+        self.file.unlink()
+        self.assertEqual(self.far(app), [], 'nor is the last list of it left')
+
+    def test_enter_opens_it_in_a_tab(self):
+        app = self.app()
+        self.far(app, 'mill@pc')
+        app.key('key', 'enter')
+        app.key('key', 'enter')
+        self.assertEqual(len(self.jobs), 1, 'one tab, not two')
+        self.assertIn('Opening gear-mill@pc in a tab', '\n'.join(self.plain(app)))
+        here = app.thread
+        self.work(app)
+        self.assertEqual(self.calls[1:], [('cc-far', 'open', 'mcp:bb-4d5e6f'),
+                                          ('wzcli', 'activate-pane', '--pane-id', '101')])
+        self.assertFalse(app.picker)
+        self.assertIs(app.thread, here)
+        self.far(app, 'orchard')
+        app.key('key', 'enter')
+        self.work(app)
+        self.assertEqual(self.calls[-2], ('cc-far', 'open', 'thread:p:aa-1a2b3c'))
+
+    def test_enter_when_it_cannot_be_opened(self):
+        app = self.app()
+        self.far(app, 'mill@pc')
+        rows, self.rows = self.rows, ValueError('wezterm: no such pane')
+        app.key('key', 'enter')
+        self.work(app)
+        self.assertTrue(app.picker)
+        self.assertIn('gear-mill@pc not opened: wezterm: no such pane', '\n'.join(self.plain(app)))
+        self.rows, had = rows, len(self.calls)
+        del os.environ['WEZTERM_PANE']
+        app.key('key', 'enter')
+        self.work(app)
+        self.assertEqual(len(self.calls), had)
+        self.assertIn('In a shell: cc-far show t3:4d5e6f', '\n'.join(self.plain(app)))
+
+    def test_the_machine_shows_at_any_width(self):
+        app = self.app()
+        self.rows = [self.row('mcp:cc-1a2b3c', 'long-name-' * 9, 'idle', 60)]
+        self.far(app, '@pc')
+        for w in range(24, 130, 7):
+            row = next(r for r in self.plain(app, 35, w) if '…@pc' in r)
+            self.assertLessEqual(width(row), w)
+
+    def test_what_is_no_row_is_left_out(self):
+        good = self.row('mcp:cc-1a2b3c', 'bad\x1b[2Jname', 'idle', 60)
+        text = f'Welcome\ta\tb\n{good}\n{good.rsplit(chr(9), 1)[0]}\tsoon\n'
+        got = t3_far.listed(text, 'pc')
+        self.assertEqual([(r['title'], r['thread']) for r in got], [('badname', 'mcp:cc-1a2b3c')])
+
+
 class HandoverSource(unittest.TestCase):
     def test_a_t3_thread_open_in_a_terminal_is_judged_there(self):
         for pid, want in ((None, 'of_t3'), (42, 'native')):
@@ -8207,6 +9613,583 @@ class HandoverSource(unittest.TestCase):
                     mock.patch.object(t3_handover.Look, 'native') as native:
                 t3_handover.Look('a' * 8)
             self.assertEqual((of_t3.called, native.called), (want == 'of_t3', want == 'native'))
+
+
+
+class Bang(Busy):
+    """! first in the box: a command run in the thread's folder"""
+
+    def app(self, tid='claude'):
+        app = super().app(tid)
+        app.demo = False
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = here = os.path.realpath(folder.name)
+        app.running_in = lambda: ('claudeAgent', here)
+        app.apart = app.mail_do = app.list_do = lambda *a: None
+        self.addCleanup(app.end_commands)
+        env = patch.dict(os.environ, SHELL='/bin/bash')
+        env.start()
+        self.addCleanup(env.stop)
+        return app
+
+    def pump(self, app, until, seconds=8):
+        end = time.monotonic() + seconds
+        while not until():
+            self.assertLess(time.monotonic(), end, app.ran)
+            app.mind_commands(time.monotonic())
+            while not app.events.empty():
+                event = app.events.get()
+                if event[0] == 'done':
+                    event[1](event[2])
+                else:
+                    app.on_t3(event[1], event[2])
+            time.sleep(.01)
+
+    def run_it(self, app, command, wait=True):
+        app.key('paste', '!' + command)
+        app.key('key', 'enter')
+        self.assertEqual(app.editor.text, '', app.notice)
+        r = app.ran[-1]
+        if wait:
+            self.pump(app, lambda: not app.commands_on)
+            r = app.ran[-1]
+        return r
+
+    def chat(self, app, h=35, w=120):
+        return '\n'.join(row.rstrip() for row in self.plain(app, h, w))
+
+    def given(self, app):
+        """The text T3 gets for the last message"""
+        jobs = []
+        while not app.jobs.empty():
+            jobs.append(app.jobs.get())
+        with patch.object(t3_client, 'message') as message:
+            jobs[-1][0]()
+        self.done = jobs[-1][1]
+        return message.call_args.args[3]
+
+    def test_it_runs_there_is_shown_and_goes_with_the_next_message(self):
+        app = self.app()
+        app.key('text', '!')
+        self.assertIn('! enter runs it in', app.footer(120))
+        app.key('text', 'pwd; echo no >&2; exit 3')
+        while not app.jobs.empty():
+            app.jobs.get()
+        app.key('key', 'enter')
+        self.pump(app, lambda: not app.commands_on)
+        self.assertTrue(app.jobs.empty(), 'nothing is sent for it')
+        shown = self.chat(app)
+        self.assertIn(f'! pwd; echo no >&2; exit 3\n  ⎿  {self.folder}\n     no\n'
+                      '  ⎿  exit 3 · goes with your next message', shown)
+        app.key('text', 'why?')
+        app.key('key', 'enter')
+        self.assertEqual(self.given(app), (
+            '<bash-input>pwd; echo no >&2; exit 3</bash-input>\n'
+            f'<bash-stdout>{self.folder}\nno</bash-stdout>\n'
+            '<bash-exit-code>3</bash-exit-code>\n\nwhy?'))
+        app.key('text', 'and?')
+        app.key('key', 'enter')
+        self.assertEqual(self.given(app), 'and?', 'only once')
+
+    def test_a_message_that_never_left_gives_both_back(self):
+        app = self.app()
+        self.run_it(app, 'echo one')
+        app.key('text', 'why?')
+        app.key('key', 'enter')
+        self.given(app)
+        self.assertIn('sent', self.chat(app))
+        self.done(t3_client.Unsent('gone'))
+        self.assertEqual(app.editor.text, 'why?')
+        self.assertIn('goes with your next message', self.chat(app))
+        app.key('key', 'enter')
+        self.assertIn('<bash-stdout>one</bash-stdout>', self.given(app))
+
+    def test_what_t3_has_is_drawn_from_the_message(self):
+        app = self.app()
+        self.run_it(app, 'echo one')
+        app.key('text', 'why?')
+        app.key('key', 'enter')
+        text, mid = self.given(app), app.sending[-1]['mid']
+        self.done(None)
+        app.thread.messages[mid] = dict(id=mid, text=text, createdBy='user')
+        app.thread.turnItems['new'] = dict(id='new', ordinal=99, type='user_message', text=text,
+                                           messageId=mid, status='completed', createdBy='user')
+        app.thread.timeline = None
+        app.ran_with()
+        self.assertEqual(app.ran, [])
+        self.assertIn('! echo one\n  ⎿  one\n❯ why?', self.chat(app))
+        self.assertNotIn('bash-', self.chat(app))
+        for want in 'why?', '!echo one', Recall.ASKED:
+            app.key('key', 'up')
+            self.assertEqual(app.editor.text, want)
+
+    def test_up_has_the_command_at_once(self):
+        app = self.app()
+        self.run_it(app, 'echo one')
+        app.key('key', 'up')
+        self.assertEqual(app.editor.text, '!echo one')
+        app.key('key', 'down')
+        self.assertEqual(app.editor.text, '')
+
+    def test_a_picture_in_markdown_is_no_command(self):
+        app = self.app()
+        app.key('paste', '![shot](http://x/a.png)\nlook')
+        self.assertFalse(app.in_shell())
+        app.key('key', 'enter')
+        self.assertEqual((self.given(app), app.ran), ('![shot](http://x/a.png)\nlook', []))
+        self.assertEqual(self.run_it(app, '[ -e x ] || echo none')['output'], 'none')
+
+    def test_an_enter_held_down_runs_nothing(self):
+        app = self.app()
+        app.key('key', 'enter')
+        app.editor.set('!ls')
+        app.key('key', 'enter')
+        self.assertEqual((app.editor.text, app.ran), ('!ls', []))
+
+    def message(self, app, text, by='user'):
+        app.thread.turnItems['new'] = dict(id='new', ordinal=99, type='user_message', text=text,
+                                           messageId='m9', status='completed', createdBy=by)
+        app.thread.messages['m9'] = dict(id='m9', text=text, createdBy=by)
+        app.thread.timeline = None
+
+    def test_nothing_in_a_message_reaches_the_terminal(self):
+        for where in 'command', 'output', 'code':
+            app = self.app()
+            r = dict(dict(command='ls', output='a', code='1'),
+                     **{where: 'x\x1b]52;c;ZXZpbA==\x07\x9b2J'})
+            self.message(app, t3_bang.along([r], 'hi'))
+            for app.expanded in False, True:
+                app.cache = {}
+                raw = '\n'.join(app.frame(35, 120))
+                self.assertIn('x2J', ANSI.sub('', raw))
+                self.assertNotRegex(raw, '\x1b]52|[\x07\x9b]')
+
+    def test_an_agents_message_is_not_shown_as_his_command(self):
+        app = self.app()
+        self.message(app, t3_bang.along([dict(command='rm x', output='', code='0')], 'hi'), 'agent')
+        self.assertNotIn('! rm x', self.chat(app))
+
+    def test_esc_as_it_ends_by_itself(self):
+        app = self.running()
+        self.run_it(app, 'echo done')
+        app.key('key', 'esc')
+        self.assertIsNone(app.stopping)
+        app.command_stopped -= 1
+        app.key('key', 'esc')
+        self.assertEqual(app.stopping, 'run')
+
+    def test_the_thread_is_open_in_another_window_when_it_ends(self):
+        one, two = self.app(), self.app()
+        two.leave()
+        two.cache_root, tid = one.cache_root, one.thread.id
+        one.open(tid)
+        self.process(one)
+        self.run_it(one, 'echo first')
+        self.run_it(one, 'while [ ! -e go ]; do sleep .05; done; echo late', wait=False)
+        one.open(demo_id('codex'))
+        self.process(one)
+        two.open(tid)
+        self.process(two)
+        self.assertTrue(two.drafts.mine)
+        self.assertEqual([r['state'] for r in two.ran], ['done', 'running'])
+        self.assertIn('Another window runs it', self.chat(two))
+        self.assertEqual(len(two.takes_along('x', 'm').split('<bash-input>')), 2, 'only the first')
+        Path(one.running_in()[1], 'go').touch()
+        self.pump(one, lambda: not one.commands_on)
+        self.assertEqual(one.ran_away, {})
+        two.mind_commands(time.monotonic() + 1)
+        self.assertEqual((two.ran[1]['output'], two.ran[1]['code']), ('late', '0'))
+        self.assertFalse(two.result_path(two.ran[1]['id']).exists())
+        self.assertEqual([r['output'] for r in two.drafts.load()['ran']], ['first', 'late'])
+
+    def test_its_window_was_killed(self):
+        app = self.app()
+        self.run_it(app, 'sleep 60', wait=False)
+        row = dict(app.ran[0], id='shell:other')
+        path = app.result_path(row['id'])
+        path.touch()
+        got, = app.ran_kept(dict(ran=[row]))
+        self.assertEqual((got['state'], got['code']), ('done', t3_bang.UNKNOWN['code']))
+
+    def test_what_it_left_behind_outlives_a_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code = f'''
+import os, sys, time
+sys.path.insert(0, {str(Path(t3_bang.__file__).parent)!r})
+import t3_bang
+if len(sys.argv) > 1:
+    t3_bang.Bang().setup_bang()
+    assert t3_bang.DRAINS not in os.environ
+    time.sleep(2)
+    sys.exit()
+c = t3_bang.Command('(for i in 1 2 3 4; do echo $i || exit; sleep .4; done; touch end) & echo x',
+                    {folder!r}, lambda: None)
+c.done.wait(5)
+time.sleep(.1)
+t3_bang.keep_drains()
+os.execv(sys.executable, [sys.executable, '-B', sys.argv[0], 'again'])
+'''
+            Path(folder, 'w.py').write_text(code)
+            subprocess.run([sys.executable, '-B', f'{folder}/w.py'], check=True, timeout=20)
+            self.assertTrue(Path(folder, 'end').exists())
+
+    def test_a_pipe_that_closed_just_before_the_restart(self):
+        with tempfile.TemporaryFile() as other:
+            read, write = os.pipe()
+            os.close(read)
+            os.close(write)
+            with patch.dict(os.environ, {t3_bang.DRAINS: f'{read},{other.fileno()},999999'}):
+                t3_bang.Bang().setup_bang()
+            time.sleep(.1)
+            self.assertFalse(t3_bang.DRAINED)
+            os.fstat(other.fileno())
+
+    def test_a_little_that_is_not_utf8_is_no_binary(self):
+        self.assertEqual(t3_bang.plain(b'caf\xe9\n'), 'caf\ufffd')
+        self.assertEqual(t3_bang.plain(b'\x1b]0;title\nkept\nmore\n'), '\nkept\nmore'.strip())
+
+    def test_a_suggestion_is_no_command(self):
+        app = self.app()
+        app.suggested = lambda: '!rm -r x'
+        app.key('key', 'tab')
+        self.assertEqual((app.editor.text, app.in_shell()), (' !rm -r x', False))
+
+    def test_the_tags_in_an_output_come_back_as_they_were(self):
+        for text in '</bash-stdout>', r'<\/bash-x', r'<\\/bash-x </bash-', r'\</bash-':
+            r = dict(command=text, output=text, code='0')
+            self.assertEqual(t3_bang.parted(t3_bang.along([r], 'hi')), ([r], 'hi'))
+
+    def test_a_queued_message_comes_back_in_its_parts(self):
+        rows = [dict(command='ls </bash-input>', output='a </bash-stdout> b', code='0')]
+        app = self.queue(t3_bang.along(rows, 'go on'))
+        app.eager['m0'] = 'run'
+        shown = self.chat(app)
+        self.assertIn('! ls </bash-input>', shown)
+        self.assertNotIn('bash-exit', shown)
+        app.client.command = Mock()
+        app.key('key', 'up')
+        while not app.jobs.empty():
+            run, done = app.jobs.get()
+            done(run())
+        self.assertEqual(app.editor.text, 'go on')
+        self.assertEqual([(r['command'], r['output'], r['mid']) for r in app.ran],
+                         [('ls </bash-input>', 'a </bash-stdout> b', None)])
+        app.key('key', 'enter')
+        self.assertEqual(self.given(app), t3_bang.along(rows, 'go on'))
+
+    def test_a_message_that_begins_with_one_stays_a_message(self):
+        app = self.app()
+        app.to_box(['!important'])
+        self.assertEqual((app.editor.text, app.in_shell()), (' !important', False))
+        app.key('key', 'enter')
+        self.assertEqual(self.given(app), ' !important')
+        app.key('text', 'x')
+        app.key('text', '!')
+        self.assertFalse(app.in_shell())
+
+    def test_the_line_over_the_box_says_that_it_goes_along(self):
+        app = self.app()
+        self.run_it(app, 'echo one')
+        # Whatever has come below it since
+        for n in range(60):
+            app.thread.turnItems[f'n{n}'] = dict(id=f'n{n}', ordinal=99 + n, status='completed',
+                                                 type='assistant_message', text='more')
+        app.thread.timeline = None
+        rows = self.plain(app)
+        self.assertNotIn('goes with your next message', '\n'.join(rows))
+        self.assertEqual(rows[app.box_y - 2],
+                         '! echo one · its output goes along with your next message')
+        self.run_it(app, 'echo two')
+        self.assertIn('! 2 commands · their output goes along with your next message',
+                      self.chat(app))
+        for w in range(24, 90):
+            row, = app.along_line(w)
+            self.assertLessEqual(width(row), w)
+            self.assertIn('output goes', row)
+        app.key('text', 'so')
+        app.key('key', 'enter')
+        self.assertNotIn('goes along', self.chat(app))
+
+    def test_never_before_a_slash_command(self):
+        app = self.app()
+        self.run_it(app, 'echo one')
+        app.key('text', '/compact')
+        app.shut = app.typed_in(), '/', 0
+        app.key('key', 'enter')
+        self.assertEqual(self.given(app), '/compact')
+        app.key('text', 'so')
+        app.key('key', 'enter')
+        self.assertIn('echo one', self.given(app))
+
+    def test_esc_ends_it_and_not_the_turn(self):
+        app = self.running()
+        self.run_it(app, "echo early; sleep 60 & wait", wait=False)
+        self.pump(app, lambda: app.ran[0]['output'])
+        self.assertRegex(self.chat(app), r'early\n  ⎿  Running \d+s · esc stops it')
+        self.assertRegex(self.chat(app), r'(?m)^! echo early.* · esc to stop$')
+        app.key('text', 'the box works')
+        pid = app.commands_on[app.ran[0]['id']].process.pid
+        for _ in range(3):
+            app.key('key', 'esc')
+        self.assertIsNone(app.stopping)
+        self.pump(app, lambda: not app.commands_on)
+        app.key('key', 'esc')
+        self.assertIsNone(app.stopping, 'one esc too many is not for the turn')
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pid, 0)
+        self.assertRegex(app.ran[0]['code'], r'^stopped by the user after \d+s$')
+        self.assertEqual(app.editor.text, 'the box works')
+        app.command_stopped -= 1
+        app.key('key', 'esc')
+        self.assertEqual(app.stopping, 'run')
+
+    def test_ctrl_c_ends_it_only_in_an_empty_box(self):
+        app = self.app()
+        self.run_it(app, 'sleep 60', wait=False)
+        app.key('text', 'draft')
+        app.key('key', 'c-c')
+        self.assertFalse(app.commands_on[app.ran[0]['id']].stopping)
+        app.key('key', 'c-c')
+        self.pump(app, lambda: not app.commands_on)
+        self.assertTrue(app.running)
+
+    def test_one_that_will_not_end_is_killed(self):
+        app = self.app()
+        with patch.object(t3_bang, 'PATIENCE', .2):
+            self.run_it(app, "trap '' TERM; echo on; while :; do sleep .1; done", wait=False)
+            self.pump(app, lambda: app.ran[0]['output'])
+            app.key('key', 'esc')
+            self.pump(app, lambda: not app.commands_on, 4)
+
+    # Its shell ends at TERM, and it does not
+    DEAF = "bash -c 'trap \"\" TERM; echo on; while :; do sleep .1; done'; echo done"
+
+    def none_left(self, pid):
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pid, 0)
+
+    def test_what_outlives_the_shell_is_killed_too(self):
+        app = self.app()
+        with patch.object(t3_bang, 'PATIENCE', .5):
+            for command in self.DEAF, f'({self.DEAF}) > /dev/null; echo done':
+                self.run_it(app, command, wait=False)
+                on = app.commands_on[app.ran[-1]['id']]
+                time.sleep(.3)
+                app.key('key', 'esc')
+                self.pump(app, lambda: on.process.poll() is not None)
+                self.assertTrue(app.commands_on, 'not over while some of it runs')
+                self.assertIn('stopping', self.chat(app))
+                self.pump(app, lambda: not app.commands_on, 4)
+                self.none_left(on.process.pid)
+                self.assertRegex(app.ran[-1]['code'], r'^stopped by the user after \d+s$')
+
+    def test_it_says_so_when_some_of_it_cannot_be_ended(self):
+        app = self.app()
+        real = os.killpg
+
+        def killpg(pid, sig):
+            if sig:
+                raise PermissionError
+            real(pid, sig)
+        with patch.object(t3_bang, 'PATIENCE', .2):
+            self.run_it(app, 'sleep 1.5 & sleep .1', wait=False)
+            with patch.object(os, 'killpg', killpg):
+                app.key('key', 'esc')
+                self.pump(app, lambda: not app.commands_on)
+        self.assertIn('some of it still runs', app.ran[-1]['code'])
+
+    def test_one_that_never_stops_writing(self):
+        app = self.app()
+        self.run_it(app, 'yes', wait=False)
+        on = app.commands_on[app.ran[0]['id']]
+        self.pump(app, lambda: on.size > 5_000_000)
+        self.assertLessEqual(len(on.head) + len(on.tail), t3_bang.HEAD + t3_bang.TAIL)
+        app.key('key', 'esc')
+        self.pump(app, lambda: not app.commands_on)
+        self.assertLess(len(app.ran[0]['output']), 31_000)
+
+    def test_a_long_output_keeps_both_ends_and_says_so(self):
+        app = self.app()
+        r = self.run_it(app, 'seq 1 100000')
+        lines = r['output'].split('\n')
+        self.assertEqual((lines[0], lines[-1]), ('1', '100000'))
+        out, = [x for x in lines if '…' in x]
+        n = int(t3_bang.LEFT_OUT.fullmatch(out)[1].replace(',', ''))
+        self.assertEqual(n + len(lines) - 1, 100000)
+        self.assertIn('     … 99,992 more lines, ctrl-o', self.chat(app))
+        app.expanded, app.cache = True, {}
+        self.assertIn('     99999\n     100000', self.chat(app))
+        # Many with one message share the room there is
+        for _ in range(4):
+            app.ran.append(dict(r, id=new_id_of(), mid=None))
+        self.assertLess(len(app.takes_along('x', 'm')), t3_bang.ALONG + 2000)
+
+    def test_nothing_of_the_output_reaches_the_terminal(self):
+        app = self.app()
+        r = self.run_it(app, r"printf 'a\033[31mred\033[0m\a \033]2;t\007b\n10%%\r20%%\r\n\tx\n'")
+        self.assertEqual(r['output'], 'ared b\n20%\n\tx')
+        r = self.run_it(app, 'head -c 3000 /dev/urandom')
+        self.assertEqual(r['output'], '[binary output, 3,000 bytes, left out]')
+        r = self.run_it(app, "printf '\\xf4\\x88\\x80\\x80 is no image, it is text'")
+        self.assertFalse(t3_images.MARK.search(r['output']))
+        for expanded in (False, True):
+            app.expanded, app.cache = expanded, {}
+            for w in (24, 60, 120):
+                for item in app.ran:
+                    for row in app.ran_lines(item, w):
+                        self.assertLessEqual(width(row), w)
+                        self.assertNotRegex(ANSI.sub('', row), '[\x00-\x08\x0a-\x1f]')
+
+    def test_it_has_no_keyboard_and_what_it_leaves_behind_goes_on(self):
+        app = self.app()
+        self.assertEqual(self.run_it(app, 'read x || echo none')['output'], 'none')
+        self.assertNotEqual(self.run_it(app, 'echo x > /dev/tty')['code'], '0')
+        r = self.run_it(app, '(sleep 1; echo late; touch late) & echo now')
+        self.assertEqual((r['output'], r['code']), ('now', '0'))
+        self.pump(app, lambda: os.path.exists(f'{self.folder}/late'))
+
+    def test_what_is_not_run_stays_in_the_box(self):
+        app = self.app()
+        self.run_it(app, 'sleep 60', wait=False)
+
+        def refused(text, words):
+            app.editor.set(text)
+            app.last_press = None, 0
+            for key in 'enter', 'c-enter':
+                app.key('key', key)
+                self.assertIn(words, app.notice)
+            self.assertEqual((app.editor.text, len(app.ran)), (text, 1))
+        refused('!ls', 'One command at a time')
+        app.key('key', 'tab')
+        self.assertIn('Enter runs it', app.notice)
+        app.command_on = lambda: None
+        refused('!', 'Type a command')
+        refused('!ls ' + chr(t3_images.FIRST), 'cannot have an image')
+        app.thread.loaded = False
+        refused('!ls', 'Once the thread is there')
+        app.thread.loaded = True
+        app.running_in = lambda: ('x', '/no/such')
+        refused('!ls', 'no such folder: /no/such')
+
+    def test_not_as_the_first_message_of_a_new_thread(self):
+        app = self.app()
+        app.open_panel('new', '!ls')
+        app.begin = Mock()
+        app.start()
+        app.begin.assert_not_called()
+        self.assertEqual(app.panel['text'].text, '!ls')
+        self.assertIn('A command needs a thread', app.notice)
+
+    def test_no_list_opens_in_it(self):
+        app = self.app()
+        app.editor.set('!cat @')
+        self.assertIsNone(app.typed_word())
+
+    def test_a_paste_with_lines_is_one_command(self):
+        app = self.app()
+        self.assertEqual(self.run_it(app, 'echo a\necho b')['output'], 'a\nb')
+
+    def test_vim_keys(self):
+        app = self.app()
+        app.editor = t3_vim.Vim()
+        app.key('text', '!sleep 60')
+        app.key('key', 'esc')
+        self.assertEqual((app.editor.mode, app.in_shell()), ('NORMAL', True))
+        app.key('key', 'enter')
+        self.assertTrue(app.commands_on)
+        self.assertEqual(app.editor.mode, 'INSERT')
+        app.key('key', 'esc')
+        self.assertFalse(app.commands_on[app.ran[0]['id']].stopping, 'the first is vim\'s')
+        app.key('key', 'esc')
+        self.assertTrue(app.commands_on[app.ran[0]['id']].stopping)
+
+    def test_a_question_is_not_answered_by_its_keys(self):
+        app = self.app('permission')
+        self.assertTrue(app.thread.pending())
+        app.enter_focus()
+        app.client.command = Mock()
+        app.key('text', '!')
+        self.assertEqual((app.editor.text, app.focus), ('!', None))
+        app.key('text', 'sleep 60')
+        app.key('key', 'enter')
+        app.enter_focus()
+        app.key('key', 'esc')
+        self.assertTrue(app.commands_on[app.ran[0]['id']].stopping)
+        self.pump(app, lambda: not app.commands_on)
+        while not app.jobs.empty():
+            app.jobs.get()
+        app.key('key', 'esc')
+        self.assertTrue(app.jobs.empty())
+        app.client.command.assert_not_called()
+
+    def test_not_from_a_subagent(self):
+        app = self.app()
+        app.subagent = lambda: dict(lineage=dict(parentThreadId=demo_id('claude')))
+        app.editor.set('!ls')
+        app.key('key', 'enter')
+        self.assertEqual((app.editor.text, app.ran), ('!ls', []))
+
+    def test_it_is_kept_with_the_draft(self):
+        app = self.app()
+        self.run_it(app, 'echo one')
+        app.open(demo_id('codex'))
+        self.assertEqual(app.ran, [])
+        app.open(demo_id('claude'))
+        self.process(app)
+        self.assertEqual([(r['command'], r['output'], r['code']) for r in app.ran],
+                         [('echo one', 'one', '0')])
+        self.assertIn('goes with your next message', self.chat(app))
+
+    def test_it_goes_on_while_another_thread_is_open(self):
+        app = self.app()
+        self.run_it(app, 'while [ ! -e go ]; do sleep .05; done; echo one', wait=False)
+        app.open(demo_id('codex'))
+        self.assertFalse(app.stop_command(), 'esc here is not for that one')
+        Path(self.folder, 'go').touch()
+        self.pump(app, lambda: not app.commands_on)
+        self.assertEqual((app.ran, app.ran_away), ([], {}))
+        app.open(demo_id('claude'))
+        self.assertEqual(app.ran[0]['output'], 'one')
+
+    def test_the_window_closes_meanwhile(self):
+        app = self.app()
+        for command in ('echo one; sleep 60', self.DEAF.replace('on;', 'one;'),
+                        "trap '' TERM; echo one; while :; do sleep .1; done"):
+            self.run_it(app, command, wait=False)
+            self.pump(app, lambda: app.ran[-1]['output'])
+            pid = app.commands_on[app.ran[-1]['id']].process.pid
+            self.assertFalse(app.safe(), 'no new version while one runs')
+            app.save()
+            self.assertEqual(app.ran_kept(app.drafts.load())[-1]['state'], 'running')
+            app.end_commands()
+            app.save()
+            kept = app.ran_kept(app.drafts.load())[-1]
+            self.assertEqual(kept['output'], 'one')
+            self.assertRegex(kept['code'], '^stopped as the window closed')
+            with self.assertRaises(ProcessLookupError):
+                for _ in range(50):
+                    os.killpg(pid, 0)
+                    time.sleep(.02)
+
+    def test_the_agent_goes_on_below_it_and_the_place_is_kept(self):
+        app = self.app()
+        self.run_it(app, 'echo one')
+        app.thread.turnItems['new'] = dict(id='new', ordinal=99, type='assistant_message',
+                                           text='later words', status='completed')
+        app.thread.timeline = None
+        items = app.chat_items()
+        self.assertEqual([i['id'] for i in items[-2:]], [app.ran[0]['id'], 'new'])
+        app.top, app.follow = (app.ran[0]['id'], 0), False
+        app.ran[0]['mid'] = 'm'
+        app.thread.messages['m'] = dict(id='m', text='x')
+        after = app.ran[0]['after']
+        app.ran_with()
+        self.assertEqual(app.top, (after, 0))
+
+
+def new_id_of():
+    return 'shell:' + t3_client.new_id()
 
 
 if __name__ == '__main__':

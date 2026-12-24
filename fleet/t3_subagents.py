@@ -6,15 +6,22 @@ row in the parent what it does. So none is subscribed to before it is opened.
 
 One of delegate_task asks on its own thread only, with nothing in its parent's. A native one's
 question is its parent's. What either is told comes from the parent, so here they are only read,
-and a question is answered."""
-from t3_view import (
-    BLUE, DIM, MAUVE, OPEN, PEACH, RESET, UNLINK, awaits, busy, clean, flow, fold, is_subagent,
-    keep, shell_state, trim, width)
+and a question is answered. One can be stopped by itself."""
+import time
 
+from t3_client import T3Error, wait_until
+from t3_setup import SURE
+from t3_view import (
+    ACTIVE, BLUE, DIM, MAUVE, OPEN, PEACH, RESET, UNLINK, awaits, busy, clean, flow, fold,
+    is_subagent, keep, shell_state, trim, width)
+
+WORKS = 'pending', 'running', 'waiting'
 FINISHED = 5  # of these in ctrl-p before anything is typed
 
 
 class Subagents:
+    ending_one, end_asked = False, (None, 0)
+
     def subagent(self):
         """The open thread's row if it is one, else None"""
         t = self.thread and (self.shell.threads.get(self.thread.id) or self.thread.thread)
@@ -53,6 +60,74 @@ class Subagents:
         row, own = self.shell.threads.get(self.thread.id) or {}, self.thread.state()
         return own if own == 'asking' else 'asking' if self.thread.id in self.shell.askers() else \
             shell_state(row) if self.subagent() else own
+
+    # stopping it
+
+    def at_it(self):
+        row = self.shell.threads.get(self.thread.id)
+        return bool(row and busy(row) or self.thread.active())
+
+    def of_codex(self):
+        """Codex's own, which T3 refuses to stop. One of delegate_task it can"""
+        return self.subagent().get('creationSource') == 'provider' and \
+            self.thread.driver() == 'codex'
+
+    def can_stop(self):
+        return self.at_it() and not self.of_codex()
+
+    def stop_subagent(self):
+        """Esc in it: asked about first, as it ends work that its agent waits for"""
+        tid, now = self.thread.id, time.monotonic()
+        if self.ending_one or not self.at_it():
+            self.only_reads()
+            return
+        if self.of_codex():
+            self.say(f"T3 cannot stop one of Codex's own · esc in {self.works_for()[1]} "
+                     'stops it with its turn', 6)
+            return
+        asked, until = self.end_asked
+        if asked != tid or now > until:
+            self.end_asked, self.sure_at = (tid, now + 4), now + SURE
+            self.say(f'esc again stops this subagent · {self.works_for()[1]} goes on', 4)
+            return
+        if not self.sure():
+            return
+        parent, name = self.works_for()
+        run, self.end_asked, self.ending_one = self.thread.active(), (None, 0), True
+        self.say('Stopping it…', 20)
+
+        def done(result):
+            self.ending_one = False
+            self.say(f'Not stopped: {result}' if isinstance(result, Exception) else
+                     f'Stopped · {name} is told' if result else
+                     'T3 said yes, but it still works', 12)
+        self.apart(lambda: self.end_one(tid, parent, run), done)
+
+    def end_one(self, tid, parent, run):
+        """Whether it has ended. T3 says yes to `subagent.stop` for one of its own too, and does
+        nothing: that one has a turn to stop, and Claude's has none"""
+        def row():
+            now = self.client.projection(parent)['projection']
+            return next((dict(r, id=r.get('subagentId') or r['id'])
+                         for r in [*(now.get('subagents') or []), *reversed(now['turnItems'])]
+                         if r.get('childThreadId') == tid), None)
+        if run:
+            self.client.command('run.interrupt', threadId=tid, runId=run['id'],
+                                reason='Stopped by the user in the terminal')
+        else:
+            found = row()
+            if not found:
+                raise T3Error('its agent has no such subagent')
+            self.client.command('subagent.stop', threadId=parent, runId=found['runId'],
+                                subagentId=found['id'])
+
+        def status():
+            # A long thread's projection leaves old rows out, so its own turn is asked
+            if not run:
+                return (row() or {}).get('status')
+            own = self.client.projection(tid)['projection'].get('runs') or []
+            return next((r['status'] for r in own if r['id'] == run['id']), None)
+        return wait_until(lambda: status() not in (None, *WORKS, *ACTIVE), 6, .3)
 
     # who works
 

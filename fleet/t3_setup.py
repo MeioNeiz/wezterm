@@ -296,6 +296,7 @@ class Setup:
             now = self.typed()
             if self.starting and now == self.editor.text:
                 now = ''
+            now = '\n'.join(filter(None, (now, self.half_edited())))
         text = '\n'.join(t for t in (self.unsent, now) if t.strip())
         if not text:
             if self.words:
@@ -520,6 +521,8 @@ class Setup:
 
     def start(self):
         p = self.panel
+        if self.no_thread_yet(self.typed()):
+            return
         v, text, self.panel = p['values'], self.typed(), None
         self.begin(dict(base=self.client.base, cid=new_id('cc-t3-ui:'),
                         title=title_of(MARK.sub('', text)),
@@ -912,9 +915,13 @@ class Setup:
 
     def change(self, name, value):
         tid, setter = self.thread.id, self.setter(name)
-        c = self.changing = dict(thread=self.thread, before=self.facts(), until=None)
+        c = self.changing = dict(thread=self.thread, name=name, value=value, before=self.facts(),
+                                 until=None)
 
         def done(result):
+            newer = self.changing if self.changing is not c else None
+            if newer and (newer['thread'].id, newer['name']) == (tid, name):
+                return  # that one has this in it, and is what waits if T3 says not yet
             kept = self.keep(tid, name, value, result)
             if self.changing is not c:
                 return

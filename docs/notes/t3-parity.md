@@ -32,9 +32,9 @@ app-server built from codex 0.180.0's own schema, so it shows what T3 sends, not
 | 8 tokens over days | `server.getUsageSummary` | diagnostics:read | refused | | needs Jacob |
 | 8 cost of a thread | none | | absent | | |
 | 9 subagents | in the thread, own thread each | read | works; Codex schema only | medium | |
-| 9 stop a subagent | `subagent.stop` | operate | sent; effect not shown | small | OK proves nothing |
+| 9 stop a subagent | `subagent.stop` | operate | works for Claude's own, refused for Codex's | small | OK proves nothing |
 | 9 background tasks | `orchestration.getThreadFamily` | read | works; Codex schema only | small | |
-| 10 suggestions | `orchestration.subscribePromptSuggestion` | read | works; Codex schema only | small | |
+| 10 suggestions | `orchestration.subscribePromptSuggestion` | read | works; Codex works | small | built |
 | 11 bounded history | `subscribeThread`, then HTTP | read | works | large | see below |
 
 ## Input and output
@@ -80,7 +80,8 @@ app-server built from codex 0.180.0's own schema, so it shows what T3 sends, not
 - **Subagents**: `subagents[] {title, status, progress, result, childThreadId}`. The child is a
   thread: subscribe to it to read its messages. `pendingBackgroundTasks` on the thread's shell
   row holds commands that outlive the turn
-- **Suggestions**: `{threadId}`, a stream of null or `{runId, text}`. On by default in T3
+- **Suggestions**: `{threadId}`, a stream of null or `{runId, text}`. On by default in T3. The last
+  one comes at once to a later subscriber, and stays when its turn is over or gone
 
 ## Moving a thread to another provider
 
@@ -148,8 +149,7 @@ Tried Claude, second Claude instance, third with its own home, Codex, back to Cl
 
 - Anything with a real Claude or Codex. For the one real trial thread: does Claude expand
   `@README.md`? T3 passes it on unchanged
-- Codex: subagents, background tasks, suggestions, limits (the fake showed "unsupported")
-- `subagent.stop`: T3 sent `stop_task`, the fake ignores it
+- Codex: subagents, background tasks, limits (the fake showed "unsupported")
 - Claude hooks, MCP and `/compact` beyond the text reaching the agent
 
 Fakes: `tests/fixtures/fake_claude.py` writes no transcript, so after a permission mode change or

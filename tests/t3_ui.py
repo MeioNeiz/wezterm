@@ -4,14 +4,16 @@ import base64
 import json
 import os
 import re
+import shutil
 import signal
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
 from t3_server import REPO, Case, Server, enter, new_id, wait_until
-from t3_client import GONE_IN, T3Error  # noqa: E402
+from t3_client import GONE_IN, T3Error, message  # noqa: E402
 
 TEXTS = ('user_message', 'assistant_message')
 
@@ -585,6 +587,40 @@ class Starting(Case):
         self.assertTrue(wait_until(lambda: len(t.runs) == 2 and not t.active(), 20))
         self.assertTrue(texts(t)[-1].endswith('again'))
 
+    def test_effort_and_model_by_their_keys(self):
+        t = self.server.start('hello', 'Keys')
+        assert settled(t)
+        u = self.ui(t.id, size=(40, 110))
+        u.until('Echo: hello')
+
+        def now(model, effort):
+            self.assertTrue(wait_until(lambda: t.thread['modelSelection'] == {
+                'instanceId': 'claudeAgent', 'model': model,
+                'options': [{'id': 'effort', 'value': effort}]}), t.thread['modelSelection'])
+        u.send('/effort medium\r')
+        u.until('Now Opus 5.6 medium')
+        u.send('a draft\x1b[1;2A')
+        u.until('Now Opus 5.6 high')
+        # Faster than T3 answers, and with the message right behind them
+        u.send('\x1b[1;2A\x1b[1;2A\x1b[1;2A\x1b[1;2B\r')
+        u.until('Echo: a draft')
+        now('claude-opus-5-6', 'xhigh')
+        self.assertEqual(t.runs and max(t.runs.values(), key=lambda r: r['ordinal'])[
+            'modelSelection']['options'][0]['value'], 'xhigh')
+        u.send('slow\r')
+        u.until('part 1.')
+        u.send('\x1b[1;2B')
+        u.until('Opus 5.6 high')
+        u.send('\x1b')
+        u.until('Stopped')
+        now('claude-opus-5-6', 'high')
+        u.send('kept\x1bp')
+        u.until('type to filter')
+        u.send('sonnet 5.6\r')
+        u.until('Now Sonnet 5.6 high')
+        u.until('❯ kept')
+        now('claude-sonnet-5-6', 'high')
+
     def test_a_mode_chosen_during_a_turn(self):
         t = self.server.start('hello', 'Midway')
         assert settled(t)
@@ -718,6 +754,134 @@ class Under(Case):
         u.send('2')
         u.until(lambda s: 'You said ' in s and 'Blue' in s)
         self.assertEqual(u.screen.unknown, [])
+
+
+    def test_esc_twice_stops_one_and_its_parent_is_told(self):
+        t = self.server.start('delegate slower one', 'Foreman')
+        u = self.ui(t.id, size=(30, 100))
+        u.until('◌ Slower One')
+        u.send('\x10slower one\r')
+        u.until(lambda s: 'part 1.' in s and 'esc twice stops it' in s)
+        u.send('\x1b')
+        u.until('esc again stops this subagent · @foreman goes on')
+        time.sleep(.8)
+        u.send('\x1b')
+        u.until('Stopped · @foreman is told')
+        self.assertTrue(wait_until(lambda: '[interrupted]' in self.server.prompts(t.sid())[-1]))
+        self.assertEqual(u.screen.unknown, [])
+
+
+class Bang(Case):
+    """! first in the box, through a real terminal and T3"""
+
+    def test_run_shown_sent_and_drawn_again(self):
+        t = self.server.start('hello', 'Shelled')
+        u = self.ui(t.id, size=(30, 100))
+        u.until('Echo: hello')
+        (self.server.repo/'some file').touch()
+        u.send('!')
+        u.until('! enter runs it in')
+        u.send('ls; pwd; exit 3\r')
+        u.until(lambda s: '⎿  some file' in s and str(self.server.repo) in s and
+                'exit 3 · goes with your next message' in s)
+        self.assertEqual(len(t.runs), 1)
+        # Another window, and this one again: it is on disk
+        u.send('\x04')
+        self.assertEqual(u.close(), 0)
+        u = self.ui(t.id, size=(30, 100))
+        u.until('exit 3 · goes with your next message')
+        u.send('what is that?\r')
+        self.assertTrue(wait_until(lambda: u.pump(.02) or len(t.runs) == 2 and not t.active(), 15))
+        u.until(lambda s: '❯ what is that?' in s and 'goes with' not in s and '● idle' in s)
+        self.assertEqual(self.server.prompts(t.sid())[-1], (
+            '<bash-input>ls; pwd; exit 3</bash-input>\n<bash-stdout>some file\n'
+            f'{self.server.repo}</bash-stdout>\n<bash-exit-code>3</bash-exit-code>\n\n'
+            'what is that?'))
+        # The fake says the tags again, the message itself has none
+        shown = u.until('! ls; pwd; exit 3\n  ⎿  some file')
+        self.assertEqual(shown.count('<bash-input>'), shown.count('● Echo: <bash-input>'))
+        u.send('\x1b[A')
+        u.until('❯ what is that?')
+        u.send('\x1b[A')
+        u.until('❯ !ls; pwd; exit 3')
+        self.assertEqual(u.screen.unknown, [])
+
+    def test_what_was_left_with_an_ampersand_outlives_a_restart(self):
+        t = self.server.start('hello', 'Outlives')
+        u = self.ui(t.id, size=(30, 100))
+        u.until('Echo: hello')
+        beat = self.server.repo/'beat'
+        u.send('!(for i in $(seq 200); do echo $i; echo $i >beat; sleep .1; done) & echo begun\r')
+        u.until(lambda s: '⎿' in s and 'begun' in s and 'goes with your next message' in s, 15)
+        u.send('kept over it')
+        u.until('❯ kept over it')
+        u.send('\x15/restart\r')
+        u.pump(4)
+        u.until(lambda s: 'Echo: hello' in s and 'goes with your next message' in s, 15)
+        first = int(beat.read_text() or 0)
+        self.assertTrue(wait_until(lambda: u.pump(.02) or int(beat.read_text() or 0) > first + 5, 5))
+        u.send('more\r')
+        u.until('● Echo: ', 15)
+        self.assertTrue(wait_until(lambda: u.pump(.02) or len(t.runs) == 2 and not t.active(), 15))
+        self.assertEqual(u.screen.unknown, [])
+
+    def test_beside_a_turn_and_through_esc_and_a_closed_window(self):
+        t = self.server.start('hello', 'Beside')
+        u = self.ui(t.id, size=(30, 100))
+        u.until('Echo: hello')
+        u.send('slow\r')
+        u.until('part 2.')
+        u.send('!echo $$ > pid; echo here; sleep 600\r')
+        u.until(lambda s: '⎿  here' in s and 'esc stops it' in s)
+        u.send('typed meanwhile')
+        u.until('❯ typed meanwhile')
+        u.send('\x1b')
+        u.until('stopped by the user after')
+        self.assertTrue(t.active(), 'the turn goes on')
+        pid = int((self.server.repo/'pid').read_text())
+        self.assertFalse(os.path.exists(f'/proc/{pid}'))
+        self.assertIn('❯ typed meanwhile', u.screen.text())
+        u.send('\x15!echo $$ > pid; echo again; sleep 600\r')
+        u.until('⎿  again')
+        u.close(signal.SIGHUP)
+        pid = int((self.server.repo/'pid').read_text())
+        self.assertTrue(wait_until(lambda: not os.path.exists(f'/proc/{pid}'), 3))
+        u = self.ui(t.id, size=(30, 100))
+        u.until(lambda s: 'stopped as the window closed' in s and '⎿  again' in s)
+        self.assertEqual(u.screen.unknown, [])
+
+    def test_as_much_as_goes_along_arrives(self):
+        t = self.server.start('hello', 'Much')
+        u = self.ui(t.id, size=(50, 100))
+        u.until('Echo: hello')
+        for n in range(3):
+            u.send(f'!seq {n} 100000\r')
+            u.until(lambda s: s.count('goes with your next message') == n + 1)
+        u.send('add it up\r')
+        self.assertTrue(wait_until(lambda: u.pump(.02) or len(t.runs) == 2 and not t.active(), 15))
+        got = self.server.prompts(t.sid())[-1]
+        self.assertGreater(len(got), 59_000)
+        self.assertEqual(got.count('99999\n100000</bash-stdout>'), 3)
+        self.assertTrue(got.endswith('\n\nadd it up'))
+
+    def test_in_a_worktree(self):
+        folder = self.server.root/'apart'
+        subprocess.run(['git', '-C', self.server.repo, 'worktree', 'add', '-q', '--detach', folder],
+                       check=True)
+        got = self.server.client.call('orchestration.launchThread', {
+            'commandId': new_id(), 'projectId': self.server.project, 'title': 'Apart',
+            'creationSource': 'web', 'runtimeMode': 'full-access', 'interactionMode': 'default',
+            'modelSelection': {'instanceId': 'claudeAgent', 'model': 'claude-opus-5-6'},
+            'workspaceStrategy': {'type': 'existing_worktree', 'worktreePath': str(folder)},
+            'initialMessage': {'messageId': new_id(), 'text': 'hello', 'attachments': []}})
+        t = self.server.watch(got['threadId'])
+        self.assertTrue(settled(t))
+        u = self.ui(t.id, size=(30, 150))
+        u.until('Echo: hello')
+        u.send('!touch made; pwd\r')
+        u.until('goes with your next message')
+        self.assertTrue((folder/'made').exists())
+        self.assertFalse((self.server.repo/'made').exists())
 
 
 class Archived(Case):
@@ -1497,6 +1661,214 @@ class Talking(Case):
         self.assertEqual(u.screen.unknown, [])
 
 
+# It reads lines, so it works only with the terminal as a shell leaves it
+AN_EDITOR = """#!/usr/bin/env python3
+import os, sys, termios
+path = sys.argv[-1]
+text = open(path).read()
+lines = bool(termios.tcgetattr(0)[3] & termios.ICANON)
+print('\\x1b[?1049h\\x1b[2J\\x1b[HEDITOR', sys.argv[1:-1], lines, os.getcwd())
+print('<' + text + '>', flush=True)
+for line in sys.stdin:
+    word, _, rest = line.rstrip('\\n').partition(' ')
+    if word == 'put':
+        text = rest.replace('|', chr(10))
+    elif word == 'more':
+        text = text.rstrip('\\n') + rest + chr(10)
+    elif word == 'gone':
+        os.unlink(path)
+    if word in ('write', 'done'):
+        open(path, 'w').write(text)
+    print('did', word, flush=True)
+    if word in ('done', 'quit', 'fail', 'gone'):
+        print('\\x1b[?1049l', end='', flush=True)
+        sys.exit(word == 'fail')
+"""
+
+
+class InOwnEditor(Case):
+    """ctrl-x ctrl-e"""
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.editor = cls.server.home/'my-editor'
+        cls.editor.write_text(AN_EDITOR)
+        cls.editor.chmod(0o755)
+
+    def opened(self, title, *words, size=(30, 100), **env):
+        t = self.server.start('hello', title)
+        self.assertTrue(settled(t))
+        u = self.ui(t.id, size=size, env={'VISUAL': f'{self.editor} -x', **env})
+        u.until('Echo: hello')
+        for word in words:
+            u.send(word)
+        return t, u
+
+    def wait(self, u, seconds):
+        """pump() ends with the output"""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            u.pump(.05)
+
+    def test_there_and_back(self):
+        t, u = self.opened('There', 'first draft')
+        u.until('❯ first draft')
+        # What is read together with it still counts
+        u.send(' of it\x18\x05')
+        text = u.until('<first draft of it')
+        self.assertIn("EDITOR ['-x'] True", text)
+        self.assertNotIn('❯', text)
+        message(self.server.client, t.id, new_id(), 'said meanwhile', new_id())
+        self.assertTrue(wait_until(lambda: 'Echo: said meanwhile' in texts(t), 15))
+        u.resize(24, 80)
+        self.wait(u, .5)
+        self.assertNotIn('Echo', u.screen.text())
+        u.send('put one|\ttwo|three\r')
+        u.until('did put')
+        u.send('done\r')
+        text = u.until('Echo: said meanwhile')
+        self.assertRegex(text, r'❯ one\s+two\s+three')
+        self.assertNotIn('did', text)
+        u.send('\r')
+        u.until('only just come here')
+        self.wait(u, .8)
+        u.send('!')
+        u.until('three!')
+        u.send('\x1f\x1f')
+        u.until('❯ first draft of it')
+        self.assertFalse(t.queued())
+        self.assertEqual(texts(t).count('said meanwhile'), 1)
+        u.send('\x15\x18\x05')
+        u.until('<>')
+        u.send('put from nothing\rdone\r')
+        u.until('❯ from nothing')
+        self.wait(u, .8)
+        u.send('\r')
+        u.until('Echo: from nothing')
+        self.assertEqual(texts(t)[-2:], ['from nothing', 'Echo: from nothing'])
+        u.send('\x04')
+        self.assertEqual(u.close(), 0)
+        self.assertEqual(u.screen.modes & {'?1049', '?2004', '?1002', '?1006'}, set())
+
+    def test_an_editor_that_fails(self):
+        t, u = self.opened('Fails', 'keep me', '\x18\x05')
+        u.until('<keep me')
+        u.send('put half done\rwrite\rfail\r')
+        u.until(lambda s: '❯ keep me' in s and 'it ended with 1 · ctrl-y has' in s)
+        u.send('\x15')
+        u.until('❯ Message')
+        u.send('\x18\x05')
+        u.until('<>')
+        u.send('gone\r')
+        u.until('its file is gone')
+        u.send('kept')
+        u.until('❯ kept')
+        u.send('\x18\x05')
+        u.until('<kept')
+        u.send('quit\r')
+        u.until('❯ kept')
+        u.send('\x18\x05')
+        u.until('<kept')
+        u.send('put\rdone\r')
+        u.until(lambda s: 'Emptied · ctrl-y' in s and '❯ Message' in s)
+        u.send('\x19')
+        u.until('❯ kept')
+        self.assertEqual(len(t.runs), 1)
+
+    def test_the_window_ends_while_it_is_open(self):
+        for i, end in enumerate((signal.SIGTERM, signal.SIGHUP, signal.SIGKILL)):
+            t, u = self.opened(f'Ends {i}', 'the draft', '\x18\x05')
+            u.until('<the draft')
+            u.send('put saved there|and more\rwrite\r')
+            u.until('did write')
+            self.wait(u, .8)  # drafts are written twice a second
+            u.close(end)
+            u = self.ui(t.id)
+            u.until('❯ the draft')
+            u.send('\x15')
+            u.until('❯ Message')
+            u.send('\x1b[A')
+            u.until('❯ saved there')
+
+    def test_words_not_even_saved_when_the_window_closes(self):
+        """nano writes them to a file of its own as it is killed, vim to its swap file"""
+        tried = 0
+        for name, keys in ('nano', ''), ('vim', 'i'):
+            if not shutil.which(name):
+                continue
+            tried += 1
+            t, u = self.opened(f'Unsaved {name}', 'the draft', '\x18\x05',
+                               VISUAL=name, TERM='xterm-256color')
+            self.wait(u, 1.5)
+            u.send(keys + 'not saved, ')
+            self.wait(u, .5)
+            # What the terminal does as it closes: everyone in front gets it
+            os.killpg(os.tcgetpgrp(u.fd), signal.SIGHUP)
+            u.close()
+            u = self.ui(t.id)
+            u.until('❯ the draft')
+            u.send('\x15')
+            u.until('❯ Message')
+            u.send('\x1b[A')
+            if name == 'nano':
+                u.until('❯ not saved, the draft')
+            else:
+                u.until('[vim left unsaved text in')
+                kept, = (self.server.home/'.cache/cc-t3-ui/edits').glob('*/.message.md.swp')
+                self.assertIn(b'not saved, the draft', kept.read_bytes())
+        self.assertTrue(tried)
+
+    def test_images_come_back_as_images(self):
+        import t3_images
+        from t3_pictures import PNG
+        picture = self.server.home/'shot.png'
+        picture.write_bytes(PNG)
+        t, u = self.opened('Pictures', 'see ', f'\x1b[200~{picture}\x1b[201~', ' there')
+        u.until('❯ see [Image 1] there')
+        u.send('\x18\x05')
+        u.until('<see [Image 1] there')
+        u.send('put look: [Image 1], not [Image 2]\rdone\r')
+        u.until('❯ look: [Image 1], not [Image 2]')
+        self.wait(u, .8)
+        u.send('\r')
+        self.assertTrue(wait_until(lambda: len(t.runs) == 2 and not t.active(), 15))
+        sent = [i for i in t.items() if i['type'] == 'user_message'][-1]
+        self.assertEqual(len(sent['attachments']), 1)
+        self.assertIn('look: [Image 1], not [Image 2]', sent['text'])
+
+    def test_the_first_message_of_a_new_thread(self):
+        t, u = self.opened('Before', '/new\r')
+        u.until('enter starts')
+        u.send('my story')
+        u.until('my story')
+        u.send('\x18\x05')
+        self.assertIn(str(self.server.repo), u.until('<my story'))
+        u.send('more , told in full\rdone\r')
+        u.until('my story, told in full')
+        self.assertNotIn('T3 threads', u.screen.text())
+        self.wait(u, .8)
+        u.send('\r')
+        u.until('Echo: my story, told in full', 20)
+
+    def test_only_the_shell_knows_the_editor(self):
+        home = self.server.home/'shell-home'
+        home.mkdir()
+        shell = home/'sh'
+        shell.write_text(f'#!/bin/sh\necho hello from rc\n'
+                         f'export VISUAL="{self.editor} -y" PATH="$PATH:/only/there"\n'
+                         f'shift; exec /bin/sh -c "$1"\n')
+        shell.chmod(0o755)
+        t, u = self.opened('Asked', 'words', VISUAL='', EDITOR='', SHELL=str(shell))
+        u.send('\x18\x05')
+        self.assertIn("['-y']", u.until('<words'))
+        u.send('quit\r')
+        u.until('❯ words')
+        t, u = self.opened('Unknown', 'words', VISUAL='/no/such -x', EDITOR='', SHELL='/bin/false')
+        u.send('\x18\x05')
+        u.until('No editor: /no/such is not there')
+        u.until('❯ words')
+
+
 class Questions(Case):
     SOON, HERE = 'You can answer in a moment', '↑↓ to move'
 
@@ -1770,6 +2142,61 @@ class Questions(Case):
             self.assertEqual(len(t.pending()), 1)
             u.send('\x1b')
             u.until('Stopped')
+
+
+class OtherMachine(Case):
+    """Its threads in ctrl-p, with a stand-in for ssh and for WezTerm"""
+
+    def setUp(self):
+        self.home, self.bin = self.server.home, self.server.home/'.claude/bin'
+        self.bin.mkdir(parents=True, exist_ok=True)
+        if not (self.bin/'cc-far').exists():
+            (self.bin/'cc-far').symlink_to(REPO/'bin/cc-far')
+        self.script(self.server.bin/'ssh', r"""echo "$*" >>"$HOME/ssh.log"
+[[ -e $HOME/away ]] && { echo 'ssh: no route' >&2; exit 255; }
+printf 'mcp:bb-4d5e6f\tsid\tgear-mill\tbusy\twork\t/x/shop\t%s\t2\n' "$(date +%s)"
+""")
+        self.script(self.bin/'wzcli', """echo "$*" >>"$HOME/mux.log"
+case $1 in list) echo '[]' ;; spawn) echo 101 ;; esac
+""")
+        (self.home/'.config/wezterm').mkdir(parents=True, exist_ok=True)
+        (self.home/'.config/wezterm/t3-far').write_text('pc box\n')
+        for name in 'away', 'ssh.log', 'mux.log':
+            (self.home/name).unlink(missing_ok=True)
+
+    def script(self, path, text):
+        path.write_text('#!/bin/bash\n' + text)
+        path.chmod(0o755)
+
+    def log(self, name):
+        path = self.home/name
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_listed_and_opened_in_a_tab(self):
+        t = self.server.start('hello', 'Near')
+        u = self.ui(t.id, size=(30, 110), env={'WEZTERM_PANE': '7'})
+        u.until('Echo: hello')
+        self.assertEqual(self.log('ssh.log'), [])
+        u.send('\x10')
+        u.until(lambda s: 'gear-mill@pc' in s and 'busy' in s)
+        u.send('mill@p')
+        u.until(lambda s: 'gear-mill@pc' in s and 'New thread' not in s)
+        self.assertEqual(len(self.log('ssh.log')), 1)
+        u.send('\r')
+        u.until('gear-mill@pc is in a tab of its own')
+        self.assertRegex('\n'.join(self.log('mux.log')),
+                         r'spawn --pane-id 7 -- .*/cc-far show mcp:bb-4d5e6f\n'
+                         r'activate-pane --pane-id 101')
+        u.until('Echo: hello')
+        self.assertEqual(u.screen.unknown, [])
+
+    def test_away_it_is_said_and_the_rest_works(self):
+        (self.home/'away').touch()
+        self.server.start('hello', 'Near too')
+        u = self.ui('--pick')
+        u.until(lambda s: 'pc not reached: ssh: no route' in s and 'Near too' in s)
+        u.send('near too\r')
+        u.until('Echo: hello')
 
 
 class Faults(Case):

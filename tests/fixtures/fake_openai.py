@@ -1,7 +1,8 @@
 """A stand-in for the Responses API, for a real Codex in a T3 under test: no network, no model.
 `run COMMAND` calls the shell once and says what came back, `js CODE` any tool, `patch` changes
-notes.txt and adds new.txt, `slow` answers for ten seconds,
-anything else is an echo. Requests go to $HOME/fake-openai.log."""
+notes.txt and adds new.txt, `slow` answers for ten seconds, `call [[NAMESPACE.TOOL, INPUT], ...]`
+uses these directly, one after the other, as Codex's own agents need, anything else is an echo.
+Requests go to $HOME/fake-openai.log."""
 import json
 import os
 import re
@@ -27,6 +28,12 @@ PATCH = '''*** Begin Patch
 
 def text_of(item):
     return ''.join(c.get('text', '') for c in item.get('content') or [] if isinstance(c, dict))
+
+
+def task_of(item):
+    """What an agent of Codex's own was given by the one it works for"""
+    return ''.join(c.get('encrypted_content') or '' for c in item.get('content') or []
+                   if isinstance(c, dict))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -59,7 +66,9 @@ class Handler(BaseHTTPRequestHandler):
         ask = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
         items = ask.get('input') or []
         users = [text_of(i) for i in items if i.get('role') == 'user']
-        said = users[-1] if users else ''
+        at = max((n for n, i in enumerate(items) if i.get('role') == 'user' or task_of(i)),
+                 default=-1)
+        said = (task_of(items[at]) or text_of(items[at])) if at >= 0 else ''
         done = items[-1].get('type', '').endswith('_output') if items else False
         images = [c['image_url'][:22] for i in items for c in i.get('content') or []
                   if isinstance(c, dict) and c.get('type') == 'input_image']
@@ -88,7 +97,13 @@ class Handler(BaseHTTPRequestHandler):
             code = words[3:]
         elif words.startswith('patch'):
             code = f'text(await tools.apply_patch({json.dumps(PATCH)}))'
-        if code and not done:
+        calls = json.loads(words[5:]) if words.startswith('call ') else []
+        calls = calls[sum(i.get('type', '').endswith('_output') for i in items[at:]):]
+        if calls:
+            space, _, name = calls[0][0].rpartition('.')
+            out = {'type': 'function_call', 'call_id': 'call_' + uuid.uuid4().hex, 'id': 'fc_' + rid[5:],
+                   'name': name, 'namespace': space, 'arguments': json.dumps(calls[0][1])}
+        elif code and not done:
             out = {'type': 'custom_tool_call', 'call_id': 'call_' + uuid.uuid4().hex, 'id': 'ctc_' + rid[5:],
                    'name': 'exec', 'namespace': 'functions', 'status': 'completed', 'input': code}
         else:
@@ -101,6 +116,8 @@ class Handler(BaseHTTPRequestHandler):
             got = items[-1].get('output') if done else ''
             got = got if isinstance(got, str) else '\n'.join(c.get('text', '') for c in got)
             reply = 'Got: ' + got if done else 'Echo: ' + said
+            if said.startswith('Predict the human'):  # after `hint` a next prompt, else none
+                reply = 'check the tests' if any(u.startswith('hint') for u in users[-2:]) else ''
             out = {'type': 'message', 'role': 'assistant', 'id': 'msg_' + rid[5:],
                    'content': [{'type': 'output_text', 'text': reply}]}
         event('response.output_item.done', item=out, output_index=0)

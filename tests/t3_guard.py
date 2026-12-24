@@ -141,15 +141,19 @@ class Guard(Scratch):
 
     def test_registered_once(self):
         text = (REPO/'setup.sh').read_text()
-        prog = text.split('jq --arg home "$HOME" \'', 1)[1].split('\n\' "$settings"', 1)[0]
-        out = '{}'
-        for _ in range(2):
-            out = subprocess.run(['jq', '--arg', 'home', str(self.home), prog], input=out,
-                                 capture_output=True, text=True, check=True).stdout
-            groups = json.loads(out)['hooks']['UserPromptSubmit']
-            mine = [h for g in groups for h in g['hooks'] if 'cc-t3-guard' in h['command']]
-            self.assertEqual(mine, [dict(
-                type='command', command='"$HOME/.claude/hooks/cc-t3-guard.sh"', timeout=5)])
+        prog = text.split('jq --arg home "$HOME" --arg os "$(uname)" \'', 1)[1].split(
+            '\n\' "$settings"', 1)[0]
+        for system, guards in (('Linux', 0), ('Darwin', 1)):
+            out = '{}'
+            for _ in range(2):
+                out = subprocess.run(['jq', '--arg', 'home', str(self.home), '--arg', 'os', system,
+                                      prog], input=out, capture_output=True, text=True,
+                                     check=True).stdout
+                groups = json.loads(out)['hooks']['UserPromptSubmit']
+                mine = [h for g in groups for h in g['hooks'] if 'cc-t3-guard' in h['command']]
+                self.assertEqual(mine, [dict(
+                    type='command', command='"$HOME/.claude/hooks/cc-t3-guard.sh"', timeout=5)])
+                self.assertEqual(out.count('cc-pkill-guard'), guards)
 
 
 class Board(Scratch):
@@ -318,6 +322,28 @@ class Pace(Scratch):
                            capture_output=True, text=True, timeout=10)
         self.assertEqual(r.stderr, '')
         return r.stdout
+
+    def test_each_account_against_its_own_window(self):
+        put(self.cc/'accounts', 'work ~/.claude me@work.example *\nhome ~/.claude-home h@h.example\n')
+        put(self.cc/'account-limits', 'work * 5h 90\n')
+        # 60% of the window is gone
+        def line(work, home, *args, left=7200):
+            for name, used in (('', work), ('-home', home)):
+                put(self.cc/f'cache/rate-limits{name}',
+                    f'{self.now}\t{used}\t{self.now + left}\t20\t{self.week}\t-\n')
+            r = subprocess.run([REPO/'bin/cc-pace', self.home, *args], env=self.env,
+                               capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.stderr, '')
+            return r.stdout
+        self.assertEqual(line(78, 80), '')
+        self.assertIn('home 80/100%, target 80, on target', line(78, 80, '-v'))
+        out = line(82, 18)
+        self.assertIn('work 82/90%, target 80, over: start nothing new', out)
+        self.assertIn('home 18/100%, target 80, under: room for 62', out)
+        out = line(90, 88, left=3600)
+        self.assertIn('work 90/90%, target 90, spent', out)
+        self.assertIn('home 88/100%, target 100, under: room for 12', out)
+        self.assertIn('target 20, under: room for 20 (not started', line(50, 50, left=-60))
 
     def test_newer_t3_figures(self):
         out = self.pace(self.account())

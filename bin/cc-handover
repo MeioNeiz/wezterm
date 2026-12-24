@@ -854,6 +854,8 @@ file="$OUT/$first_name-$stamp.md"
 : >"$file"
 
 {
+	# /branch titles its copy with the first ~100 characters of the first prompt
+	printf '%s, continued\n\n' "${new_name:-$first_name}"
 	if ((${#targets[@]} > 1)); then
 		printf '# Handover from %s sessions\n\n' "${#targets[@]}"
 	else
