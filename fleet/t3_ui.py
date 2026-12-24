@@ -29,6 +29,7 @@ from t3_input import Editor, Keys, drawn, flat  # noqa: E402
 from t3_accounts import (  # noqa: E402
     Accounts, colour as identity_colour, named_colour, pins)
 from t3_setup import ACCESS, COMMANDS, SURE, Setup, effort, is_command  # noqa: E402
+from t3_find import Find  # noqa: E402
 from t3_lists import Lists  # noqa: E402
 from t3_read import UNREAD, Reading, letters, row_after  # noqa: E402
 from t3_select import Select  # noqa: E402
@@ -99,7 +100,8 @@ HELP = '''**Sending**
 - /restart: this window on the newest version. Left alone for a while it does so by itself
 - ctrl-t: review file changes. a: all turns. tab: next file. esc: back
 - ctrl-o: tool output and reasoning in full
-- ctrl-p: threads. ctrl-g: previous. ctrl-x: toggle thread list. ctrl-l: redraw
+- ctrl-p: threads. Typing finds them by name, archived ones too, and by what was said in them
+- ctrl-g: previous. ctrl-x: toggle thread list. ctrl-l: redraw
 - ? in an empty box, or /help: this page
 - /: commands and skills, @: files, as you type. Enter or tab takes the one marked, esc closes
 - @ in an empty box: agents too, for a message to one. @@ types a literal @. ctrl-n: messages
@@ -246,7 +248,7 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 ID = re.compile(rf'(\s*)[\'"`]?\b((?:[\w-]+:)*{UUID}(?::[\w-]+)*)[\'"`]?')
 
 
-class App(Setup, Select, Lists, Reading, Update, Images):
+class App(Setup, Select, Lists, Find, Reading, Update, Images):
     def __init__(self, client, want=None, mail=None):
         self.client, self.want, self.mail = client, want, mail
         self.events = queue.SimpleQueue()
@@ -275,6 +277,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         self.mouse = True
         self.setup_select()
         self.setup_lists()
+        self.setup_find()
         self.setup_reading()
         self.setup_update()
         self.setup_images()
@@ -289,6 +292,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         self.forms = {}  # how far each question form was filled in, by request
         self.leave_until = self.stop_until = 0
         self.stopping = self.stopped = self.cold = None
+        self.costs = self.back = False  # what the question about `cold` says it does
         self.wake = None, 0  # the cold thread alt-q was refused for, and till when it may ask again
         self.given, self.stop_next = set(), set()  # message ids
         self.seeded = {}  # threads T3 is writing a title for: the one they have till then
@@ -670,7 +674,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
                 try:
                     self.open(self.shell.find(self.want)['id'])
                 except ValueError as error:
-                    self.picker = True
+                    self.picker, self.missed = True, self.want
                     self.say(str(error), 30)
                 self.want = None
         elif self.thread and name == self.stream(self.thread):
@@ -771,7 +775,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         message = {'cid': new_id('cc-t3-ui:'), 'mid': new_id(), 'text': text,
                    'mode': {'type': 'queue_after_active'}, 'held': held,
                    'now': now and not t.pending(),
-                   'state': 'sending', 'cold': self.cold == text or
+                   'state': 'sending', 'back': self.cold == text and self.back,
+                   'cold': self.cold == text and self.costs or
                    bool(self.warned) and self.warned == (t.id, t.next_session()[0])}
         if message['now']:
             self.eager.update(self.behind)
@@ -904,14 +909,19 @@ class App(Setup, Select, Lists, Reading, Update, Images):
             intent['titleSeed'] = self.seeded[t.id] = message['seed']
         tid, guard = self.thread.id, self.guard(message['cold'])
         given = message['text']  # an image that fails is taken out of the message's own
+        archived = self.archived()
 
         def run():
             text = self.once_read(given)
             # A repeat of a command T3 may already have is not a new message to refuse
             if not message.get('tried'):
                 guard()
+                if archived and not message.get('back'):
+                    raise t3_safety.Refused('archived', 'archived')
             if 'attachments' not in message:
                 message['attachments'] = self.hand_over(tid, message['mid'], text)
+            if archived:
+                self.unarchive(tid, message)
             if message.get('held'):
                 self.release(tid)
                 message['held'] = False
@@ -937,13 +947,15 @@ class App(Setup, Select, Lists, Reading, Update, Images):
                 self.given.discard(message['mid'])
                 self.stop_next.discard(message['mid'])
                 self.put_back(message['text'])
-                if isinstance(result, t3_safety.Refused) and result.kind == 'cold':
+                if isinstance(result, t3_safety.Refused) and result.kind in ('cold', 'archived'):
                     # Confirmation belongs only to the rejected draft. The user
                     # may have typed more while the guard was running.
                     self.cold, self.sure_at = message['text'], time.monotonic() + SURE
+                    self.costs, self.back = result.kind == 'cold', archived
                     self.dirty = True
                 else:
-                    self.say(f'not sent: {result}', 30)
+                    out = ', but the thread is out of the archive now' * bool(message.get('out'))
+                    self.say(f'not sent{out}: {result}', 30)
         self.do(run, lambda r: (message.update(tried='unsure') if message.get('tried')
                                 and isinstance(r, Uncertain) else None, done(r)))
 
@@ -2021,7 +2033,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         elif value == 'c-t':
             self.changes()
         elif value == 'c-g':
-            if self.previous and self.previous in self.shell.threads:
+            if self.previous and (self.previous in self.shell.threads or
+                                  self.previous in self.archive.threads):
                 self.open(self.previous)
             else:
                 other = next((t for t in self.shell.rows() if self.thread and
@@ -2138,7 +2151,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         """The threads, after a None that stands for a new one"""
         words = ' '.join(self.filter.text.lower().split())
         new = [None] if 'new thread'.startswith(words) and self.shell.loaded else []
-        return new + self.shell.rows(self.filter.text)
+        return new + self.shell.rows(self.filter.text) + self.further()
 
     def first_pick(self):
         rows = self.picks()
@@ -2463,6 +2476,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
     def header(self, w):
         t = self.thread
         colour, word = STATES[t.state()] if t.loaded else (FAINT, 'loading')
+        if self.archived() and word == 'idle':
+            colour, word = FAINT, 'archived'
         if t.ended or self.link is not True:
             colour, word = RED, clean(t.ended or 'no link to T3')
         elif self.starting:
@@ -2787,6 +2802,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         return self.box(self.editor, h, w, FAINT if self.focus else self.accent(),
                         'Press up to edit queued messages'
                         if self.to_edit() and not self.cleared_last() else
+                        self.only_read() if self.archived() else
                         'Message' if not self.thread.active() else 'Message, read in this turn'
                         if self.reads_now() else 'Message, queued after this turn')
 
@@ -2864,7 +2880,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
             items = [i for i in items if i.get('requestId') not in asked]
         if not t.loaded:
             # Do not move a saved scroll anchor before the first snapshot.
-            title = clean(self.shell.threads.get(t.id, t.thread).get('title') or t.id)
+            row = self.shell.threads.get(t.id) or self.archive.threads.get(t.id) or t.thread
+            title = clean(row.get('title') or t.id)
             shown = [f' {DIM}Opening {fit(title, w - 10)}…{RESET}']
             if history > 1:
                 shown += [FAINT + ANSI.sub('', row) + RESET
@@ -2948,7 +2965,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
             return f' {RED}{fit(clean(text), w - 2)}{RESET}'
         t = self.thread
         if not self.recipient and not self.focus and self.cold and self.cold == self.editor.text:
-            text = 'Enter again to send · Reloading this chat uses extra quota'
+            text = f"Enter again to {'unarchive and ' * self.back}send" + \
+                ' · Reloading this chat uses extra quota' * self.costs
             return f' {YELLOW}{fit(text, w - 2)}{RESET}'
         if self.recipient and self.recipient.get('told'):
             text = 'The first version was sent · enter sends this one too · esc back'
@@ -3075,10 +3093,12 @@ class App(Setup, Select, Lists, Reading, Update, Images):
                 mark = f'{USER_BG}{BLUE}▎' if i == self.picked else ' '
                 out.append(f'{mark} {BLUE}+ New thread' + ' ' * max(0, size - 14) + RESET)
                 continue
-            out.append(self.thread_row(t, size, i == self.picked, size >= 55))
+            draw_row = self.found_row if t.get('archivedAt') or t.get('quote') else self.thread_row
+            out.append(draw_row(t, size, i == self.picked, size >= 55))
         if not any(rows):
             word = self.link if self.link is not True else 'Loading…' if not self.shell.loaded \
-                else 'No thread matches' if self.filter.text else 'T3 has no threads yet'
+                else 'Looking in what was said…' if self.looking() else 'No thread matches' \
+                if self.filter.text else 'T3 has no threads yet'
             out.append(f'   {FAINT}{fit(clean(word), size - 4)}{RESET}')
         note = self.copied_note() or (
             self.notice if self.notice and time.time() < self.notice_until else '')
@@ -3178,6 +3198,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         while self.running:
             now = time.monotonic()
             self.poll_mail(now)
+            self.look(now)
             self.changed()
             self.update(now)
             if self.pane_link:
@@ -3207,7 +3228,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
                 else 0.25
             if self.dirty:
                 wait = min(wait, max(0, painted + 0.033 - time.monotonic()))
-            if self.pulling():
+            if self.pulling() or self.looking():
                 wait = min(wait, 0.05)
             if not self.events.empty():
                 wait = 0

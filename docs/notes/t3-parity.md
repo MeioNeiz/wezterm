@@ -61,7 +61,12 @@ app-server built from codex 0.180.0's own schema, so it shows what T3 sends, not
 - **Search**: `{query, limit}`, 2 to 200 characters, gives threadId, snippet, messageId. Titles
   do not match: filter those from the shell. One thread: `{threadId, query, index}` gives
   totalMatches and entryIds, the ids of items
-- **Archived** threads: `orchestration.getArchivedShellSnapshot {}`. Sending to one is refused
+- That search leaves out archived threads. It gives one hit a thread, and needs a word of three
+  letters
+- **Archived** threads: `orchestration.getArchivedShellSnapshot {}`, rows as in the shell.
+  `subscribeThread` reads one like any other. Sending to one is refused until `thread.unarchive`,
+  which starts nothing: the next message goes on in the same session. Archiving cancels its queue
+- A call T3 does not know is only an error, the connection stays
 - **Fork**: `{sourceThreadId, targetThreadId (we make it), sourcePoint, title, sideChat?}`, point
   `{type: latest_stable}` or `{type: run, runId}`. Native fork at both, for Claude and Codex
 - **Rollback**: `{scopeId, checkpointId, restoreFiles}` from the thread's `checkpoints`. The

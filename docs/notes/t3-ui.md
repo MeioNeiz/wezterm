@@ -127,4 +127,5 @@ not. It was 37/47 before a key redrew only the box. WezTerm's own drawing is not
   itself only
 - A permission to change a file shows the file's name, not the change
 - An image in an answer to a question or in a message to an agent, or from a Mac's clipboard
-- Rollback, fork, archived threads, a subagent's own thread, history search across threads
+- Rollback, fork, a subagent's own thread, putting a thread in the archive
+- Ctrl-r over all threads: T3's search gives an excerpt of the best hit in each, not the messages

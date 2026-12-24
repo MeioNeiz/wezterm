@@ -624,7 +624,7 @@ class Shell:
             rows = [t for t in rows if word in ' '.join((
                 t['title'], fold(t['title']), self.project(t), t['id'], 't3:' + t['id'][-6:],
                 (t.get('modelSelection') or {}).get('model') or '',
-                shell_state(t))).lower()]
+                'archived' if t.get('archivedAt') else shell_state(t))).lower()]
         return sorted(rows, key=lambda t: t.get('updatedAt') or '', reverse=True)
 
     def project(self, thread):

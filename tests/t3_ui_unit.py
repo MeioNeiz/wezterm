@@ -462,6 +462,7 @@ class Composer(unittest.TestCase):
         app.thread.active.return_value = None
         app.thread.queued.return_value = []
         app.thread.runs = app.thread.turnItems = {}
+        app.thread.thread = {}
         app.guard = Mock(return_value=Mock())
         app.editor.set('hello')
 
@@ -4068,6 +4069,332 @@ class Listing(Sample):
         start = time.perf_counter()
         self.assertEqual(closest(paths, 'file_777')[0], 'src/1/deep/file_777.py')
         self.assertLess(time.perf_counter() - start, 0.5)
+
+
+class Found(Sample):
+    """What ctrl-p finds besides the listed threads"""
+
+    def app(self, archived=(), quotes=()):
+        app = super().app()
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = patch.dict(os.environ, HOME=home.name)
+        env.start()
+        self.addCleanup(env.stop)
+        self.transfers = Path(home.name)/'.codex/fleet/transfers'
+        self.transfers.mkdir(parents=True)
+        self.asked, self.quotes, self.now = [], list(quotes), 100
+        sample = app.client.data[demo_id('claude')]
+        self.rows = [dict(sample['thread'], id=f'thread:{title}', title=title, projectId='meio',
+                          archivedAt=stamp(50), latestUserMessageAt=stamp(ago), itemCount=3)
+                     for title, ago in archived]
+        provider = dict(id='p', driver='claudeAgent', nativeThreadRef=dict(nativeId=SID))
+        for row in self.rows:
+            app.client.data[row['id']] = dict(sample, thread=row, runs=[], messages=[],
+                                              providerThreads=[provider])
+
+        def call(tag, payload, timeout):
+            self.asked.append((tag.split('.')[1], payload.get('query')))
+            if tag.endswith('getArchivedShellSnapshot'):
+                return dict(threads=self.rows, projects=[dict(id='meio', title='MeioSim')])
+            return dict(matches=self.quotes)
+        app.client.call = call
+        return app
+
+    def quote(self, tid, text, source='user'):
+        return dict(threadId=tid, source=source, snippet=text, messageCreatedAt=stamp(100))
+
+    def work(self, app, later=1):
+        """The loop, that much later, and the worker's answers"""
+        self.now += later
+        app.look(self.now)
+        while not app.list_jobs.empty():
+            run, done = app.list_jobs.get()
+            try:
+                result = run()
+            except Exception as error:
+                result = error
+            done(result)
+
+    def pick(self, app, words):
+        app.key('key', 'c-p')
+        self.work(app)
+        app.key('text', words)
+        app.look(self.now)
+
+    def titles(self, app):
+        return [t['title'] for t in app.picks() if t]
+
+    def test_archived_ones_come_by_name_below_the_others(self):
+        app = self.app([('gear plan', 9000), ('Gear notes', 80), ('Pond', 70),
+                        ('gear, never begun', 60)])
+        self.rows[3]['itemCount'] = 0
+        app.key('key', 'c-p')
+        before = self.titles(app)
+        self.work(app)
+        self.assertEqual(self.titles(app), before, 'only once something is typed')
+        app.key('text', 'gear')
+        self.assertEqual(self.titles(app), ['Gear search', 'Gear search', 'Gear notes', 'gear plan'])
+        shown = '\n'.join(self.plain(app))
+        self.assertRegex(shown, r'▫ gear plan +MeioSim  archived +2h')
+        app.filter.set('archived')
+        self.assertEqual(self.titles(app), ['Pond', 'Gear notes', 'gear plan'])
+        # One that is listed again by now is not here twice
+        app.shell.threads[self.rows[2]['id']] = self.rows[2]
+        app.filter.set('pond')
+        self.assertEqual(self.titles(app), ['Pond'])
+
+    def test_who_has_the_work_of_one_that_was_handed_over(self):
+        app = self.app([('mill-old', 90), ('mill-old2', 80), ('Pond', 70)])
+        first, second, third = (r['id'] for r in self.rows)
+        for sid, source, to, state in (('a', first, second, 'accepted'),
+                                       ('c', third, first, 'pending'),
+                                       ('b', second, demo_id('claude'), 'accepted')):
+            (self.transfers/sid).write_text(json.dumps(dict(
+                state=state, thread=to, threads={sid: source}, names={sid: 'mill'})))
+        (self.transfers/'d').write_text('{')
+        (self.transfers/'e').write_text(json.dumps(dict(state='accepted', names={'e': 'native'})))
+        self.pick(app, 'archived')
+        shown = '\n'.join(self.plain(app))
+        self.assertRegex(shown, r'mill-old +handed over to @gear-search')
+        self.assertRegex(shown, r'mill-old2 +handed over to @gear-search')
+        self.assertRegex(shown, r'Pond +MeioSim  archived')
+        app.open(first)
+        self.process(app)
+        self.assertIn('Handed over to @gear-search, only to read', '\n'.join(self.plain(app)))
+        # One whose heir is gone from T3 has the name it was handed over under
+        app.shell.threads.pop(demo_id('claude'))
+        self.assertEqual(app.heir(first), 'mill')
+
+    def test_what_was_said_comes_last_and_moves_nothing(self):
+        app = self.app([('gear plan', 90)])
+        second, codex = demo_id('second'), demo_id('codex')
+        self.quotes = [self.quote(codex, 'one more gear'),
+                       self.quote(second, 'by its title already'),
+                       self.quote('thread:a subagent', 'gear'),
+                       self.quote(demo_id('permission'), 'the gear is ' + 'long ' * 60, 'assistant')]
+        self.pick(app, 'gear')
+        listed = self.titles(app)
+        app.key('key', 'down')
+        app.key('key', 'down')
+        here = app.picks()[app.picked]
+        self.work(app)
+        self.assertEqual(self.titles(app)[:len(listed)], listed)
+        self.assertEqual([t['id'] for t in app.picks()[len(listed):]],
+                         [codex, demo_id('permission')])
+        self.assertEqual(app.picks()[app.picked], here)
+        shown = '\n'.join(self.plain(app))
+        self.assertRegex(shown, r'“ .+  ❯ one more gear +1m')
+        self.assertRegex(shown, r'“ .+  the gear is long')
+        self.assertEqual(self.asked, [('getArchivedShellSnapshot', None), ('searchThreads', 'gear')])
+
+    def test_t3_is_asked_after_a_pause_and_a_late_answer_is_not_shown(self):
+        app = self.app()
+        codex = demo_id('codex')
+        self.quotes = [self.quote(codex, 'the zebra')]
+        self.pick(app, 'ze')
+        self.work(app)
+        self.assertEqual(len(self.asked), 1, 'too short')
+        app.key('text', 'b')
+        app.look(self.now)
+        app.look(self.now + .1)
+        self.assertTrue(app.list_jobs.empty(), 'he may still type')
+        self.assertIn('Looking in what was said…', '\n'.join(self.plain(app)))
+        app.look(self.now + .2)
+        run, done = app.list_jobs.get_nowait()
+        app.key('text', 'ra')
+        app.look(self.now + .3)
+        app.look(self.now + .6)
+        self.assertTrue(app.list_jobs.empty(), 'one at a time')
+        done(run())
+        self.assertEqual(self.titles(app), [], 'that was for other words')
+        self.work(app)
+        self.assertEqual([t['id'] for t in app.picks()], [codex])
+        self.assertEqual([q for _, q in self.asked], [None, 'zeb', 'zebra'])
+        self.work(app)
+        self.assertEqual(len(self.asked), 3)
+
+    def test_the_archive_is_there_before_what_was_said(self):
+        app = self.app([('zebra plan', 90)], [self.quote(demo_id('codex'), 'the zebra')])
+        app.key('key', 'c-p')
+        app.key('text', 'zebra')
+        self.work(app)
+        self.assertEqual(self.titles(app), ['zebra plan'])
+        self.work(app)
+        self.assertEqual(self.titles(app)[0], 'zebra plan')
+        self.assertEqual(len(self.titles(app)), 2)
+        # Each opening looks at the archive again
+        app.key('key', 'esc')
+        self.work(app)
+        self.pick(app, 'zebra')
+        self.assertEqual([tag for tag, _ in self.asked].count('getArchivedShellSnapshot'), 2)
+
+    def test_a_t3_that_knows_neither(self):
+        app = self.app()
+        app.client.call = Mock(side_effect=t3_client.T3Error('T3 refused without a reason'))
+        self.pick(app, 'gear')
+        for _ in range(4):
+            self.work(app)
+        self.assertEqual(self.titles(app), ['Gear search', 'Gear search'])
+        self.assertEqual((app.client.call.call_count, app.notice), (2, ''))
+        app.key('key', 'enter')
+        self.assertFalse(app.picker)
+
+    def test_rows_keep_their_width_and_the_word_in_sight(self):
+        app = self.app([('An archived thread with quite a long title, 日本語 too', 90)])
+        self.quotes = [self.quote(demo_id('codex'),
+                                  'long 日本語 before it ' * 9 + 'the ZEBRA and more ' * 9)]
+        self.pick(app, 'zebra')
+        self.work(app)
+        for size in (24, 40, 54, 55, 84):
+            for t in (*app.picks(), self.rows[0]):
+                row = app.found_row(t, size, True, size >= 55)
+                self.assertEqual(width(row), size, ANSI.sub('', row))
+        self.assertIn('ZEBRA', ANSI.sub('', app.found_row(app.picks()[0], 60, False)))
+
+    def opened(self, title='Pond', refuse=()):
+        """An archived one, open. T3 takes nothing for it before it is out"""
+        app = self.app([(title, 90)])
+        self.done, self.refuse = [], dict(refuse)
+        tid, real = self.rows[0]['id'], app.client.command
+
+        def command(kind, cid=None, **fields):
+            self.done.append((kind, cid))
+            if kind in self.refuse:
+                raise self.refuse.pop(kind)
+            if kind == 'thread.unarchive':
+                app.client.data[tid]['thread'] = dict(self.rows[0], archivedAt=None)
+                app.client.publish(tid)
+            else:
+                self.assertIsNone(app.client.data[tid]['thread']['archivedAt'])
+                real(kind, cid, **fields)
+        app.client.command = command
+        self.pick(app, title)
+        app.key('key', 'enter')
+        self.process(app)
+        self.assertEqual((app.thread.id, app.picker), (tid, False))
+        del app.guard
+        look = patch('t3_safety.holder', return_value=None)
+        look.start()
+        self.addCleanup(look.stop)
+        return app
+
+    def enter(self, app):
+        app.key('key', 'enter')
+        while not app.jobs.empty():
+            run, done = app.jobs.get()
+            try:
+                result = run()
+            except Exception as error:
+                result = error
+            done(result)
+        self.process(app)
+
+    def test_opening_an_archived_one_only_reads(self):
+        app = self.opened()
+        shown = self.plain(app)
+        self.assertIn('● archived', shown[0])
+        self.assertIn('Archived · a message goes on in it, and asks first', '\n'.join(shown))
+        while not app.jobs.empty():
+            app.jobs.get()[0]()
+        self.assertEqual(self.done, [])
+
+    def test_a_message_there_asks_before_it_goes_on(self):
+        app = self.opened()
+        app.key('text', 'go on')
+        self.enter(app)
+        self.assertEqual((self.done, app.editor.text), ([], 'go on'))
+        self.assertIn('Enter again to unarchive and send', app.footer(100))
+        self.assertNotIn('quota', app.footer(100))
+        self.enter(app)
+        self.assertEqual(self.done, [], 'held down')
+        later(app)
+        self.enter(app)
+        self.assertEqual([kind for kind, _ in self.done], ['thread.unarchive', 'message.dispatch'])
+        self.assertNotIn('● archived', self.plain(app)[0])
+
+    def test_a_cold_one_is_asked_about_once(self):
+        app = self.opened()
+        app.thread.runs = {'r': dict(id='r', ordinal=1, status='completed', providerThreadId='p',
+                                     startedAt=stamp(9000), completedAt=stamp(9000))}
+        app.key('text', 'go on')
+        self.enter(app)
+        self.assertIn('Enter again to unarchive and send · Reloading this chat uses extra quota',
+                      app.footer(100))
+        later(app)
+        self.enter(app)
+        self.assertEqual([kind for kind, _ in self.done], ['thread.unarchive', 'message.dispatch'])
+
+    def test_one_that_grew_cold_since_the_question_asks_again(self):
+        app = self.opened()
+        app.key('text', 'go on')
+        self.enter(app)
+        app.thread.runs = {'r': dict(id='r', ordinal=1, status='completed', providerThreadId='p',
+                                     startedAt=stamp(9000), completedAt=stamp(9000))}
+        later(app)
+        self.enter(app)
+        self.assertEqual(self.done, [])
+        self.assertIn('Reloading this chat', app.footer(100))
+
+    def test_one_handed_over_stays_as_it_is(self):
+        app = self.opened()
+        (self.transfers/SID).write_text('{}')
+        app.key('text', 'go on')
+        for _ in range(2):
+            self.enter(app)
+            later(app)
+        self.assertEqual((self.done, app.editor.text), ([], 'go on'))
+        self.assertIn('not sent: this session has been handed over', app.footer(100))
+
+    def test_the_text_is_back_if_it_fails_once_out_of_the_archive(self):
+        app = self.opened(refuse={'message.dispatch': t3_client.T3Error('no room')})
+        app.key('text', 'go on')
+        self.enter(app)
+        later(app)
+        self.enter(app)
+        self.assertEqual(app.editor.text, 'go on')
+        self.assertIn('not sent, but the thread is out of the archive now: no room', app.footer(100))
+        # It is a thread like any other now
+        self.enter(app)
+        self.assertEqual([kind for kind, _ in self.done],
+                         ['thread.unarchive', 'message.dispatch', 'message.dispatch'])
+
+    def test_asked_again_after_a_lost_answer_it_is_the_same_command(self):
+        app = self.opened(refuse={'thread.unarchive': t3_client.Uncertain('dropped')})
+        app.key('text', 'go on')
+        self.enter(app)
+        later(app)
+        app.client.link_up = threading.Event()
+        self.enter(app)
+        self.assertEqual((len(self.done), app.sending[0]['state']), (1, 'unconfirmed'))
+        # Another window has done it meanwhile
+        app.client.data[app.thread.id]['thread'] = dict(self.rows[0], archivedAt=None)
+        self.refuse['thread.unarchive'] = t3_client.T3Error(
+            f'Thread {app.thread.id} is not archived.')
+        app.on_t3('link', False)
+        app.on_t3('link', True)
+        while not app.jobs.empty():
+            run, done = app.jobs.get()
+            done(run())
+        self.assertEqual([kind for kind, _ in self.done],
+                         ['thread.unarchive', 'thread.unarchive', 'message.dispatch'])
+        self.assertEqual(self.done[0], self.done[1])
+
+    def test_a_window_started_for_an_archived_one(self):
+        app = self.app([('Pond', 90)])
+        app.leave()
+        app.thread, app.want, app.shell = None, 'pond', Shell()
+        app.on_t3('shell', dict(kind='snapshot', snapshot=dict(threads=[
+            app.client.data[demo_id('codex')]['thread']], projects=[])))
+        self.assertTrue(app.picker)
+        self.assertIn('no T3 thread "pond"', app.notice)
+        self.work(app)
+        self.assertEqual((app.thread.id, app.picker), (self.rows[0]['id'], False))
+        self.process(app)
+        # And back to it from another
+        app.open(demo_id('codex'))
+        app.key('key', 'c-g')
+        self.assertEqual(app.thread.id, self.rows[0]['id'])
 
 
 class SecondThoughts(Sample):

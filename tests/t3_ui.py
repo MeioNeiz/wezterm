@@ -615,6 +615,66 @@ class Starting(Case):
         self.assertEqual(self.server.watch(row['id']).runs, {})
 
 
+class Archived(Case):
+    def archive(self, text, title):
+        t = self.server.start(text, title)
+        self.assertTrue(settled(t))
+        self.server.client.command('thread.archive', threadId=t.id)
+        self.assertTrue(wait_until(lambda: t.thread.get('archivedAt')))
+        return t
+
+    def test_found_by_name_read_and_gone_on_with(self):
+        here, t = self.server.start('hello', 'Here'), self.archive('mend the fence', 'Pond')
+        first, was = t.sid(), t.thread['archivedAt']
+        u = self.ui(here.id, size=(30, 110))
+        u.until('Echo: hello')
+        u.send('\x10pond')
+        u.until(lambda s: '▫ Pond' in s and 'archived' in s)
+        u.send('\r')
+        u.until(lambda s: 'Echo: mend the fence' in s and '● archived' in s)
+        u.send('go on\r')
+        u.until('Enter again to unarchive and send')
+        self.assertEqual((len(t.runs), t.thread['archivedAt']), (1, was))
+        time.sleep(.7)  # sooner, it is taken for a key held down
+        u.send('\r')
+        u.until(lambda s: 'Echo: go on' in s and '● archived' not in s, 20)
+        self.assertTrue(wait_until(lambda: len(t.runs) == 2 and settled(t)))
+        self.assertEqual((t.sid(), t.thread['archivedAt']), (first, None))
+        self.assertEqual(u.screen.unknown, [])
+
+    def test_found_by_what_was_said(self):
+        here = self.server.start('sell the cart', 'Stall')
+        other, old = self.server.start('buy a zebra', 'Market'), self.archive('lose a zebra', 'Fair')
+        self.assertTrue(settled(here) and settled(other))
+        u = self.ui(here.id, size=(30, 110))
+        u.until('Echo: sell the cart')
+        u.send('\x10zebra')
+        # T3 does not look in archived ones
+        self.assertNotIn('Fair', u.until(lambda s: '“ Market  ❯ buy a zebra' in s))
+        u.send('\r')
+        u.until('Echo: buy a zebra')
+        # By its id, as a handover names it
+        u = self.ui(old.id, size=(30, 110))
+        u.until(lambda s: 'Echo: lose a zebra' in s and '● archived' in s)
+
+    def test_out_of_the_archive_nothing_starts_by_itself(self):
+        t, c = self.server.start('wait', 'Shelf'), self.server.client
+        self.assertTrue(wait_until(lambda: (t.active() or {}).get('status') == 'running'))
+        u = self.ui(t.id, size=(30, 110))
+        u.until('Message, read in this turn')
+        u.send('queued one\t')
+        self.assertTrue(wait_until(t.queued))
+        u.send('\x1b')
+        u.until('Queue held')
+        c.command('thread.archive', threadId=t.id)
+        u.until('● archived')
+        c.command('thread.unarchive', threadId=t.id)
+        self.assertTrue(wait_until(lambda: not t.thread['archivedAt']))
+        time.sleep(1)
+        # T3 has cancelled what was queued when it was archived
+        self.assertEqual([r['status'] for r in t.ordered()], ['interrupted', 'cancelled'])
+
+
 class TwoAccounts(Server):
     """A T3 with a second Claude login, and cc-account's own files to say whose it is"""
 
