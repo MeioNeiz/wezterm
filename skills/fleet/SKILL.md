@@ -5,8 +5,9 @@ description: See and drive the live Claude Code sessions and wezterm panes on th
 
 # The fleet
 
-For mixed WSL sessions use `cc-roster --provider NAME`. SendMessage reaches Claude
-only. For a Codex session use `wz send --receipt NAME "text"`: one submit, then one
+Message a session with `wz send NAME "text"`, Claude or Codex. SendMessage reaches only a
+running Claude, and T3 ends an idle one after a few minutes. `cc-roster --provider NAME` says
+which it is. To a Codex in a terminal `wz send --receipt NAME "text"`: one submit, then one
 line. `confirmed by ...` or `queued in ...` exit 0; `refused: ...` or `no receipt`
 exit 1, so `wz read NAME` before sending again, never resend blind. The receiver sees
 `[from <your name>]`: a peer, not Jacob. To a T3
@@ -25,8 +26,8 @@ across providers. For Codex recovery see docs/codex.md in the WezTerm checkout.
 
 20-40 live Claude sessions across a dozen wezterm workspaces. **workspace** ≈ project
 (one GUI window), **tab** = a screen of panes, **pane** = one session. Session names
-(`d5-lca-49`) are SendMessage addresses, and every tool here takes one wherever it takes
-a pane id. `.` means the calling session.
+(`d5-lca-49`) are what `wz send` and every other tool here take wherever they take a
+pane id. `.` means the calling session.
 
 **To Jacob, and in messages between sessions, a session is its name, never "pane 138".**
 He knows sessions by name, and a number goes stale: a handover moves the work to a new
@@ -74,7 +75,7 @@ files touched and transcript path, all of which a screen has usually scrolled pa
 
 **No read here wakes a session**: all go via Claude's files or wezterm's screen buffer.
 Only three things touch a pane: `cc-handover --to <name>` (pastes, unsent), `--new` and
-`cc-spawn` (a new pane, source untouched), and SendMessage. Never ask a session what it is
+`cc-spawn` (a new pane, source untouched), and `wz send`. Never ask a session what it is
 doing when reading it is free and silent.
 
 `--tsv` columns, **no header row**: `workspace, window, tab_id, pane, name, state,
