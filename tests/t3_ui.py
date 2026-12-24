@@ -747,6 +747,7 @@ class Accounts(Case):
         u.send('/new Who pays\r\r')
         u.until('enter starts it on personal')
         u.until('❯ Who pays')
+        time.sleep(.7)  # sooner, it is taken for a key held down
         u.send('\r')
         u.until(lambda s: 'personal, not third' in s and 'Echo: Who pays' in s, 20)
 

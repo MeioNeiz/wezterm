@@ -461,6 +461,7 @@ class Composer(unittest.TestCase):
         app.thread, app.drafts, app.link = Mock(loaded=True, ended=False), Mock(), True
         app.thread.active.return_value = None
         app.thread.queued.return_value = []
+        app.thread.runs = app.thread.turnItems = {}
         app.guard = Mock(return_value=Mock())
         app.editor.set('hello')
 
@@ -474,6 +475,7 @@ class Composer(unittest.TestCase):
 
     def test_cold_confirmation_disappears_at_send(self):
         self.refused()
+        later(self.app)
         self.app.submit()
         self.assertNotIn('Enter again', self.app.footer(80))
         self.assertIn('Sending', self.app.footer(80))
@@ -495,6 +497,11 @@ class Composer(unittest.TestCase):
         _, done = self.app.jobs.get_nowait()
         done(t3_safety.Refused('cold', 'expired'))
         self.assertNotIn('expired', self.app.footer(80))
+
+
+def later(app):
+    """A second press is taken for one that is meant only after a moment"""
+    app.sure_at, app.last_press = 0, (None, 0)
 
 
 class Sample(unittest.TestCase):
@@ -2067,6 +2074,9 @@ class Starting(Started):
                 app.launch()
                 self.assertIsNone(self.launches(app))
         app.key('key', 'enter')
+        self.assertEqual((self.launches(app), app.editor.text), (None, 'words'), 'held down')
+        later(app)
+        app.key('key', 'enter')
         self.assertEqual(self.launches(app)[2]['instanceId'], 'claudeAgent')
 
     def launches(self, app):
@@ -2081,6 +2091,7 @@ class Starting(Started):
         app.key('key', 'enter')
         self.assertIsNone(self.launches(app))
         self.assertEqual((app.starting['state'], app.editor.text), ('failed', 'fast'))
+        later(app)
         app.key('key', 'enter')
         self.assertEqual(self.launches(app)[2]['instanceId'], 'claudeAgent')
 
@@ -2455,6 +2466,9 @@ class Starting(Started):
         self.assertNotIn('New Codex', app.footer(100))
         app.editor.set('/model astra')
         self.slash(app, '/model astra')
+        self.assertIn('New Codex', app.footer(100), 'held down')
+        later(app)
+        self.slash(app, '/model astra')
         self.assertEqual(app.notice, 'Now Astra high')
         self.assertEqual(app.thread.thread['modelSelection'], dict(
             instanceId='codex', model='gpt-6.3-astra',
@@ -2467,6 +2481,7 @@ class Starting(Started):
         app.key('text', 'opus')
         app.key('key', 'enter')
         self.assertIn('Back to its Claude session', app.footer(100))
+        later(app)
         app.key('key', 'enter')
         self.run_jobs(app)
         self.assertEqual(app.notice, 'Now Opus 5.6 high')
@@ -2810,7 +2825,7 @@ class Recall(Busy):
         app = self.running()
         app.thread.runs['run']['userMessageId'] = 'm'
         app.thread.messages['m'] = dict(id='m', text='/compact', createdBy='user')
-        self.assertEqual(self.sent(app, 'enter'), [False])
+        self.assertEqual(self.asked(app, 'one'), [('message.dispatch', 'one', None)])
 
     def test_one_queued_behind_a_turn_is_handed_over_once_a_turn(self):
         for key, asks in (('enter', ['run', 'next']), ('tab', [])):
@@ -3242,6 +3257,48 @@ class Recall(Busy):
                 type='user', timestamp=at, message=dict(content='do it'))))).start()
             self.assertEqual(t3_link.unread('sid', asked[:1]), [])
 
+    def test_what_is_typed_right_after_a_stop_keeps_its_order(self):
+        """Not into the turn T3 is about to end, but into the one that comes then"""
+        now = datetime.now(timezone.utc)
+        for source, ago, status, waits in (('provider', 1, 'interrupted', True),
+                                           ('provider', 60, 'interrupted', False),
+                                           ('provider', 1, 'completed', False),
+                                           ('web', 1, 'interrupted', False)):
+            app, told = self.running(), []
+            app.thread.runs['run'].update(status=status, completedAt=(
+                now - timedelta(seconds=ago)).isoformat())
+            app.thread.runs['left'] = dict(id='left', ordinal=8, status='running',
+                                           userMessageId='l', startedAt=now.isoformat())
+            app.thread.messages['l'] = dict(id='l', text='Background task completed.',
+                                            createdBy='agent', creationSource=source)
+            app.guard = lambda *a: lambda: None
+            app.do = lambda run, done: done(self.tried(run))
+            app.client.command = lambda kind, *a, **kw: told.append(
+                (kind, kw.get('text') or kw.get('targetRunId'), kw.get('deliveryIntent')))
+            for text, key in (('one', 'enter'), ('two', 'c-enter')):
+                app.key('text', text)
+                app.key('key', key)
+            given = [t for t in told if t[0] == 'message.dispatch']
+            self.assertEqual(given[0], ('message.dispatch', 'one', None if waits else 'auto'))
+            self.assertEqual('run.interrupt' in [t[0] for t in told], False)
+            for n, mid in enumerate(list(app.eager)):
+                app.thread.runs[mid] = dict(id=mid, ordinal=9 + n, status='queued', queuePosition=n,
+                                            userMessageId=mid)
+            del told[:]
+            app.hurry()
+            self.assertEqual(bool(told), not waits, (source, ago, status))
+            app.thread.runs['left']['status'] = 'completed'
+            first, second = app.eager
+            app.thread.runs[first]['status'] = 'starting'
+            del told[:]
+            app.hurry()
+            self.assertEqual(told, [('queued-message.promote-to-steer', first, None)])
+        for ago, intent in (1, None), (60, 'auto'):
+            app = self.running()  # Claude's own turn does not show yet
+            app.thread.runs['run'].update(status='interrupted', completedAt=(
+                now - timedelta(seconds=ago)).isoformat())
+            self.assertEqual([t[2] for t in self.asked(app, 'one', 'two')], [None, intent])
+
     def test_a_cold_session_is_woken_by_alt_q_only_when_asked_twice(self):
         app, told = self.queue('one', app=self.app(), queueHeld=True), []
         app.do = lambda run, done: done(self.tried(run))
@@ -3257,6 +3314,7 @@ class Recall(Busy):
         app.wake = 'another', time.time() + 8
         app.key('key', 'm-q')
         self.assertEqual(told, [], 'asked for another thread')
+        later(app)
         app.key('key', 'm-q')
         self.assertEqual(told, ['queue.resume'])
         app.guard = lambda allow_cold=False: Mock(side_effect=t3_safety.Refused('hold', 'on hold'))
@@ -3264,10 +3322,90 @@ class Recall(Busy):
         self.assertEqual(told, ['queue.resume'])
         self.assertIn('not resumed: on hold', '\n'.join(self.plain(app)))
 
+    def test_a_key_held_down_is_no_second_press(self):
+        cold = t3_safety.Refused('cold', 'cold')
+        for key, sent in ('m-q', 'queue.resume'), ('enter', 'message.dispatch'):
+            for wait in 0, .3, .7:  # until the window knows it is cold
+                app, told, clock = self.app(), [], [100]
+                if key == 'm-q':
+                    self.queue('one', app=app, queueHeld=True)
+                jobs = []
+                app.do = lambda run, done: jobs.append((clock[0], run, done))
+                app.client.command = lambda kind, *a, **kw: told.append(kind)
+                app.guard = lambda allow_cold=False: Mock(side_effect=None if allow_cold else cold)
+                app.key('text', 'hi' if key == 'enter' else '')
+
+                def until(end):
+                    clock[0] = end
+                    while jobs and jobs[0][0] + wait <= end:
+                        _, run, done = jobs.pop(0)
+                        done(self.tried(run))
+                with patch.object(t3_ui.time, 'monotonic', lambda: clock[0]):
+                    app.key('key', key)
+                    for n in range(60):  # as Windows does: .5s, then 30 a second
+                        until(100.5 + n * .033 + .4 * (n > 40))  # and the window hangs once
+                        app.key('key', key)
+                    until(104)
+                    self.assertEqual(told, [], (key, wait))
+                    self.assertIn('again to send', '\n'.join(self.plain(app)))
+                    app.key('key', key)
+                    until(105)
+                    self.assertEqual(told, [sent], (key, wait))
+
     def test_a_stopping_turn_is_given_nothing(self):
         app = self.running()
         app.stopping = 'run'
-        self.assertEqual(self.sent(app, 'enter'), [False])
+        self.assertEqual(self.asked(app, 'one'), [('message.dispatch', 'one', None)])
+
+    def asked(self, app, *texts):
+        """What T3 is asked as these are typed. It then has each in its queue"""
+        told = []
+
+        def command(kind, *a, **kw):
+            mid = kw.get('messageId')
+            told.append((kind, kw.get('text') or kw.get('queuedRunId'), kw.get('deliveryIntent')))
+            if mid:
+                n = len(app.thread.runs)
+                app.thread.runs[kw['text']] = dict(id=kw['text'], ordinal=50 + n, queuePosition=n,
+                                                   status='queued', userMessageId=mid)
+                app.thread.messages[mid] = dict(id=mid, text=kw['text'], createdBy='user')
+        app.guard = lambda *a: lambda: None
+        app.do = lambda run, done: done(self.tried(run))
+        app.client.command = command
+        for text in texts:
+            app.key('text', text)
+            app.key('key', 'enter')
+        return told
+
+    def test_what_had_to_wait_is_not_passed_by_the_next(self):
+        up = 'queued-message.promote-to-steer'
+        app = self.running()
+        app.thread.runtimeRequests = {'r': dict(id='r', kind='approval', status='pending',
+                                                createdAt='2026-12-24T08:00:00Z')}
+        self.assertEqual(self.asked(app, 'one'), [('message.dispatch', 'one', None)])
+        self.assertIn('Queued · sent after this turn', app.waiting_rows(80)[-1])
+        app.thread.runtimeRequests['r']['status'] = 'resolved'
+        told = self.asked(app)
+        app.hurry()
+        self.assertEqual(told, [], 'the next question would take it for its answer')
+        self.assertEqual(self.asked(app, 'two'), [('message.dispatch', 'two', None)])
+        for text in 'one', 'two':
+            told = self.asked(app)
+            app.hurry()
+            self.assertEqual(told, [(up, text, None)])
+            app.thread.runs[text]['status'] = 'cancelled'
+        self.assertEqual(self.asked(app, 'three'), [('message.dispatch', 'three', 'auto')])
+
+        app = self.running()
+        app.stopping = 'run'
+        self.assertEqual([t[2] for t in self.asked(app, 'one', 'two')], [None] * 2)
+        app.stopping = None
+        app.thread.runs['run']['status'] = 'interrupted'
+        app.thread.runs['one']['status'] = 'running'
+        self.assertEqual(self.asked(app, 'three'), [('message.dispatch', 'three', None)])
+        told = self.asked(app)
+        app.hurry()
+        self.assertEqual(told, [(up, 'two', None)])
 
     def test_tab_sends_nothing_when_no_turn_runs(self):
         self.assertEqual(self.sent(self.app(), 'tab'), [])
@@ -5526,6 +5664,9 @@ else:
             done(exc.exception)
             self.assertIn('extra quota', '\n'.join(app.frame(35, 120)))
             self.assertEqual(deliver.call_count, 1)
+            app.key('text', 'r')
+            self.assertTrue(app.mail_jobs.empty(), 'held down')
+            later(app)
             app.key('text', 'r')
             run, done = app.mail_jobs.get_nowait()
             done(run())

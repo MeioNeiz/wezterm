@@ -18,6 +18,7 @@ EFFORTS = ('effort', 'reasoningEffort')
 FIELDS = ('project', 'account', 'model', 'effort')
 # Jacob's choice: as his native chats run
 ACCESS = 'full-access'
+SURE = .6  # s before a second press counts: a key held down first repeats after some .5
 COMMANDS = ('new', 'model', 'effort', 'mode', 'rename')
 
 
@@ -569,6 +570,7 @@ class Setup:
                     self.launch()
             elif isinstance(result, Exception):
                 s.update(state='failed', error=str(result), anyway=isinstance(result, NoProvider))
+                self.sure_at = time.monotonic() + SURE
                 waiting, self.sending = self.sending, []
                 for m in reversed(waiting):
                     self.put_back(m['text'])
@@ -665,6 +667,8 @@ class Setup:
     def first(self, text):
         """Enter before the thread is there: held here, then sent like any other"""
         s = self.starting
+        if s['state'] == 'failed' and s.get('anyway') and not self.sure():
+            return
         if text.strip():
             self.lay_by()
             self.sending.append(dict(
@@ -791,7 +795,9 @@ class Setup:
                 about = 'Back to its {} session, given what it missed' if back else \
                     'New {} session, given this thread as text'
                 self.moving = key, about.format(clean(value['provider'])) + ' · enter again'
-                self.notice = ''
+                self.notice, self.sure_at = '', time.monotonic() + SURE
+                return False
+            if not self.sure():
                 return False
         self.moving = None
         self.settle_on('modelSelection', self.selected(field, value, now))

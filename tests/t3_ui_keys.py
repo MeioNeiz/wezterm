@@ -1,8 +1,7 @@
 """Random keys in the T3 UI, against a real T3 server and a fake claude: is each message
 there once (read, queued or in the box), and in the order typed?
 python3 -B tests/t3_ui_keys.py [Keys|Starts] [SEED,SEED...], about 10s a seed of Keys and 25s
-of Starts. The seeds below each found a fault once; a failure prints the seed that repeats it.
-Starts also fails, by order only, where other work fills the machine: not settled yet"""
+of Starts. The seeds below each found a fault once; a failure prints the seed that repeats it"""
 import json
 import random
 import signal

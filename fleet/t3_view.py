@@ -721,6 +721,20 @@ class Thread:
         said = self.messages.get((self.active() or {}).get('userMessageId')) or {}
         return (said.get('text') or '').startswith('/compact')
 
+    def left_over(self):
+        """What Claude goes on with by itself after a stop is a turn too, till T3 ends it a few
+        seconds later. What such a turn is given ends up behind all others in T3's queue. True
+        before that turn shows as well"""
+        run = self.active() or {}
+        said = self.messages.get(run.get('userMessageId')) or {}
+        if run and said.get('creationSource') != 'provider':
+            return False
+        before = [r for r in self.runs.values() if r['id'] != run.get('id') and
+                  r['status'] not in ('queued', 'cancelled', 'rolled_back')]
+        last = max(before, key=lambda r: r['ordinal'], default={})
+        return last.get('status') == 'interrupted' and \
+            time.time() - epoch(last.get('completedAt')) < 10
+
     def queued(self):
         runs = [r for r in self.runs.values() if r['status'] == 'queued']
         return sorted(runs, key=lambda r: r.get('queuePosition') or 0)

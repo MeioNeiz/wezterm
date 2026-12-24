@@ -28,7 +28,7 @@ from t3_images import MARK, Images, spelled  # noqa: E402
 from t3_input import Editor, Keys, drawn, flat  # noqa: E402
 from t3_accounts import (  # noqa: E402
     Accounts, colour as identity_colour, named_colour, pins)
-from t3_setup import ACCESS, COMMANDS, Setup, effort, is_command  # noqa: E402
+from t3_setup import ACCESS, COMMANDS, SURE, Setup, effort, is_command  # noqa: E402
 from t3_lists import Lists  # noqa: E402
 from t3_read import UNREAD, Reading, letters, row_after  # noqa: E402
 from t3_select import Select  # noqa: E402
@@ -294,7 +294,9 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         self.seeded = {}  # threads T3 is writing a title for: the one they have till then
         self.crossed = 0  # when ctrl-x was pressed: ctrl-s after it is send now
         self.last_key, self.asked_at, self.waved = 0, (None, 0), None  # see attend()
+        self.last_press, self.repeats, self.sure_at = (None, 0), False, 0  # see sure()
         self.eager = {}  # those meant for the turn that runs: the turn asked to take each
+        self.behind = {}  # typed while it asked something: they go with the next message
         self.left = set()  # those of them T3 did not move up: they wait for the next turn
         self.early = None  # an enter given before the thread was here: its text, whether to queue it
         self.recall = self.recalled = self.taken = None
@@ -409,7 +411,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         self.notice = ''
         self.expanded = False
         self.panel = self.moving = self.changing = None
-        self.given, self.stop_next, self.eager, self.left = set(), set(), {}, set()
+        self.given, self.stop_next, self.left = set(), set(), set()
+        self.eager, self.behind = {}, {}
         self.early = None
         self.search = self.shut = None
         kept = self.read_since(drafts.load() if kept is None else kept)
@@ -759,15 +762,24 @@ class App(Setup, Select, Lists, Reading, Update, Images):
             self.early = text, later
             self.say('still loading, then this is sent · esc keeps it here', 30)
             return
+        if self.cold == text and not self.sure():
+            return
         held = any(q.get('queueHeld') for q in t.queued())
-        # Without a turn, letting them go starts one. A turn that asks or stops is given nothing
-        now = self.reads_now() or held and not t.active() and not self.stop_next & self.coming()
+        # Meant for the turn that runs or comes next, though it may not be given to it yet
+        now = not later and not is_command(text) and \
+            bool(t.active() or self.coming() or t.queued())
         if held:
             self.eager.update((mid, None) for mid in self.for_this_turn())
         message = {'cid': new_id('cc-t3-ui:'), 'mid': new_id(), 'text': text,
                    'mode': {'type': 'queue_after_active'}, 'held': held,
-                   'now': not later and now and not is_command(text),
+                   'now': now and not t.pending(),
                    'state': 'sending', 'cold': self.cold == text}
+        if message['now']:
+            self.eager.update(self.behind)
+            self.behind = {}
+        elif now:
+            # Not moved up by itself once answered: it might answer the next question
+            self.behind[message['mid']] = None
         self.lay_by()
         self.cold = self.taken = None
         self.editor.set('')
@@ -777,9 +789,10 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         self.dispatch(message)
 
     def reads_now(self):
-        """Whether a message is for the turn that runs, or that is about to"""
+        """Whether the turn that runs, or is about to, may be given a message. One that asks
+        would take it for the answer, one that is stopped would lose it"""
         t, run = self.thread, self.thread.active()
-        if t.pending() or self.stopping or self.stop_next & self.coming():
+        if t.pending() or self.stopping or self.stop_next & self.coming() or t.left_over():
             return False
         if not run:
             return bool(self.coming()) or any(not q.get('queueHeld') for q in t.queued())
@@ -826,9 +839,19 @@ class App(Setup, Select, Lists, Reading, Update, Images):
             if isinstance(error, (Uncertain, Unsent)):
                 raise
 
+    def sure(self):
+        """Whether a key pressed again was meant, not the first one held down"""
+        if self.repeats:
+            # On a busy PC the next repeat may be late
+            self.sure_at = max(self.sure_at, time.monotonic() + SURE)
+        return not self.repeats and time.monotonic() > self.sure_at
+
     def send_held(self):
         tid, (asked, until) = self.thread.id, self.wake
-        guard = self.guard(asked == tid and time.time() < until)
+        again = asked == tid and time.time() < until
+        if again and not self.sure():
+            return
+        guard, self.wake = self.guard(again), (None, 0)
         self.eager.update((mid, None) for mid in self.for_this_turn())
 
         def run():
@@ -837,7 +860,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
 
         def done(result):
             if isinstance(result, t3_safety.Refused) and result.kind == 'cold':
-                self.wake = tid, time.time() + 8
+                self.wake, self.sure_at = (tid, time.time() + 8), time.monotonic() + SURE
                 self.say('alt-q again to send · Reloading this chat uses extra quota')
             elif isinstance(result, Exception):
                 self.say(f'not resumed: {result}')
@@ -868,7 +891,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         # T3 then decides, as the turn may have ended: steer, queue or start. Never past one
         # that waits in its queue: this one then waits there too, for hurry()
         now = message.get('now')
-        intent = {'deliveryIntent': 'auto'} if now and not self.ahead(message['mid']) else {}
+        intent = {'deliveryIntent': 'auto'} if now and self.reads_now() and \
+            not self.ahead(message['mid']) else {}
         if now:
             self.eager.setdefault(message['mid'])
             self.eager.update((mid, None) for mid in self.left if mid in self.eager)
@@ -917,7 +941,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
                 if isinstance(result, t3_safety.Refused) and result.kind == 'cold':
                     # Confirmation belongs only to the rejected draft. The user
                     # may have typed more while the guard was running.
-                    self.cold = message['text']
+                    self.cold, self.sure_at = message['text'], time.monotonic() + SURE
                     self.dirty = True
                 else:
                     self.say(f'not sent: {result}', 30)
@@ -993,7 +1017,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
             self.stop_until = time.time() + 2
             self.say('esc again stops the turn' + '; tab answers it' * (not self.focus), 2)
             return
-        self.stopping, self.stop_next, self.eager = run['id'], set(), {}
+        self.stopping, self.stop_next = run['id'], set()
+        self.eager, self.behind = {}, {}
 
         def done(result):
             if isinstance(result, Exception):
@@ -1090,7 +1115,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         t, tid = self.thread, self.thread.id
         if self.taking is not None or self.image_fetching:
             return True
-        if rows is None and t.active() and any(not m['now'] for m in self.sending):
+        if rows is None and t.active() and any(not m['now'] or not self.reads_now()
+                                               for m in self.sending):
             # Jobs run in order: T3 has it by then, and the screen may not know yet
             def look():
                 now = Thread(tid)
@@ -1738,6 +1764,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         mid = m['id']
         link = agent_mail.Link(self.client, self.shell)
         allow = self.retry_confirm == mid
+        if allow and not self.sure():
+            return
         self.retry_confirm = None
         self.retrying = mid
         self.mail_hint = 'Checking delivery…'
@@ -1751,7 +1779,7 @@ class App(Setup, Select, Lists, Reading, Update, Images):
                 self.mail_reasons[mid] = self.named(result)
                 if isinstance(result, t3_safety.Refused) and result.kind == 'cold':
                     if self.show_mail and (self.retry_target or {}).get('id') == mid:
-                        self.retry_confirm = mid
+                        self.retry_confirm, self.sure_at = mid, time.monotonic() + SURE
                         self.mail_hint = 'Cold chat · r again reloads it and uses extra quota'
                     else:
                         self.mail_hint = ''
@@ -1814,6 +1842,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
 
     def key(self, kind, value):
         self.dirty, self.touched = True, time.monotonic()
+        before, self.last_press = self.last_press, ((kind, value), self.touched)
+        self.repeats = before[0] == (kind, value) and self.touched - before[1] < .3
         if kind != 'wheel':
             self.last_key = self.touched
         if kind in ('press', 'drag', 'release'):
@@ -2696,7 +2726,8 @@ class App(Setup, Select, Lists, Reading, Update, Images):
         rows, most = [row for block in blocks for row in block], max(self.size[0] // 4, 4)
         if len(rows) > most:
             rows[most - 1:] = [f'  {FAINT}… {len(rows) - most + 1} more lines{RESET}']
-        kept = any(q['userMessageId'] in self.left for q in self.for_now())
+        kept = not self.reads_now() or \
+            any(q['userMessageId'] in self.left for q in self.for_now())
         mine = [m.get('text') or '' for run, m in self.queued_by_me()
                 if kept or run['userMessageId'] not in self.eager]
         if any(r.get('queueHeld') for r in t.queued()):

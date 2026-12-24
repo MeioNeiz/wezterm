@@ -101,6 +101,24 @@ transcript: only what surely never started comes back, the rest is marked.
 Ctrl-enter with an empty box cuts nothing if the turn already has all there is: no other turn
 would follow to answer it.
 
+## A key held down is no second press (24 Dec)
+
+A cold session, a move to another provider and a start on another account are asked about: the
+same key again does it. A key held down first repeats after .5s on Jacob's PC, then 30 times a
+second, so the second press counts .6s after the question and .3s after the press before it
+(`sure`).
+
+## The order of what is typed (24 Dec)
+
+T3 puts a message that comes as its turn ends at the end of its queue, behind later ones. So
+a message is given to a turn only when it can take it (`reads_now`), else it waits its turn:
+
+- Right after a stop. What Claude goes on with by itself is a turn in T3 for some 2s ("Background
+  task completed."), and a message given to it came out behind the next one
+- While a turn stops or compacts. It goes into the next turn, with those typed after it
+- While a turn asks: it would be the answer. Not moved up once answered either, the next
+  question may be open by then. The next enter takes it along, ahead of the new one
+
 ## Copying (Jacob, 24 Dec)
 
 "the auto copy on highlight is cool" and "copying needs to format properly like it does in
