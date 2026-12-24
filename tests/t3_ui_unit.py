@@ -3190,14 +3190,6 @@ class Recall(Busy):
         app, _ = self.three_queued(t3_client.T3Error('Queued run q0 is not queued.'))
         self.assertEqual(self.waiting(app), ['❯ one', '❯ two', '❯ three'])
 
-    def test_leaving_the_thread_asks_for_all_that_wait(self):
-        gone, no = (t3_client.T3Error(text) for text in (
-            'Queued run q0 is not queued.', 'Target run r cannot be steered.'))
-        for answer, asked in ((None, ['q0', 'q1', 'q2']), (gone, ['q0', 'q1', 'q2']), (no, ['q0'])):
-            app, told = self.three_queued(None, answer)
-            app.open(demo_id('codex'))
-            self.assertEqual([row for row, _ in told], asked)
-
     def stopped_with(self, lost, *keys, **status):
         """Messages the turn was given, then these keys. What is told once T3 says where each
         ended up, and what the transcript is asked for"""
@@ -3237,21 +3229,84 @@ class Recall(Busy):
         self.assertIsNone(app.stopped)
         return app, asked
 
+    def t3_has(self, app, slow=0, answer=None, **more):
+        """Two that wait, the second not on the screen yet. T3 lets go of one some looks after
+        it was asked to move it up"""
+        told, asked, runs, thread = [], {}, app.thread.runs, app.thread.thread
+        kept = dict(runs)
+        del runs['q1']
+
+        def projection(tid):
+            for q in [q for q, looks in asked.items() if looks == 0]:
+                kept.pop(q, None)
+            asked.update({q: looks - 1 for q, looks in asked.items()})
+            return dict(kind='snapshot', snapshotSequence=1, projection=dict(
+                thread=dict(thread, id=tid), runs=list(kept.values()), **more))
+
+        def command(kind, threadId, queuedRunId, targetRunId):
+            self.assertFalse([q for q in asked if q in kept], 'one before it is still there')
+            told.append(queuedRunId)
+            asked[queuedRunId] = slow
+            if answer and len(told) == 1:
+                raise t3_client.T3Error(answer)
+        app.eager = dict.fromkeys(('m0', 'm1'))
+        app.client.projection, app.client.command = projection, command
+        threading.Thread(target=app.work, args=(app.jobs,), daemon=True).start()
+        return told
+
     def test_closing_waits_for_what_was_just_sent_but_not_for_long(self):
-        for busy, moved in ((.05, True), (30, False)):
-            app, told = self.queue('one', 'two'), []
-            app.eager = dict.fromkeys(('m0', 'm1'))
-            app.client.command = lambda kind, **kw: told.append(kw['queuedRunId'])
-            rows = dict(thread=app.thread.thread, runs=list(app.thread.runs.values()))
-            app.client.projection = lambda tid: dict(kind='snapshot', snapshotSequence=1,
-                                                     projection=rows)
-            del app.thread.runs['q1']  # the screen does not have it yet
+        ask = dict(id='r', kind='user-input', status='pending', createdAt='2026-12-24')
+        for busy, slow, answer, more, moved in (
+                (.05, 0, None, {}, ['q0', 'q1']), (.05, 3, None, {}, ['q0', 'q1']),
+                (.05, 1000, None, {}, ['q0']), (30, 0, None, {}, []),
+                (0, 0, None, dict(runtimeRequests=[ask]), []),
+                (0, 0, 'Queued run q0 is not queued.', {}, ['q0', 'q1']),
+                (0, 0, 'Target run r cannot be steered.', {}, ['q0'])):
+            app = self.queue('one', 'two')
+            told = self.t3_has(app, slow, answer, **more)
             app.do(lambda busy=busy: time.sleep(busy))
-            threading.Thread(target=app.work, args=(app.jobs,), daemon=True).start()
             began = time.monotonic()
             app.finish()
             self.assertLess(time.monotonic() - began, 1.5)
-            self.assertEqual(told, ['q0', 'q1'] if moved else [])
+            self.assertEqual(told, moved, (busy, slow, answer))
+
+    def test_back_in_a_thread_a_new_one_does_not_pass_those_it_was_left_with(self):
+        app = self.queue('one', 'two')
+        tid, second = app.thread.id, app.thread.runs['q1']
+        told, sent = self.t3_has(app, 1000), []
+        app.thread.runs['q1'] = second
+        app.client.data[tid].update(runs=list(app.thread.runs.values()),
+                                    messages=list(app.thread.messages.values()))
+        app.open(demo_id('codex'))
+        self.process(app)
+        while not told:
+            time.sleep(.01)
+        app.guard = lambda *a: lambda: None
+        app.do = lambda run, done=lambda r: None: done(self.tried(run))
+        app.client.command = lambda kind, *a, **kw: sent.append(
+            (kind, kw.get('text') or kw.get('queuedRunId'), kw.get('deliveryIntent')))
+        app.open(tid)
+        self.process(app)
+        app.key('text', 'three')
+        app.key('key', 'enter')
+        self.assertIn(('message.dispatch', 'three', None), sent)
+        self.assertEqual(list(app.eager)[:2], ['m0', 'm1'])
+
+    def test_a_thread_that_is_left_gets_them_in_order_too(self):
+        for back in (False, True):
+            app = self.queue('one', 'two')
+            told, t = self.t3_has(app, 20 if back else 3), app.thread
+            unsubscribe = app.client.unsubscribe
+            app.client.unsubscribe = lambda name: (time.sleep(.05), unsubscribe(name))
+            app.leave()
+            if back:  # the window does it itself again
+                while not told:
+                    time.sleep(.01)
+                app.thread = t
+            end = time.monotonic() + (1 if back else 10)
+            while len(told) < 2 and time.monotonic() < end:
+                time.sleep(.01)
+            self.assertEqual(told, ['q0'] if back else ['q0', 'q1'])
 
     def test_what_was_not_read_when_the_turn_stopped(self):
         given = dict(two='cancelled', read='completed', one='cancelled', agent='cancelled')
@@ -4237,8 +4292,177 @@ class Found(Sample):
             self.work(app)
         self.assertEqual(self.titles(app), ['Gear search', 'Gear search'])
         self.assertEqual((app.client.call.call_count, app.notice), (2, ''))
+        app.filter.set('quagga')
+        self.work(app)
+        self.work(app)
+        self.assertIn('No thread matches', '\n'.join(self.plain(app)))
+        app.filter.set('gear')
         app.key('key', 'enter')
         self.assertFalse(app.picker)
+
+    def writes(self, app, tid):
+        """An agent there does something, and T3 sorts by that"""
+        app.on_t3('shell', dict(kind='thread.patched', threadId=tid,
+                                patch=dict(updatedAt=stamp(-60))))
+
+    def test_the_mark_stays_on_the_row_he_moved_to(self):
+        app = self.app()
+        app.key('key', 'c-p')
+        app.key('key', 'down')
+        here, others = app.picks()[app.picked]['id'], [t['id'] for t in app.picks()[3:]]
+        for tid in others:
+            self.writes(app, tid)
+        marked, = [row for row in self.plain(app) if '▎' in row]
+        self.assertIn(app.shell.threads[here]['title'], marked)
+        self.assertEqual(app.picks()[app.picked]['id'], here)
+        # Also when nothing was drawn since
+        self.writes(app, others[0])
+        app.key('key', 'enter')
+        self.assertEqual(app.thread.id, here)
+
+    def test_the_mark_starts_at_the_top_again(self):
+        app = self.app()
+        app.key('key', 'c-p')
+        app.key('key', 'down')
+        app.key('text', 'r')
+        self.assertEqual((app.marked, app.picked), (None, 0))
+        app.key('key', 'down')
+        self.assertTrue(app.marked)
+        app.key('key', 'c-p')
+        app.key('key', 'c-p')
+        self.assertEqual((app.marked, app.picked), (None, 1))
+        app.key('key', 'down')
+        app.picker = False
+        self.work(app)
+        self.assertIsNone(app.marked)
+
+    def test_the_mark_through_a_new_answer_about_the_archive(self):
+        app = self.app([('zebra old', 90)])
+        self.pick(app, 'zebra')
+        app.key('key', 'esc')
+        self.rows.insert(0, dict(self.rows[0], id='thread:new', title='zebra new',
+                                 latestUserMessageAt=stamp(5)))
+        self.work(app)
+        app.key('key', 'c-p')
+        app.key('text', 'zebra')
+        app.key('key', 'down')
+        self.work(app)
+        self.assertEqual(self.titles(app), ['zebra new', 'zebra old'])
+        app.key('key', 'enter')
+        self.assertEqual(app.thread.id, 'thread:zebra old')
+
+    def test_a_marked_row_that_has_gone_opens_no_other(self):
+        app = self.app()
+        app.key('key', 'c-p')
+        app.key('key', 'down')
+        was, gone = app.thread.id, app.picks()[app.picked]['id']
+        app.on_t3('shell', dict(kind='thread.removed', location='active', threadId=gone))
+        shown = self.plain(app)
+        app.key('key', 'enter')
+        self.assertEqual((app.picker, app.thread.id), (True, was))
+        self.assertIn('That thread has left the list', '\n'.join(self.plain(app)))
+        marked, = [row for row in shown if '▎' in row]
+        app.key('key', 'enter')
+        self.assertFalse(app.picker)
+        self.assertIn(app.shell.threads[app.thread.id]['title'], marked)
+
+    def test_a_search_without_an_answer_says_so_and_is_asked_again(self):
+        app = self.app(quotes=[self.quote(demo_id('codex'), 'the zebra')])
+        works = app.client.call
+
+        def silent(tag, *a):
+            if tag.endswith('searchThreads'):
+                self.asked.append(('no answer', None))
+                raise t3_client.Uncertain('T3 has not answered in 5s')
+            return works(tag, *a)
+
+        def fails(words):
+            app.client.call = silent
+            app.filter.set('')
+            app.key('text', words)
+            for _ in range(4):
+                self.work(app)
+            self.assertEqual(self.asked.pop(), ('no answer', None))
+            self.assertNotIn('no answer', [tag for tag, _ in self.asked], 'once')
+            app.client.call = works
+            return '\n'.join(self.plain(app))
+
+        def found():
+            self.work(app)
+            self.work(app)
+            self.assertEqual([t['id'] for t in app.picks()], [demo_id('codex')])
+            self.assertNotIn('did not answer', '\n'.join(self.plain(app)))
+        app.key('key', 'c-p')
+        shown = fails('zebra')
+        self.assertIn('T3 did not answer the search · any key asks again', shown)
+        self.assertNotIn('No thread matches', shown)
+        app.key('key', 'down')
+        found()
+        fails('the zebra')
+        app.on_t3('link', 'lost')
+        self.work(app)
+        app.on_t3('link', True)
+        found()
+        # With names found it is said below them
+        app.notice = ''
+        app.client.call = silent
+        app.filter.set('')
+        app.key('text', 'gear')
+        self.work(app)
+        self.work(app)
+        shown = self.plain(app)
+        self.assertIn('Gear search', '\n'.join(shown))
+        self.assertIn('T3 did not answer the search', '\n'.join(shown))
+
+    def test_what_was_said_can_be_opened_though_the_archive_did_not_answer(self):
+        app = self.app(quotes=[self.quote(demo_id('codex'), 'the zebra')])
+        works = app.client.call
+
+        def half(tag, *a):
+            if tag.endswith('getArchivedShellSnapshot'):
+                raise t3_client.Uncertain('T3 has not answered in 5s')
+            return works(tag, *a)
+        app.client.call = half
+        self.pick(app, 'zebra')
+        self.work(app)  # the archive once more
+        self.work(app)
+        self.assertTrue(app.no_answer and app.picks())
+        app.key('key', 'enter')
+        self.assertEqual((app.picker, app.thread.id), (False, demo_id('codex')))
+
+    def test_a_late_archive_opens_nothing_once_he_has_moved(self):
+        app = self.app([('Pond', 90)])
+        works, app.thread, app.picker, app.missed = app.client.call, None, True, self.rows[0]['id']
+        app.client.call = Mock(side_effect=t3_client.Uncertain('T3 has not answered in 5s'))
+        self.work(app)
+        app.client.call = works
+        app.key('key', 'down')
+        app.key('key', 'down')
+        self.work(app)
+        self.assertIsNone(app.thread)
+
+    def test_no_answer_for_words_since_changed_is_not_said(self):
+        app = self.app(quotes=[self.quote(demo_id('codex'), 'the zebra')])
+        self.pick(app, 'zeb')
+        app.look(self.now + 1)
+        _, done = app.list_jobs.get_nowait()
+        app.key('text', 'ra')
+        app.look(self.now + 2)
+        done(t3_client.Uncertain('T3 has not answered in 5s'))
+        self.work(app, 3)
+        self.assertEqual([t['id'] for t in app.picks()], [demo_id('codex')])
+        self.assertNotIn('did not answer', '\n'.join(self.plain(app)))
+
+    def test_an_archive_without_an_answer_is_asked_again(self):
+        app = self.app([('Pond', 90)])
+        works = app.client.call
+        app.client.call = Mock(side_effect=t3_client.Unsent('not connected'))
+        app.key('key', 'c-p')
+        self.work(app)
+        app.client.call = works
+        app.key('text', 'pond')
+        self.work(app)
+        self.assertEqual(self.titles(app), ['Pond'])
 
     def test_rows_keep_their_width_and_the_word_in_sight(self):
         app = self.app([('An archived thread with quite a long title, 日本語 too', 90)])
@@ -4324,6 +4548,40 @@ class Found(Sample):
         later(app)
         self.enter(app)
         self.assertEqual([kind for kind, _ in self.done], ['thread.unarchive', 'message.dispatch'])
+
+    def test_a_name_another_agent_has_by_now_is_in_the_question(self):
+        app = self.opened()
+        codex = demo_id('codex')
+        app.shell.threads[codex] = dict(app.shell.threads[codex], title='pond')
+        app.key('text', 'go on')
+        self.enter(app)
+        self.assertTrue(app.footer(100).endswith(
+            'Enter again to unarchive and send · another agent is @pond now' + RESET))
+        app.thread.runs = {'r': dict(id='r', ordinal=1, status='completed', providerThreadId='p',
+                                     startedAt=stamp(9000), completedAt=stamp(9000))}
+        later(app)
+        self.enter(app)
+        self.assertIn('unarchive and send · Uses extra quota · another agent is @pond now',
+                      app.footer(90))
+        later(app)
+        self.enter(app)
+        # Its name stays: that is his to change
+        self.assertEqual([kind for kind, _ in self.done], ['thread.unarchive', 'message.dispatch'])
+        self.assertEqual(app.thread.thread['title'], 'Pond')
+
+    def test_a_name_that_a_terminal_has_counts_and_its_own_pane_does_not(self):
+        app = self.opened()
+        app.demo = False
+        app.key('text', 'go on')
+        with patch('t3_setup.live_names', side_effect=lambda but=None: {'pond'} - {
+                but == SID and 'pond'}) as names:
+            self.enter(app)
+        names.assert_called_once_with(SID)
+        self.assertNotIn('another agent', app.footer(100))
+        app.editor.set('go on then')
+        with patch('t3_setup.live_names', return_value={'pond'}):
+            self.enter(app)
+        self.assertIn('another agent is @pond now', app.footer(100))
 
     def test_one_that_grew_cold_since_the_question_asks_again(self):
         app = self.opened()
@@ -4715,6 +4973,111 @@ class Approving(Pointer):
         self.assertIn('LAST', '\n'.join(self.paint(app, 40, 100)))
         app.key('text', '1')
         app.reply.assert_called_once_with(decision='always')
+
+
+class ServerAsks(Pointer):
+    """A request as T3 sends it, seen 24 Dec with Codex, and what may stand in it"""
+    RENAME = dict(requestKind='mcp-elicitation', appName='t3-code', options=[
+        dict(decision='cancel', label='Cancel'), dict(decision='decline', label='Decline'),
+        dict(decision='acceptForSession', label='Always allow this session'),
+        dict(decision='acceptAlways', label='Always allow in this project', scope='project'),
+        dict(decision='accept', label='Approve')],
+        prompt='Allow the t3-code MCP server to run tool "t3_thread_update"?')
+
+    def asked(self, able=dict(type='live'), kind='mcp-elicitation', h=40, w=100, **item):
+        app = self.app('permission')
+        self.request = next(iter(app.thread.runtimeRequests.values()))
+        self.request.update(kind=kind, responseCapability=able)
+        self.item = next(i for i in app.thread.turnItems.values()
+                         if i['type'] == 'approval_request')
+        self.item.update(item)
+        app.reply = Mock()
+        return app, '\n'.join(self.paint(app, h, w))
+
+    def test_what_allows_comes_first(self):
+        app, text = self.asked(**self.RENAME)
+        for want in ('Permission · MCP server t3-code', 'run tool "t3_thread_update"?',
+                     '1. Approve', '2. Always allow this session',
+                     '3. Always allow in this project', '4. Decline', '5. Cancel'):
+            self.assertIn(want, text)
+        for key, decision in (('1', 'accept'), ('3', 'acceptAlways'), ('4', 'decline'),
+                              ('5', 'cancel')):
+            app, _ = self.asked(**self.RENAME)
+            app.enter_focus()
+            self.paint(app, 40, 100)
+            app.key('text', key)
+            app.reply.assert_called_once_with(decision=decision)
+
+    def test_the_call_is_shown_when_it_is_sure_which(self):
+        call = dict(type='dynamic_tool', toolName='t3-code.t3_thread_update', status='running',
+                    input=dict(action='rename', title='New\x1b[2J name', tags=['a']))
+        for calls, shown in ((1, True), (2, False)):
+            app, _ = self.asked(**self.RENAME)
+            for n in range(calls):
+                app.thread.turnItems[n] = dict(call, id=n, ordinal=99 + n,
+                                               runId=self.item.get('runId'))
+            app.thread.turnItems['other'] = dict(call, id='other', ordinal=98, toolName='t3-code.x',
+                                                 input=dict(wrong='one'))
+            text = '\n'.join(self.paint(app, 40, 100))
+            for want in 'action: rename', 'title: New name', 'tags: ["a"]':
+                self.assertEqual(want in text, shown, (calls, want))
+            self.assertNotIn('wrong', app.ask()[2][0]['question'])
+
+    def test_the_arguments_of_another_call_are_never_shown(self):
+        call = dict(type='dynamic_tool', toolName='t3-code.t3_thread_update', status='running')
+        other = dict(call, id=2, ordinal=98, input=dict(title='another'))
+        for mine, run in ((dict(call, id=1, ordinal=99, input=None, runId='now'), 'now'), (None, 'old')):
+            app, _ = self.asked(**self.RENAME, runId='now')
+            app.thread.turnItems[2] = dict(other, runId=run)
+            if mine:
+                app.thread.turnItems[1] = mine
+            self.assertNotIn('another', app.ask()[2][0]['question'])
+        app.thread.turnItems[2] = dict(other, runId='now', input=dict(title='one\ntags: two'))
+        self.assertIn('title: one\n  tags: two', app.ask()[2][0]['question'])
+
+    def test_push_hooks_are_listed(self):
+        _, text = self.asked(
+            requestKind='mcp-elicitation', prompt='Push main and run this repository\'s hooks (…)?',
+            options=self.RENAME['options'][:2] + self.RENAME['options'][-1:],
+            pushHooks=dict(branch='main', files=['.githooks/pre-push'],
+                           commands=[dict(name='lint', command='npm run "lint"')]))
+        for want in ('Permission · Push hooks', 'Branch: main', 'Hook file: .githooks/pre-push',
+                     'Configured hook lint: npm run "lint"', '3. Cancel'):
+            self.assertIn(want, text)
+
+    def test_one_that_cannot_be_answered_here_says_where(self):
+        for able, kind, want in (
+                (dict(type='live'), 'auth_refresh', "Open this thread in T3's own app"),
+                (dict(type='not_resumable', reason='The provider is gone.'), 'mcp-elicitation',
+                 'esc stops the turn: The provider is gone.')):
+            app, text = self.asked(able, kind)
+            self.assertIn(want, text)
+            app.key('key', 'tab')
+            self.assertIsNone(app.focus)
+            self.assertIn(want, app.notice)
+
+    def test_the_change_to_a_file_has_to_be_seen(self):
+        diff = '--- a\n+++ b\n@@ -1 +1 @@\n-two\n' + ''.join(f'+line {n}\n' for n in range(60)) + '+LAST'
+        app, _ = self.asked(kind='file-change', requestKind='file-change', prompt='update notes.txt')
+        self.request['nativeRequestRef'] = dict(nativeId='tool')
+        change = app.thread.turnItems['c'] = dict(id='c', type='file_change', fileName='notes.txt',
+                                                  status='running', ordinal=99,
+                                                  nativeItemRef=dict(nativeId='tool'))
+        app.whole = lambda item: item
+        self.assertEqual(app.ask()[2][0]['question'], 'update notes.txt')
+        app.whole = lambda item: dict(item, diffStr=diff) if item is change else item
+        rows = app.frame(24, 80)
+        self.assertTrue(any(f'{t3_ui.RED}-two' in r for r in rows))
+        app.enter_focus()
+        self.paint(app, 24, 80)
+        app.key('text', '1')
+        app.reply.assert_not_called()
+        for _ in range(12):
+            app.key('key', 'pgdn')
+            text = '\n'.join(self.paint(app, 24, 80))
+        self.assertIn('+LAST', text)
+        app.key('text', '1')
+        app.reply.assert_called_once_with(decision='accept')
 
 
 class Shortcuts(Pointer):

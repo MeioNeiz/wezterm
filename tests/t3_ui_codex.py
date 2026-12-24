@@ -1,0 +1,62 @@
+"""The T3 UI with the real Codex, its model a script on loopback: no login, no network, no tokens.
+What only Codex tells T3 of a permission. python3 -B tests/t3_ui_codex.py, about 20s"""
+import os
+import unittest
+
+from t3_server import Case, Server, enter, wait_until
+
+
+class Both(Server):
+    codex = True
+
+
+class Permissions(Case):
+    @classmethod
+    def setUpClass(cls):
+        if not os.environ['T3_TEST_CODEX']:
+            raise unittest.SkipTest('no Codex here')
+        cls.server = Both()
+        cls.addClassCleanup(cls.server.close)
+        cls.server.codex_model()
+
+    def asks(self, words, title):
+        t = self.server.start(words, title, codex=True, mode='approval-required')
+        self.assertTrue(wait_until(t.pending, 30))
+        u = self.ui(t.id)
+        u.until('↑↓ to move')
+        return t, u
+
+    def test_the_change_to_a_file_is_shown(self):
+        notes = self.server.repo/'notes.txt'
+        notes.write_text('one\ntwo\nthree\n')
+        t, u = self.asks('patch', 'Changes')
+        u.until('-two')
+        text = u.screen.text()
+        for want in ('Change a file', '+zwei', '+first', 'new.txt', '1. Allow once'):
+            self.assertIn(want, text)
+        self.assertEqual(notes.read_text(), 'one\ntwo\nthree\n')
+        u.send('1')
+        self.assertTrue(wait_until(lambda: u.pump(.02) or not t.active(), 15))
+        self.assertEqual(notes.read_text(), 'one\nzwei\nthree\n')
+
+    def test_an_mcp_tool_is_allowed_or_not(self):
+        code = 'js text(JSON.stringify(await tools.mcp__t3_code__t3_thread_update(' \
+            '{action: "rename", title: "%s"})))'
+        t, u = self.asks(code % 'Named so', 'Asks')
+        text = u.screen.text()
+        for want in ('MCP server t3-code', 'run tool "t3_thread_update"?', 'title: Named so',
+                     '1. Approve', '3. Always allow in this project', '4. Decline', '5. Cancel'):
+            self.assertIn(want, text)
+        u.send('4')
+        self.assertTrue(wait_until(lambda: u.pump(.02) or not t.active(), 15))
+        self.assertEqual(t.thread['title'], 'Asks')
+        u.send(code % 'Named twice' + '\r')
+        u.until('title: Named twice')
+        u.until('↑↓ to move')
+        u.send('1')
+        self.assertTrue(wait_until(lambda: u.pump(.02) or t.thread['title'] == 'Named twice', 15))
+
+
+if __name__ == '__main__':
+    enter()
+    unittest.main()

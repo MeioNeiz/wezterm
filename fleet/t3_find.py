@@ -7,13 +7,14 @@ import json
 import time
 from pathlib import Path
 
-from t3_client import T3Error, new_id
+from t3_client import T3Error, Uncertain, Unsent, new_id
 from t3_view import (
     BLUE, BOLD, DIM, FAINT, RESET, Shell, TEXT, USER_BG, age, clean, epoch, fit, fold, width)
 
 PAUSE = .15  # s after the last key
 LETTERS = 3  # T3 finds no words shorter than this
 PATIENCE = 5  # s, as the lists of the box wait for the same worker
+NO_ANSWER = 'T3 did not answer the search · any key asks again'
 
 
 def handovers(home=None):
@@ -44,7 +45,10 @@ class Find:
         self.archive, self.archive_asked, self.heirs = Shell(), False, {}
         self.quotes = '', []  # the words T3 was asked for, and where they were said
         self.typed_at, self.finding = ('', 0), False
+        self.no_answer = False  # to one of the two, which is not a T3 that does not know it
+        self.marked = None  # the id of the row he has moved to
         self.missed = None  # the thread this window was started for, if T3 does not list it
+        self.clash = ''  # the name of an archived thread, if another agent has it by now
 
     # the rows
 
@@ -105,13 +109,29 @@ class Find:
         return bool(self.picker and self.link is True and self.sought() and
                     self.sought() != self.quotes[0])
 
+    def keep_mark(self, rows):
+        """On the row he moved to, wherever the others have gone since: an agent that writes sorts
+        them anew. False when that row is gone"""
+        at = next((i for i, t in enumerate(rows) if t and t['id'] == self.marked), None)
+        self.picked = max(0, min(self.picked if at is None else at, len(rows) - 1))
+        return not self.marked or at is not None
+
     # asking T3
+
+    def ask_anew(self):
+        if self.no_answer:
+            self.no_answer = self.archive_asked = False
+            if not self.quotes[1]:  # else the archive did not answer, and these may be marked
+                self.quotes = '', []
 
     def look(self, now):
         """One question at a time. The archive first, or its rows would push down the others"""
         if not self.picker:
-            self.archive_asked = False
+            self.archive_asked = self.no_answer = False
+            self.quotes, self.marked = ('', []), None
             return
+        if self.link is not True:
+            self.ask_anew()
         words = self.sought()
         if words != self.typed_at[0]:
             self.typed_at = words, now
@@ -128,12 +148,14 @@ class Find:
 
     def have_archive(self, got):
         self.finding = False
-        want, self.missed = self.missed, None
         if isinstance(got, Exception):
-            return  # a T3 that does not know it: only what it lists
+            # One that does not know it: only what it lists
+            self.no_answer |= isinstance(got, (Uncertain, Unsent))
+            return
+        want, self.missed = self.missed, None
         self.archive, self.heirs = Shell(), got[1]
         self.archive.apply({'kind': 'snapshot', 'snapshot': got[0]})
-        if want and self.picker and not self.thread and not self.filter.text:
+        if want and self.picker and not self.thread and not self.filter.text and not self.marked:
             try:
                 self.open(self.archive.find(want)['id'])
             except ValueError:
@@ -141,6 +163,8 @@ class Find:
 
     def have_quotes(self, words, got):
         self.finding = False
+        if words == self.sought():
+            self.no_answer |= isinstance(got, (Uncertain, Unsent))
         self.quotes = words, [] if isinstance(got, Exception) else got['matches']
 
     # an archived one that is open
@@ -153,6 +177,17 @@ class Find:
         heir = self.heir(self.thread.id)
         return f'Handed over to @{heir}, only to read' if heir else \
             'Archived · a message goes on in it, and asks first'
+
+    def name_taken(self, title, tid, sid):
+        """On the worker: the name if another agent goes by it now"""
+        return fold(title) if sid and self.free_name(title, tid, sid) != title else ''
+
+    def asks_first(self):
+        """The question about `cold`, short enough to have the name in it"""
+        return f"Enter again to {'unarchive and ' * self.back}send" + (
+            f"{' · Uses extra quota' * self.costs} · another agent is @{self.clash} now"
+            if self.back and self.clash else
+            ' · Reloading this chat uses extra quota' * self.costs)
 
     def unarchive(self, tid, message):
         """On the worker. It starts nothing. T3 does it once, however often this id asks"""

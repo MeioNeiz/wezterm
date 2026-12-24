@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """A stand-in for Anthropic's API, for the real Claude under test: fake_anthropic.py PORT LOG.
 The last thing the user said picks the reply: slower, a long one; on, a command, then a long
-one; else an echo. LOG gets the user's texts of every request, as the model would read them"""
+one; mcp__SERVER__TOOL, that tool; else an echo. LOG gets the user's texts of every request, as the model would read them"""
 import json
 import sys
 import threading
@@ -71,6 +71,8 @@ class Api(BaseHTTPRequestHandler):
         try:
             if main and word == 'on' and texts[-1] != '<tool result>':
                 self.reply(body, tool={'command': 'sleep 600', 'description': 'Wait'})
+            elif main and word.startswith('mcp__') and texts[-1] != '<tool result>':
+                self.reply(body, tool={}, name=word)
             elif main and word in ('slower', 'on'):
                 self.reply(body, (f'part {i}.\n\n' for i in range(300)), .1)
             else:
@@ -89,19 +91,19 @@ class Api(BaseHTTPRequestHandler):
         self.wfile.write(f'event: {kind}\ndata: {json.dumps(dict(fields, type=kind))}\n\n'.encode())
         self.wfile.flush()
 
-    def reply(self, body, chunks=(), delay=0, tool=None):
+    def reply(self, body, chunks=(), delay=0, tool=None, name='Bash'):
         self.event('message_start', message=self.start(body))
-        block = {'type': 'tool_use', 'id': 'toolu_' + uuid.uuid4().hex[:20], 'name': 'Bash',
-                 'input': {}} if tool else {'type': 'text', 'text': ''}
+        block = {'type': 'tool_use', 'id': 'toolu_' + uuid.uuid4().hex[:20], 'name': name,
+                 'input': {}} if tool is not None else {'type': 'text', 'text': ''}
         self.event('content_block_start', index=0, content_block=block)
-        if tool:
+        if tool is not None:
             self.event('content_block_delta', index=0,
                        delta={'type': 'input_json_delta', 'partial_json': json.dumps(tool)})
         for c in chunks:
             self.event('content_block_delta', index=0, delta={'type': 'text_delta', 'text': c})
             time.sleep(delay)
         self.event('content_block_stop', index=0)
-        self.event('message_delta', delta={'stop_reason': 'tool_use' if tool else 'end_turn',
+        self.event('message_delta', delta={'stop_reason': 'end_turn' if tool is None else 'tool_use',
                                            'stop_sequence': None}, usage={'output_tokens': 10})
         self.event('message_stop')
 

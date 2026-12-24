@@ -1,10 +1,10 @@
 #!/usr/bin/python3
 """A stand-in `claude` for a T3 server under test: stream-json, no network, no model.
 The prompt's first word picks what it does: slow, slower, long, tool, wait, on, run (a shell
-command), escape, ask, form, approve, fail; else an echo. T3 passes a streaming reply on by
-paragraph, so slow writes paragraphs. Every prompt goes to $HOME/fake-claude.log, for
-counting deliveries; one that starts with lost is lost the first time. $HOME/fake-limits, if
-there, is the rate_limit_info it reports."""
+command), escape, ask, form, approve, server (an MCP server asks), fail; else an echo. T3
+passes a streaming reply on by paragraph, so slow writes paragraphs. Every prompt goes to
+$HOME/fake-claude.log, for counting deliveries; one that starts with lost is lost the first
+time. $HOME/fake-limits, if there, is the rate_limit_info it reports."""
 import json
 import os
 import queue
@@ -170,21 +170,35 @@ def tool(name, given, result, error=False):
 
 
 def permission(name, given):
-    def ask(tid):
-        rid = str(uuid.uuid4())
-        answers[rid] = queue.Queue()
-        out(type='control_request', request_id=rid, request={
-            'subtype': 'can_use_tool', 'tool_name': name, 'input': given, 'tool_use_id': tid})
-        while not stop.is_set():
-            try:
-                got = answers[rid].get(timeout=0.1)
-            except queue.Empty:
-                continue
-            log(answer=got)
-            return json.dumps(got)
-        out(type='control_cancel_request', request_id=rid)
-        return 'interrupted'
-    return ask
+    return lambda tid: asked(subtype='can_use_tool', tool_name=name, input=given, tool_use_id=tid)
+
+
+def asked(**request):
+    """What T3 answers"""
+    rid = str(uuid.uuid4())
+    answers[rid] = queue.Queue()
+    out(type='control_request', request_id=rid, request=request)
+    while not stop.is_set():
+        try:
+            got = answers[rid].get(timeout=0.1)
+        except queue.Empty:
+            continue
+        log(answer=got)
+        return json.dumps(got)
+    out(type='control_cancel_request', request_id=rid)
+    return 'interrupted'
+
+
+def server(kind):
+    """An MCP server's own question, as Claude Code 2.1.358 passes it on"""
+    fields = {'always': {'keep': {'type': 'string', 'enum': ['once', 'session']}},
+              'form': {'name': {'type': 'string'}}}.get(kind, {})
+    return asked(subtype='elicitation', mcp_server_name='tickets', display_name='Tickets',
+                 message='Close ticket 7?', mode='url' if kind == 'link' else 'form',
+                 **({'url': 'https://example.invalid/sign-in', 'elicitation_id': 'e'}
+                    if kind == 'link' else
+                    {'requested_schema': {'type': 'object', 'properties': fields,
+                                          'required': list(fields)}}))
 
 
 def turn(text):
@@ -235,6 +249,8 @@ def turn(text):
                 {'label': n, 'description': n} for n in ('Small', 'Large')]}]}
         return say(['You said ' + tool('AskUserQuestion', given,
                                        permission('AskUserQuestion', given))])
+    if re.fullmatch('server( always| link| form)?', text):
+        return say(['Server: ' + server(text.split()[-1])])
     if word == 'approve':
         given = {'command': 'touch danger', 'description': 'Make a file'}
         if text.endswith('long'):

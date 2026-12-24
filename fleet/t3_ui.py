@@ -29,9 +29,9 @@ from t3_input import Editor, Keys, drawn, flat  # noqa: E402
 from t3_accounts import (  # noqa: E402
     Accounts, colour as identity_colour, named_colour, pins)
 from t3_setup import ACCESS, COMMANDS, SURE, Setup, effort, is_command  # noqa: E402
-from t3_find import Find  # noqa: E402
+from t3_find import NO_ANSWER, Find  # noqa: E402
 from t3_lists import Lists  # noqa: E402
-from t3_read import UNREAD, Reading, letters, row_after  # noqa: E402
+from t3_read import REFUSALS, UNREAD, Reading, letters, row_after  # noqa: E402
 from t3_select import Select  # noqa: E402
 from t3_update import HELD, SAID, Update, check  # noqa: E402
 from t3_vim import editor  # noqa: E402
@@ -51,7 +51,7 @@ STATES = {'working': (YELLOW, 'working'), 'asking': (PEACH, 'asking'), 'errored'
           'parked': (MAUVE, 'parked'), 'idle': (GREEN, 'idle')}
 APPROVALS = [('accept', 'Allow once'), ('acceptForSession', 'Allow for this session'),
              ('decline', 'Decline')]
-APPROVAL_KINDS = ('command', 'file-read', 'file-change', 'permission')
+APPROVAL_KINDS = ('command', 'file-read', 'file-change', 'permission', 'mcp-elicitation')
 APPROVAL_NAMES = {'command': 'Command', 'file-read': 'Read a file', 'file-change': 'Change a file'}
 TOLD = 'and say what to do differently'
 QUIET = 0.7  # seconds without a key, and with a question in sight, before it gets the keyboard
@@ -300,6 +300,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         self.last_key, self.asked_at, self.waved = 0, (None, 0), None  # see attend()
         self.last_press, self.repeats, self.sure_at = (None, 0), False, 0  # see sure()
         self.eager = {}  # those meant for the turn that runs: the turn asked to take each
+        self.meant = {}  # by thread, those of `eager` when it was left
         self.behind = {}  # typed while it asked something: they go with the next message
         self.left = set()  # those of them T3 did not move up: they wait for the next turn
         self.early = None  # an enter given before the thread was here: its text, whether to queue it
@@ -355,6 +356,13 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
 
     def do(self, run, done=lambda result: None):
         self.jobs.put((run, done))
+
+    def apart(self, run):
+        """A job no other has to wait for"""
+        jobs = queue.SimpleQueue()
+        for job in ((run, lambda _: None), None):
+            jobs.put(job)
+        threading.Thread(target=self.work, args=(jobs,), daemon=True).start()
 
     def mail_do(self, run, done=lambda result: None):
         self.mail_jobs.put((run, done))
@@ -416,7 +424,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         self.expanded = False
         self.panel = self.moving = self.changing = self.warned = None
         self.given, self.stop_next, self.left = set(), set(), set()
-        self.eager, self.behind = {}, {}
+        # Those it was left with go on ahead of new ones
+        self.eager, self.behind = dict.fromkeys(self.meant.pop(tid, ())), {}
         self.early = None
         self.search = self.shut = None
         kept = self.read_since(drafts.load() if kept is None else kept)
@@ -524,31 +533,47 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
     def leave(self):
         if self.thread:
             self.save()
-            run = self.thread.loaded and self.thread.active()
-            if run and self.reads_now() and self.for_now():
-                # No one is here to move up the next: all at once, for T3 to keep till it can
-                self.do(self.move_up(self.for_now(), run), lambda _: None)
+            waits = self.thread.loaded and self.reads_now() and set(self.eager) & (
+                self.coming() | {q.get('userMessageId') for q in self.thread.queued()})
+            tid, mids, end = self.thread.id, list(self.eager), time.monotonic() + 10
             self.client.unsubscribe(self.stream(self.thread))
             self.drafts.close()
             self.sending = []
             self.thread = None
+            if waits:
+                self.meant[tid] = mids
+                away = lambda: time.monotonic() < end and getattr(self.thread, 'id', '') != tid
+                # Once T3 has them all, and without the next thread's messages waiting for it
+                self.do(lambda: self.apart(lambda: self.see_off(tid, mids, away)), lambda _: None)
 
     def finish(self):
         """Closing: T3 gets what was sent just now, if it answers soon"""
         if self.thread:
             given, tid, mids = threading.Event(), self.thread.id, list(self.eager)
-
-            def ask():
-                # Jobs run in order: T3 has them all by now, and the screen may not know yet
-                now = Thread(tid)
-                now.apply(self.client.projection(tid))
-                run, rows = now.active(), self.for_now(now, mids)
-                if run and rows:
-                    self.move_up(rows, run)()
+            end = time.monotonic() + 1
             if mids and self.reads_now():
-                self.do(ask)
+                self.do(lambda: self.see_off(tid, mids, lambda: time.monotonic() < end))
             self.do(given.set)
             given.wait(1)
+
+    def see_off(self, tid, mids, going):
+        """hurry() for a thread no longer on the screen, so T3 is asked how it stands. What is
+        left at the end, or once the turn asks something, T3 keeps in its queue, in order"""
+        asked = None
+        while going():
+            began, now = time.monotonic(), Thread(tid)
+            try:
+                now.apply(self.client.projection(tid))
+                run, rows = now.active(), self.for_now(now, mids)
+                if not rows or now.pending() or now.compacting() or now.left_over():
+                    return
+                if run and asked != (run['id'], rows[0]['id']):
+                    asked = run['id'], rows[0]['id']
+                    self.move_up(tid, rows[0], run)
+            except T3Error as error:
+                if not str(error).endswith(GONE_IN):
+                    return
+            time.sleep(max(.03, time.monotonic() - began))
 
     def save(self, background=False):
         if self.thread and not self.posting:
@@ -810,7 +835,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         run, rows = self.thread.active(), self.for_now()
         if not run or not rows or not self.reads_now():
             return
-        mid, eager = rows[0]['userMessageId'], self.eager
+        tid, mid, eager = self.thread.id, rows[0]['userMessageId'], self.eager
         if eager[mid] == run['id']:
             return
         eager[mid] = run['id']
@@ -821,7 +846,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
                 self.left.add(mid)
             if isinstance(result, (Uncertain, Unsent)) and eager.get(mid) == run['id']:
                 eager[mid] = None  # asked again with the next change in the thread
-        self.do(self.move_up(rows[:1], run), done)
+        self.do(lambda: self.move_up(tid, rows[0], run), done)
 
     def for_now(self, thread=None, mids=None):
         """As typed: T3 puts one that came too late for its turn at the end of the queue"""
@@ -870,18 +895,9 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
                 self.say(f'not resumed: {result}')
         self.do(run, done)
 
-    def move_up(self, rows, run):
-        tid = self.thread.id
-
-        def ask():
-            for q in rows:
-                try:
-                    self.client.command('queued-message.promote-to-steer', threadId=tid,
-                                        queuedRunId=q['id'], targetRunId=run['id'])
-                except T3Error as error:
-                    if q is rows[-1] or not str(error).endswith(GONE_IN):
-                        raise
-        return ask
+    def move_up(self, tid, row, run):
+        self.client.command('queued-message.promote-to-steer', threadId=tid,
+                            queuedRunId=row['id'], targetRunId=run['id'])
 
     def ahead(self, mid):
         """Whether one sent before it for the same turn may still be in T3's queue"""
@@ -909,12 +925,15 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             intent['titleSeed'] = self.seeded[t.id] = message['seed']
         tid, guard = self.thread.id, self.guard(message['cold'])
         given = message['text']  # an image that fails is taken out of the message's own
-        archived = self.archived()
+        archived, title = self.archived(), clean(self.thread.thread.get('title'))
+        sid = self.thread.sid()
 
         def run():
             text = self.once_read(given)
             # A repeat of a command T3 may already have is not a new message to refuse
             if not message.get('tried'):
+                if archived and not message.get('back'):
+                    message['clash'] = self.name_taken(title, tid, sid)
                 guard()
                 if archived and not message.get('back'):
                     raise t3_safety.Refused('archived', 'archived')
@@ -952,6 +971,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
                     # may have typed more while the guard was running.
                     self.cold, self.sure_at = message['text'], time.monotonic() + SURE
                     self.costs, self.back = result.kind == 'cold', archived
+                    self.clash = message.get('clash', self.clash)
                     self.dirty = True
                 else:
                     out = ', but the thread is out of the archive now' * bool(message.get('out'))
@@ -1207,6 +1227,9 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
                 options = [{'label': o['label'], 'value': o['decision'],
                             'description': o.get('warning') or ''} for o in item.get('options') or []
                            ] or [{'label': b, 'value': a, 'description': ''} for a, b in APPROVALS]
+                # T3 has the refusals first. Here 1 allows once, whoever asks
+                options.sort(key=lambda o: (o['value'] in REFUSALS,
+                                            o['value'] not in ('accept', 'decline')))
                 words = self.approving(request, item)
                 # T3 refuses words with anything but this, and without the flag
                 able = (request.get('responseCapability') or {}).get('supportsFeedback')
@@ -1220,16 +1243,49 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
     def approving(self, request, item):
         """What is being allowed, whole. T3's own words can come after the question, or be
         less than the command, which is the tool's item"""
+        hooks = item.get('pushHooks')
+        if hooks:
+            # T3's sentence has the same, all in one line and its commands escaped
+            return '\n'.join([
+                "Run this repository's push hooks?", '', f"Branch: {clean(hooks['branch'])}",
+                *(f'Hook file: {clean(name)}' for name in hooks['files']),
+                *(f"Configured hook {clean(c['name'])}: {clean(c['command'], raw=True)}"
+                  for c in hooks['commands'])])
         said = clean(item.get('prompt') or item.get('reason'), raw=True).strip()
+        if request['kind'] == 'mcp-elicitation':
+            # T3 names the tool, not the call. With two of it at once nothing says which
+            calls = [i for i in self.thread.turnItems.values() if i['type'] == 'dynamic_tool' and
+                     i['status'] == 'running' and i.get('runId') == item.get('runId') and
+                     i.get('toolName') in [f'{item.get("appName")}.{word}'
+                                           for word in re.findall('"([^"]+)"', said)]]
+            given = calls[0].get('input') if len(calls) == 1 else {}
+            given = given if isinstance(given, dict) else {}
+            return '\n'.join([said or 'It asks to go on', *[''] * bool(given), *(
+                f'{clean(k)}: {clean(v if isinstance(v, str) else json.dumps(v), raw=True)}'
+                .replace('\n', '\n  ')  # no line of a value passes for another argument
+                for k, v in given.items())])
         ref = (request.get('nativeRequestRef') or {}).get('nativeId')
-        command = next((clean(i.get('input'), raw=True).strip()
-                        for i in self.thread.turnItems.values() if ref and
-                        i['type'] == 'command_execution' and
-                        (i.get('nativeItemRef') or {}).get('nativeId') == ref), '')
+        tool = next((i for i in self.thread.turnItems.values() if ref and
+                     i['type'] in ('command_execution', 'file_change') and
+                     (i.get('nativeItemRef') or {}).get('nativeId') == ref), {})
+        if tool.get('type') == 'file_change':
+            # Codex tells T3 the change before it asks, Claude only once it is done
+            diff = clean(self.whole(tool).get('diffStr'), raw=True).strip('\n')
+            return f'{said}\n\n{diff}' if diff else said or request['kind']
+        command = clean(tool.get('input'), raw=True).strip()
         if command in said:
             return said or request['kind']
         cut = said.rstrip('. …')
         return command if command.startswith(cut) else f'{said}\n\n{command}'
+
+    @staticmethod
+    def elsewhere(request):
+        """Why it cannot be answered here, and where it can"""
+        able = request.get('responseCapability') or {}
+        if able.get('type') == 'not_resumable':
+            why = ' '.join(clean(able.get('reason') or 'its session is gone').split())
+            return f'This can no longer be answered, esc stops the turn: {why}'
+        return "Open this thread in T3's own app to answer this one"
 
     def attend(self, now, typing=False):
         """A question gets the keyboard by itself, as in Claude Code: never over a draft, and
@@ -1255,7 +1311,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         if not ask:
             return
         if not ask[2]:
-            self.say('only T3 itself can answer this one')
+            self.say(self.elsewhere(ask[0]))
             return
         rid = ask[0]['id']
         self.focus = self.forms.get(rid) or {
@@ -2051,7 +2107,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             self.backdrop = self.screen.copy()
             self.picker = True
             self.filter.set('')
-            self.picked = self.first_pick()
+            self.picked, self.marked = self.first_pick(), None
         elif value == 'm-q':
             if self.thread and any(r.get('queueHeld') for r in self.thread.queued()):
                 self.send_held()
@@ -2158,15 +2214,21 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         return int(len(rows) > 1 and rows[0] is None)
 
     def picker_key(self, kind, value):
+        self.ask_anew()
         rows = self.picks()
+        there = self.keep_mark(rows)
         if kind in ('text', 'paste'):
             self.filter.insert(flat(value))
-            self.picked = self.first_pick()
+            self.picked, self.marked = self.first_pick(), None
         elif kind == 'wheel' or value in ('up', 'down', 'pgup', 'pgdn'):
             step = {'up': -1, 'down': 1, 'pgup': -10, 'pgdn': 10}.get(value, value)
             self.picked = max(0, min(self.picked + step, len(rows) - 1))
+            self.marked = (rows[self.picked] or {}).get('id') if rows else None
+        elif value == 'enter' and not there:
+            self.marked = None
+            self.say('That thread has left the list', 3)
         elif value == 'enter' and rows:
-            row = rows[min(self.picked, len(rows) - 1)]
+            row = rows[self.picked]
             if row:
                 self.open(row['id'])
             else:
@@ -2178,7 +2240,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
                 self.running = False
         else:
             self.filter.key(value)
-            self.picked = self.first_pick()
+            self.picked, self.marked = self.first_pick(), None
 
     # the history: only what is on screen is ever drawn
 
@@ -2539,7 +2601,8 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         more = len(self.thread.pending()) - 1
         extra = f' {FAINT}({more} more after it){RESET}' if more else ''
         if not questions:
-            return [f'{PEACH}? It needs an answer only T3 itself can take{RESET}{extra}']
+            room = w - 3 - width(ANSI.sub('', extra))
+            return [f'{PEACH}? {fit(self.elsewhere(request), room)}{RESET}{extra}']
         f = self.focus if self.focus and self.focus['id'] == request['id'] else None
         form = f or self.forms.get(request['id']) or {'index': 0, 'marked': set(), 'answers': {}}
         index, permission = form['index'], questions[0]['id'] is None
@@ -2548,11 +2611,16 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
         which = request['id'], q['question'] if q else None
         if self.asked != (which, index):
             self.asked, self.ask_top, self.ask_place = (which, index), 0, None
-        head = [self.question_head(request, questions, form, w) + aside(extra)]
+        head = [self.question_head(request, item, questions, form, w) + aside(extra)]
         if room < 9 and len(questions) == 1:
             head = []
         if q:
-            words = wrap(tabs(clean(q['question'], raw=True).strip()), w - 4)
+            words = tabs(clean(q['question'], raw=True).strip())
+            if request['kind'] == 'file-change':
+                words = '\n'.join(f'{GREEN if row[0] == "+" else RED}{row}{RESET}'
+                                  if row[:1] in ('+', '-') and row[:4] not in ('+++ ', '--- ')
+                                  else row for row in words.split('\n'))
+            words = wrap(words, w - 4)
             words = [aside('  ') + f'{"" if permission else BOLD}{TEXT}{row}{RESET}'
                      for row in words]
         else:
@@ -2589,10 +2657,14 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             self.typing = len(words) + chosen - start, typing
         return words + out[start:start + space]
 
-    def question_head(self, request, questions, form, w):
+    def question_head(self, request, item, questions, form, w):
         if questions[0]['id'] is None:
-            return aside(f'  {BOLD}{PEACH}Permission{RESET}{FAINT} · '
-                         f'{APPROVAL_NAMES.get(request["kind"], "Tool")}{RESET}')
+            what = APPROVAL_NAMES.get(request['kind'], 'Tool')
+            if request['kind'] == 'mcp-elicitation':
+                name = ' '.join(clean(item.get('appName') or '').split())
+                what = 'Push hooks' if item.get('pushHooks') else \
+                    f'MCP server {name}' if name else 'An MCP server'
+            return aside(f'  {BOLD}{PEACH}Permission{RESET}{FAINT} · {fit(what, w - 16)}{RESET}')
         names = [' '.join(clean(q.get('header') or '').split()) or f'Question {i}'
                  for i, q in enumerate(questions, 1)]
         if len(questions) == 1:
@@ -2965,9 +3037,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             return f' {RED}{fit(clean(text), w - 2)}{RESET}'
         t = self.thread
         if not self.recipient and not self.focus and self.cold and self.cold == self.editor.text:
-            text = f"Enter again to {'unarchive and ' * self.back}send" + \
-                ' · Reloading this chat uses extra quota' * self.costs
-            return f' {YELLOW}{fit(text, w - 2)}{RESET}'
+            return f' {YELLOW}{fit(self.asks_first(), w - 2)}{RESET}'
         if self.recipient and self.recipient.get('told'):
             text = 'The first version was sent · enter sends this one too · esc back'
             return f' {YELLOW}{fit(text, w - 2)}{RESET}'
@@ -3080,7 +3150,7 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
     def picker_frame(self, h, w):
         # Borrow the last screen, without moving its scroll position or draft.
         rows = self.picks()
-        self.picked = max(0, min(self.picked, len(rows) - 1))
+        self.keep_mark(rows)
         full = w < 62 or h < 12
         size = w if full else min(84, w - 8)
         room = max(1, min(13, h - 8))
@@ -3097,11 +3167,13 @@ class App(Setup, Select, Lists, Find, Reading, Update, Images):
             out.append(draw_row(t, size, i == self.picked, size >= 55))
         if not any(rows):
             word = self.link if self.link is not True else 'Loading…' if not self.shell.loaded \
-                else 'Looking in what was said…' if self.looking() else 'No thread matches' \
-                if self.filter.text else 'T3 has no threads yet'
+                else 'Looking in what was said…' if self.looking() else \
+                NO_ANSWER if self.no_answer else \
+                'No thread matches' if self.filter.text else 'T3 has no threads yet'
             out.append(f'   {FAINT}{fit(clean(word), size - 4)}{RESET}')
         note = self.copied_note() or (
-            self.notice if self.notice and time.time() < self.notice_until else '')
+            self.notice if self.notice and time.time() < self.notice_until else
+            NO_ANSWER if self.no_answer and any(rows) else '')
         out += ['', f' {YELLOW}{clean(note)}{RESET}' if note else
                 f' {DIM}type to filter · enter opens · esc '
                 f'{"back" if self.thread else "quits"}{RESET}']

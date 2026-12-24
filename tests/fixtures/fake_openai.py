@@ -1,5 +1,6 @@
 """A stand-in for the Responses API, for a real Codex in a T3 under test: no network, no model.
-`run COMMAND` calls the shell once and says what came back, `slow` answers for ten seconds,
+`run COMMAND` calls the shell once and says what came back, `js CODE` any tool, `patch` changes
+notes.txt and adds new.txt, `slow` answers for ten seconds,
 anything else is an echo. Requests go to $HOME/fake-openai.log."""
 import json
 import os
@@ -12,6 +13,16 @@ from pathlib import Path
 
 LOG = Path(os.environ['HOME'])/'fake-openai.log'
 MODEL = 'gpt-test'
+PATCH = '''*** Begin Patch
+*** Update File: notes.txt
+@@
+ one
+-two
++zwei
+ three
+*** Add File: new.txt
++first
+*** End Patch'''
 
 
 def text_of(item):
@@ -69,11 +80,17 @@ class Handler(BaseHTTPRequestHandler):
         if accept and brief:
             words = 'slow' if 'leave it unaccepted' in Path(brief[1]).read_text() else \
                 'run $HOME/.claude/bin/' + accept[1]
-        if words.startswith('run ') and not done:
+        code = None
+        if words.startswith('run '):
             call = json.dumps({'cmd': words[4:], 'yield_time_ms': 30000})
+            code = f'text((await tools.exec_command({call})).output)'
+        elif words.startswith('js '):
+            code = words[3:]
+        elif words.startswith('patch'):
+            code = f'text(await tools.apply_patch({json.dumps(PATCH)}))'
+        if code and not done:
             out = {'type': 'custom_tool_call', 'call_id': 'call_' + uuid.uuid4().hex, 'id': 'ctc_' + rid[5:],
-                   'name': 'exec', 'namespace': 'functions', 'status': 'completed',
-                   'input': f'text((await tools.exec_command({call})).output)'}
+                   'name': 'exec', 'namespace': 'functions', 'status': 'completed', 'input': code}
         else:
             if words.startswith('slow'):
                 time.sleep(10)

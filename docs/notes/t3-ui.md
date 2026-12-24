@@ -115,17 +115,24 @@ who starts it.
 - `tests/mail_relay_faults.py` has one failure that is accepted: 3,000 unread messages cost
   about 14% of a core, where the test asks for 5%
 
+## What an MCP server asks
+
+T3 makes it a permission (`mcp-elicitation`), with its own choices in `options`; ours puts what
+allows first, so 1 is the same key everywhere. It names the tool, not the call: that is the
+running `dynamic_tool` item, shown when only one fits. A form that needs words, or a link, T3
+cancels by itself and the turn goes on: nothing reaches the window. With the real two:
+`tests/t3_ui_codex.py`, `tests/t3_ui_claude.py`.
+
 ## Measured, 23 Dec 2026
 
 A key to its echo in a pty, 6,000 items, PC under heavy load, median/p99: 0.3/8 ms, streaming or
 not. It was 37/47 before a key redrew only the box. WezTerm's own drawing is not in it. Again:
-`tests/t3_ui_perf.py`.
+`tests/t3_ui_perf.py`. 24 Dec, load 17: 0.6/1.5 ms, before and after that day's changes alike.
 
 ## Not there
 
-- `mcp-elicitation` requests ("Allow the t3-code MCP server to run tool") can be answered in T3
-  itself only
-- A permission to change a file shows the file's name, not the change
+- The change itself in Claude's permission to change a file: T3 has only the name until it is
+  done (`getTurnItem` too). Codex tells it before it asks, so there the diff is shown
 - An image in an answer to a question or in a message to an agent, or from a Mac's clipboard
 - Rollback, fork, a subagent's own thread, putting a thread in the archive
 - Ctrl-r over all threads: T3's search gives an excerpt of the best hit in each, not the messages

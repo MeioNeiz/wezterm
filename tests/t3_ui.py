@@ -642,6 +642,19 @@ class Archived(Case):
         self.assertEqual((t.sid(), t.thread['archivedAt']), (first, None))
         self.assertEqual(u.screen.unknown, [])
 
+    def test_its_name_is_taken_by_now(self):
+        old = self.archive('hello', 'Mill')
+        new = self.server.start('hello', 'mill')
+        self.assertTrue(settled(new))
+        u = self.ui(old.id, size=(30, 110))
+        u.until('● archived')
+        u.send('go on\r')
+        u.until('Enter again to unarchive and send · another agent is @mill now')
+        time.sleep(.7)
+        u.send('\r')
+        u.until('Echo: go on', 20)
+        self.assertEqual([t.thread['title'] for t in (old, new)], ['Mill', 'mill'])
+
     def test_found_by_what_was_said(self):
         here = self.server.start('sell the cart', 'Stall')
         other, old = self.server.start('buy a zebra', 'Market'), self.archive('lose a zebra', 'Fair')
@@ -1099,18 +1112,25 @@ class Talking(Case):
         u.until('Echo: and this')
         u.until('Echo: first held')
 
-    def test_closed_right_after_the_last_enter(self):
-        t = self.server.start('hello', 'Closed at once')
-        self.assertTrue(settled(t))
-        u = self.ui(t.id)
-        u.until('Echo: hello')
+    def test_closed_or_left_right_after_the_last_enter(self):
         said = ['slower then close', 'one more', 'the last']
-        for text in said:
-            u.send(text + '\r')
-        u.send('\x04')
-        self.assertEqual(u.close(), 0)
-        self.assertTrue(wait_until(lambda: self.server.prompts(t.sid())[1:] == said, 5),
-                        self.server.prompts(t.sid()))
+        other = self.server.start('hello', 'Goes on here')
+        for way in ('closed', 'left'):
+            t = self.server.start('hello', f'At once {way}')
+            self.assertTrue(settled(t))
+            u = self.ui(t.id)
+            u.until('Echo: hello')
+            for text in said:
+                u.send(text + '\r')
+            u.send('\x04' if way == 'closed' else '\x10goes on\r')
+            if way == 'closed':
+                self.assertEqual(u.close(), 0)
+            else:
+                u.until('Goes on here')
+            # Before the slow turn is over: it was given them
+            self.assertTrue(wait_until(lambda: self.server.prompts(t.sid())[1:] == said, 10),
+                            (way, self.server.prompts(t.sid())))
+        self.assertEqual(self.server.prompts(other.sid()), ['hello'])
 
     def test_what_a_stopped_turn_had_not_read(self):
         """Claude goes on to what waits by itself. What never reached it comes back, and is not
@@ -1551,6 +1571,30 @@ class Questions(Case):
         u.until('"description": "Make a file"')
         self.assertFalse(t.pending())
         self.assertEqual(u.screen.unknown, [])
+
+    def test_an_mcp_servers_own_question(self):
+        t, u = self.asks('server always', 'Tickets', mode='approval-required')
+        u.until('MCP server Tickets')
+        u.until('Close ticket 7?')
+        u.until(self.HERE)
+        for want in '1. Approve', '2. Always allow this session', '3. Decline', '4. Cancel':
+            self.assertIn(want, u.screen.text())
+        u.send('3')
+        u.until('Server: {"action": "decline"}')
+        u.send('server always\r')
+        u.until(self.HERE)
+        u.send('2')
+        u.until('Server: {"action": "accept", "content": {"keep": "once"}}')
+        u.send('server always\r')
+        self.assertTrue(wait_until(lambda: u.pump(.02) or len(t.runs) == 3 and not t.active()))
+        self.assertEqual([r['decision'] for r in t.runtimeRequests.values()],
+                         ['decline', 'acceptForSession'])
+        # T3 says no to these itself, and the turn goes on
+        for kind in 'link', 'form':
+            u.send(f'server {kind}\r')
+            u.until('Server: {"action": "cancel"}')
+            self.assertTrue(wait_until(lambda: u.pump(.02) or not t.active()))
+        self.assertEqual(len(t.runtimeRequests), 2)
 
     def test_a_message_that_starts_with_a_choice_allows_nothing(self):
         said = '1. fix 2 bugs and 1 typo', '2 files are wrong, see point 2'
