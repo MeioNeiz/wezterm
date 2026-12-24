@@ -6,7 +6,7 @@
 #   rig.sh run <cmd...>       as a process outside any pane
 #   rig.sh at <pane> <cmd...> as if run inside that pane (WEZTERM_PANE)
 #   rig.sh where              prints the rig dir
-# MUX_MOCK moves the rig dir, MUX_COLS the width of its windows (80). The pid file is under HOME, so this runs beside a live server
+# MUX_MOCK moves the rig dir, MUX_COLS the width of its windows (80). It keeps its own pid file, so this runs beside a live server
 set -u
 CODE=$(cd "$(dirname "$0")" && pwd)
 REPO=${CODE%/*}
@@ -14,15 +14,16 @@ RIG=${MUX_MOCK:-${TMPDIR:-/tmp}/cc-mux-mock}
 RIG=${RIG%/}
 H=$RIG/home
 SOCK=$RIG/sock
-PIDFILE=$H/.local/share/wezterm/pid
+PIDFILE=$RIG/pid
 ENV=(env -i HOME="$H" USER="$USER" LANG=en_GB.UTF-8 TERM=xterm-256color SHELL=/bin/bash
 	PATH="$RIG/bin:$H/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Applications/WezTerm.app/Contents/MacOS"
 	WEZTERM_CONFIG_FILE="$RIG/mux.lua" WEZTERM_UNIX_SOCKET="$SOCK")
 
 server_pid() {
 	local pid
-	read -r pid <"$PIDFILE" 2>/dev/null || return 1
-	[[ $(ps -o comm= -p "$pid" 2>/dev/null) == *wezterm-mux-server ]] && echo "$pid"
+	read -r pid 2>/dev/null <"$PIDFILE" || return 1
+	# args: Linux cuts comm to 15 characters
+	[[ $(ps -o args= -p "$pid" 2>/dev/null) == *wezterm-mux-server* ]] && echo "$pid"
 }
 
 case ${1:-} in
@@ -53,12 +54,17 @@ up)
 			initial_cols = ${MUX_COLS:-80},
 		}
 	EOF
-	(cd "$H" && "${ENV[@]}" wezterm-mux-server --daemonize)
+	# not --daemonize: it leaves no pid file here on Linux
+	(cd "$H" && exec nohup "${ENV[@]}" wezterm-mux-server >"$RIG/server.log" 2>&1 </dev/null) &
+	echo $! >"$PIDFILE"
 	for _ in $(seq 50); do [[ -S $SOCK ]] && break; sleep 0.1; done
 	"${ENV[@]}" wezterm cli --no-auto-start list >/dev/null && echo "up: $SOCK"
 	;;
 down)
-	pid=$(server_pid) && kill "$pid"
+	if pid=$(server_pid); then
+		kill "$pid"
+		for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+	fi
 	rm -f "$SOCK"
 	;;
 run) shift; cd "$H" && exec "${ENV[@]}" "$@" ;;
