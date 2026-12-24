@@ -18,6 +18,7 @@ import time
 
 from t3_client import new_id
 from t3_images import MARK
+from t3_paste import shortened
 from t3_setup import is_command
 from t3_view import (
     DIM, FAINT, RED, RESET, SKIP, TEAL, TEXT, USER_BG, YELLOW, aside, chop, clean, draw,
@@ -589,13 +590,13 @@ class Bang:
         if not ran:
             return None
         return [row for r in ran for row in command_rows(r, limit, expanded)] + \
-            draw(dict(item, text=words), limit, expanded)
+            draw(dict(item, text=words if expanded else shortened(words)), limit, expanded)
 
     @staticmethod
     def queued_lines(text, w):
         ran, words = parted(text)
         return [f'  {DIM}! {trim(flow(clean(r["command"])), w - 4)}{RESET}' for r in ran] + \
-            user_block(words, w, DIM, DIM)
+            user_block(shortened(words), w, DIM, DIM)
 
     def command_line(self, w):
         """Over the box, as the talk may have gone on below it"""

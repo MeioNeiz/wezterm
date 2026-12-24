@@ -7,6 +7,7 @@ import unicodedata
 from pathlib import Path
 
 from t3_input import Editor, after, before, drawn
+from t3_paste import FOLD
 from t3_view import cell, width
 
 SETTINGS = Path.home()/'.claude/settings.json'
@@ -22,19 +23,22 @@ INDENT, MOST = 2, 9999
 
 
 def editor(text='', at=None):
+    """The box of a message: only there are long pastes folded"""
     try:
         settings = json.loads(SETTINGS.read_text())
         if settings.get('editorMode') == 'vim':
-            return Vim(text, at, settings.get('vimInsertModeRemaps'))
+            return Vim(text, at, settings.get('vimInsertModeRemaps'), folds=True)
     except (OSError, ValueError, AttributeError):
         pass
-    return Editor(text, at)
+    return Editor(text, at, folds=True)
 
 
 def kind(ch, big=False):
     """0 for a blank, else a number that a word's characters share"""
     if ch.isspace():
         return 0
+    if FOLD.match(ch):
+        return 8
     if big:
         return 1
     if ch.isascii():
@@ -56,7 +60,7 @@ class Vim(Editor):
     # One for every thread, so a yank in one can be put in another: text, whole lines
     register = '', False
 
-    def __init__(self, text='', at=None, remaps=None):
+    def __init__(self, text='', at=None, remaps=None, folds=False):
         self.mode, self.pending, self.anchor = 'INSERT', '', 0
         self.goal, self.found = None, None
         # The last change as (count, keys, what was typed), and the one being typed
@@ -64,7 +68,7 @@ class Vim(Editor):
         self.remaps = {k for k, v in remaps.items() if len(k) == 2 and v == '<Esc>'} \
             if isinstance(remaps, dict) else set()
         self.before = '', 0
-        super().__init__(text, at)
+        super().__init__(text, at, folds)
 
     # what the UI calls
 
@@ -140,7 +144,7 @@ class Vim(Editor):
         self.pending = ''
         if waiting and value in AS:
             return True
-        if value in DONE and self.text:
+        if value in DONE and self.raw:
             self._normal()
             self.mode = 'INSERT'
         return False
@@ -166,16 +170,16 @@ class Vim(Editor):
         self._clamp()
 
     def key(self, name):
-        text = self.text
+        text = self.raw
         if self.typing and not self.replaying and name not in ('c-_', 'c--'):
             self.typing[2].append((Editor.key, name))
         done = super().key(name)
         if self.mode == 'INSERT':
-            if done and self.text == text and self.typing:
+            if done and self.raw == text and self.typing:
                 # As in vim, only what comes after the move is repeated
                 self.typing = [1, 'i', []]
         else:
-            if self.text != text and self.mode[0] == 'V':
+            if self.raw != text and self.mode[0] == 'V':
                 self.mode = 'NORMAL'
             self.goal = None
             self._clamp()
@@ -223,7 +227,7 @@ class Vim(Editor):
         was, when = self.before
         self.before = value[-1], time.monotonic()
         if len(value) == 1:
-            if was + value in self.remaps and self.text[self.at - 1:self.at] == was and \
+            if was + value in self.remaps and self.raw[self.at - 1:self.at] == was and \
                     time.monotonic() - when < 1:
                 self.key('backspace')
                 self._leave()
@@ -259,7 +263,7 @@ class Vim(Editor):
                 self._typed(count - 1, keys, typed)
                 self.held = None
         if self.at > self._sol():
-            self.at = before(self.text, self.at)
+            self.at = before(self.raw, self.at)
         self._normal()
 
     def _typed(self, times, keys, typed):
@@ -286,8 +290,8 @@ class Vim(Editor):
     def _splice(self, a, b, text, typed=False):
         if self.held is not None and len(self.steps) > self.held:
             if a != b or text:
-                self.steps[-1].append((a, self.text[a:b], len(text), self.at))
-                self.text = self.text[:a] + text + self.text[b:]
+                self.steps[-1].append((a, self.raw[a:b], len(text), self.at))
+                self.raw = self.raw[:a] + text + self.raw[b:]
                 self.at = a + len(text)
             return
         super()._splice(a, b, text, typed)
@@ -295,19 +299,19 @@ class Vim(Editor):
     # places
 
     def _sol(self, i=None):
-        return self.text.rfind('\n', 0, self.at if i is None else i) + 1
+        return self.raw.rfind('\n', 0, self.at if i is None else i) + 1
 
     def _eol(self, i=None):
-        end = self.text.find('\n', self.at if i is None else i)
-        return len(self.text) if end < 0 else end
+        end = self.raw.find('\n', self.at if i is None else i)
+        return len(self.raw) if end < 0 else end
 
     def _first(self, i):
         """The first character of its line that is no blank, or the last one"""
         a, b = self._sol(i), self._eol(i)
         at = a
-        while at < b and self.text[at].isspace():
+        while at < b and self.raw[at].isspace():
             at += 1
-        return at if at < b or a == b else before(self.text, b)
+        return at if at < b or a == b else before(self.raw, b)
 
     def _clamp(self):
         """The cursor is on a character, unless its line has none"""
@@ -315,19 +319,19 @@ class Vim(Editor):
             return
         a, b = self._sol(), self._eol()
         if self.at >= b > a:
-            self.at = before(self.text, b)
-        elif 0 < self.at < len(self.text) and self.at > a:
-            self.at = before(self.text, after(self.text, self.at))
+            self.at = before(self.raw, b)
+        elif 0 < self.at < len(self.raw) and self.at > a:
+            self.at = before(self.raw, after(self.raw, self.at))
 
     def _kind(self, i, big):
-        return kind(self.text[i], big) if i < len(self.text) else 0
+        return kind(self.raw[i], big) if i < len(self.raw) else 0
 
     def _empty(self, i):
-        return (i == 0 or self.text[i - 1] == '\n') and self._eol(i) == i
+        return (i == 0 or self.raw[i - 1] == '\n') and self._eol(i) == i
 
     def _run(self, i, big, step):
         """Past the characters of the same kind, within the line's own positions"""
-        t, k = self.text, self._kind(i, big)
+        t, k = self.raw, self._kind(i, big)
         if step > 0:
             while i < len(t) and self._kind(i, big) == k:
                 i = after(t, i)
@@ -338,7 +342,7 @@ class Vim(Editor):
 
     def _word_on(self, i, count, big, stops):
         """w. With an operator the last word stops at the end of its line"""
-        t, n = self.text, len(self.text)
+        t, n = self.raw, len(self.raw)
         for left in range(count - 1, -1, -1):
             if i >= n:
                 break
@@ -359,7 +363,7 @@ class Vim(Editor):
 
     def _word_end(self, i, count, big, stop=False):
         """e, onto the last character. stop is for cw, which stays in a word it ends"""
-        t, n = self.text, len(self.text)
+        t, n = self.raw, len(self.raw)
         last = before(t, n) if n and t[-1] != '\n' else n
         for _ in range(count):
             k, i = self._kind(i, big), after(t, i)
@@ -381,17 +385,17 @@ class Vim(Editor):
             if not i:
                 # Only an empty first line is left with a word still to go
                 return None if op and self._empty(0) else 0
-            i = before(self.text, i)
+            i = before(self.raw, i)
             while i and not self._kind(i, big) and not self._empty(i):
-                i = before(self.text, i)
+                i = before(self.raw, i)
             if self._kind(i, big):
                 i = self._run(i, big, -1)
-                i = after(self.text, i) if i >= 0 else 0
+                i = after(self.raw, i) if i >= 0 else 0
         return i
 
     def _find(self, how, ch, count, again=False):
         """f F t T in the line, or None"""
-        t, i, a, b = self.text, self.at, self._sol(), self._eol()
+        t, i, a, b = self.raw, self.at, self._sol(), self._eol()
         step = 1 if how in 'ft' else -1
         if again and how in 'tT' and count == 1:
             near = after(t, i) if step > 0 else before(t, i)
@@ -404,7 +408,7 @@ class Vim(Editor):
 
     def _bracket(self):
         """% from the cursor, or from the next bracket in the line"""
-        t = self.text
+        t = self.raw
         found = re.compile(r'[()\[\]{}]').search(t, self.at, self._eol())
         if not found:
             return None
@@ -421,7 +425,7 @@ class Vim(Editor):
 
     def _lines(self, i, count):
         """That many lines on, at the column the cursor came with"""
-        t = self.text
+        t = self.raw
         if self.goal is None:
             self.goal = width(drawn(t[self._sol(i):i]))
         a = self._sol(i)
@@ -447,7 +451,7 @@ class Vim(Editor):
     def _motion(self, rest, n, op):
         """(where, how) for a motion, None when it cannot be made. how is ex for exclusive,
         in for inclusive, lines, or to, for a line's end: exclusive, and never adjusted"""
-        t, i, count, key = self.text, self.at, min(n or 1, MOST), rest[0]
+        t, i, count, key = self.raw, self.at, min(n or 1, MOST), rest[0]
         if key == 'h' or key == '\b' and op:
             a, start = self._sol(), i
             for _ in range(count):
@@ -534,7 +538,7 @@ class Vim(Editor):
         return self._brackets(around, PAIRS[what], count) if what in PAIRS else None
 
     def _words(self, around, big, count):
-        t, sol, eol = self.text, self._sol(), self._eol()
+        t, sol, eol = self.raw, self._sol(), self._eol()
 
         def end(i):
             k = self._kind(i, big)
@@ -569,7 +573,7 @@ class Vim(Editor):
         return a, b
 
     def _quotes(self, around, quote):
-        t, sol, eol = self.text, self._sol(), self._eol()
+        t, sol, eol = self.raw, self._sol(), self._eol()
         places, i = [], sol
         while i < eol:
             if t[i] == '\\':
@@ -591,7 +595,7 @@ class Vim(Editor):
         return None
 
     def _brackets(self, around, pair, count):
-        t, a, depth = self.text, self.at, 0
+        t, a, depth = self.raw, self.at, 0
         if t[a:a + 1] == pair[1] or a == len(t):
             a -= 1
         for _ in range(count):
@@ -720,14 +724,14 @@ class Vim(Editor):
                 self._typed(1, '', typed)
                 self._typed(times - 1, keys, typed)
                 if self.at > self._sol():
-                    self.at = before(self.text, self.at)
+                    self.at = before(self.raw, self.at)
         finally:
             self.replaying, self.held = False, None
             self._normal()
 
     def _run_command(self, count, keys):
         """Whether it did something"""
-        t, one = self.text, count or 1
+        t, one = self.raw, count or 1
         if keys in SHORT:
             if keys in 'xX' and self._sol() == self._eol():
                 return False
@@ -771,7 +775,7 @@ class Vim(Editor):
         return True
 
     def _operate(self, op, rest, count, keys):
-        t, at = self.text, self.at
+        t, at = self.raw, self.at
         if rest == op:
             a = b = at
             if count > 1 and self._eol() == len(t):
@@ -803,7 +807,7 @@ class Vim(Editor):
 
     def _span(self, op, a, b, count, keys, at, exclusive=True):
         """Part of a text that, by vim's rules, may still be whole lines"""
-        t = self.text
+        t = self.raw
         indent = not t[self._sol(a):a].strip()
         if exclusive and b > a and t[b - 1] == '\n' and '\n' in t[a:b]:
             b -= 1
@@ -815,7 +819,7 @@ class Vim(Editor):
 
     def _apply(self, op, a, b, lines, count, keys, at):
         """The operator on a to b, or on every line they touch"""
-        t = self.text
+        t = self.raw
         if op in '<>':
             return self._shift(a, b, 1 if op == '>' else -1)
         if lines:
@@ -836,16 +840,16 @@ class Vim(Editor):
         return True
 
     def _cut_lines(self, a, b):
-        if b < len(self.text):
+        if b < len(self.raw):
             self._splice(a, b + 1, '')
         else:
             self._splice(max(a - 1, 0), b, '')
-        self.at = self._first(min(a, len(self.text)))
+        self.at = self._first(min(a, len(self.raw)))
 
     def _shift(self, a, b, by):
         a, b = self._sol(a), self._eol(b)
         out = []
-        for line in self.text[a:b].split('\n'):
+        for line in self.raw[a:b].split('\n'):
             body = line.lstrip(' \t')
             lead = line[:len(line) - len(body)]
             if by > 0:
@@ -856,27 +860,27 @@ class Vim(Editor):
                 lead = lead[:-1] if lead[-2:-1] == '\t' else lead[:-INDENT]
             out.append(lead + body)
         new = '\n'.join(out)
-        if new != self.text[a:b]:
+        if new != self.raw[a:b]:
             self._splice(a, b, new)
         self.at = self._first(a)
         return True
 
     def _join(self, lines):
-        if self._eol() == len(self.text):
+        if self._eol() == len(self.raw):
             if lines > 2:
                 self.at = self._sol()
             return False
         blank = False
         for _ in range(lines - 1):
             b = self._eol()
-            if b == len(self.text):
+            if b == len(self.raw):
                 break
             to = b + 1
-            while to < len(self.text) and self.text[to] in ' \t':
+            while to < len(self.raw) and self.raw[to] in ' \t':
                 to += 1
-            empty = to == len(self.text) or self.text[to] == '\n'
-            gap = '' if empty or self.text[to] == ')' or b == self._sol() or \
-                self.text[b - 1] in ' \t' and not blank else ' '
+            empty = to == len(self.raw) or self.raw[to] == '\n'
+            gap = '' if empty or self.raw[to] == ')' or b == self._sol() or \
+                self.raw[b - 1] in ' \t' and not blank else ' '
             blank = empty
             self._splice(b, to, gap)
             self.at = b
@@ -896,25 +900,27 @@ class Vim(Editor):
                 self._splice(at, at, (text + '\n') * count)
                 self.at = self._first(at)
             return True
-        at = after(self.text, self.at) if below and self.at < self._eol() else self.at
+        at = after(self.raw, self.at) if below and self.at < self._eol() else self.at
         self._splice(at, at, text * count)
-        self.at = at if '\n' in text else before(self.text, self.at)
+        self.at = at if '\n' in text else before(self.raw, self.at)
         return True
 
     def _paste(self, text):
         """From the terminal. After the cursor, as vim: at the end of a text that is the end"""
-        self.pending = ''
+        self.pending, text = '', self.pasted(text)
+        if not text:
+            return self._normal()
         self._begin()
         if self.mode[0] == 'V':
             a, b = self._selection()
             self._splice(a, b, '')
             self.mode = 'NORMAL'
         elif self._sol() < self.at < self._eol():
-            self.at = after(self.text, self.at)
+            self.at = after(self.raw, self.at)
         Editor.insert(self, text)
         self.held = None
         if text and self.at > self._sol():
-            self.at = before(self.text, self.at)
+            self.at = before(self.raw, self.at)
         self._normal()
 
     # visual mode
@@ -923,10 +929,10 @@ class Vim(Editor):
         a, b = sorted((self.anchor, self.at))
         if self.mode == 'VISUAL LINE':
             return self._sol(a), self._eol(b)
-        return a, after(self.text, b) if b < len(self.text) else b
+        return a, after(self.raw, b) if b < len(self.raw) else b
 
     def _visual(self, rest, count, again):
-        t = self.text
+        t = self.raw
         if rest in ('v', 'V'):
             mode = 'VISUAL' if rest == 'v' else 'VISUAL LINE'
             if self.mode == mode:
@@ -949,9 +955,9 @@ class Vim(Editor):
 
     def _select(self, keys, count):
         a, b = self._selection()
-        top = self.at if '\n' in self.text[self.at:self.anchor] else a
+        top = self.at if '\n' in self.raw[self.at:self.anchor] else a
         lines = self.mode == 'VISUAL LINE'
-        part = self.text[a:b]
+        part = self.raw[a:b]
         # For the dot: as many lines, or as many characters of the last one, from the cursor
         ends = part[-1:] == '\n' and not lines
         body = part[:-1] if ends else part
@@ -975,25 +981,25 @@ class Vim(Editor):
         _, keys, lines, breaks, size, ends = keys
         a = b = self.at
         for _ in range(breaks):
-            if self._eol(b) == len(self.text):
+            if self._eol(b) == len(self.raw):
                 break
             b = self._eol(b) + 1
         end = self._eol(b)
         for _ in range(0 if lines else size):
-            b = after(self.text, b) if b < end else end
-        a, b = (self._sol(a), end) if lines else (a, min(b + ends, len(self.text)))
+            b = after(self.raw, b) if b < end else end
+        a, b = (self._sol(a), end) if lines else (a, min(b + ends, len(self.raw)))
         self._on(keys, a, b, lines, self.last[0])
 
     def _on(self, keys, a, b, lines, count):
-        key, part = keys[0], self.text[a:b]
+        key, part = keys[0], self.raw[a:b]
         if key in 'dxycs':
             op = {'x': 'd', 's': 'c'}.get(key, key)
             self._apply(op, a, b, lines, 1, keys, a)
         elif key in '<>':
             for _ in range(count or 1):
-                self._shift(a, max(a, b - (b > a and self.text[b - 1] == '\n')),
+                self._shift(a, max(a, b - (b > a and self.raw[b - 1] == '\n')),
                             1 if key == '>' else -1)
-                b = min(b, len(self.text))
+                b = min(b, len(self.raw))
         elif key == 'J':
             self.at = a
             self._join(max((part if lines else part[:-1]).count('\n') + 1, 2))
@@ -1023,7 +1029,7 @@ class Vim(Editor):
             new = '\n'.join([text] * count) if lines else text * count
             self._splice(a, b, new)
             self.at = self._first(a) if lines else \
-                a if '\n' in text or not text else before(self.text, self.at)
+                a if '\n' in text or not text else before(self.raw, self.at)
         else:
             self._splice(a, b, '\n' + (text + '\n') * count)
             self.at = self._first(a + 1)

@@ -1,9 +1,11 @@
 """Terminal input for the T3 UI: bytes to keys, and a multiline editor"""
+import itertools
 import re
 import time
 
 from t3_images import FIRST, MARK, spelled
-from t3_view import CONTROL, SOURCE, TEAL, cell, width
+from t3_paste import FOLD, WHOLE, label, long, pasted, refold, unfold
+from t3_view import CONTROL, SOURCE, TEAL, cell, keep, width
 
 KEYS = {'A': 'up', 'B': 'down', 'C': 'right', 'D': 'left', 'H': 'home', 'F': 'end', 'Z': 's-tab'}
 TILDE = {'1': 'home', '3': 'delete', '4': 'end', '5': 'pgup', '6': 'pgdn', '7': 'home',
@@ -50,7 +52,8 @@ class Keys:
                 return None
             text = b[len(PASTE):end].decode('utf-8', 'replace')
             self._cut(end + len(PASTED))
-            return 'paste', MARK.sub('\ufffd', text).replace('\r\n', '\n').replace('\r', '\n')
+            text = FOLD.sub('\ufffd', MARK.sub('\ufffd', text))
+            return 'paste', text.replace('\r\n', '\n').replace('\r', '\n')
         if b[0] == 0x1b:
             return self._escape(b)
         if b[0] < 32 or b[0] == 127:
@@ -69,7 +72,7 @@ class Keys:
                 return '', ''
             text = run[:error.start].decode()
             self._cut(error.start)
-        return 'text', MARK.sub('\ufffd', text)
+        return 'text', FOLD.sub('\ufffd', MARK.sub('\ufffd', text))
 
     def _escape(self, b):
         if len(b) == 1:
@@ -147,11 +150,18 @@ def before(text, i):
 TAB, IMAGES = 4, chr(FIRST)
 
 
-def drawn(text, before=0):
-    """A tab stays one in the text, is always this wide in the box and copies as a tab.
-    before: how many images there are in front of this part of the text"""
-    return spelled(text.replace('\t', SOURCE % 1 + ' ' + (SOURCE % 0 + ' ') * (TAB - 1)),
-                   before, TEAL, '\x1b[39m')
+def drawn(text, before=0, folds=0):
+    """A tab stays one in the text, is always this wide in the box and copies as a tab. So is a
+    folded paste. before, folds: how many images and pastes are in front of this part of the text"""
+    count = itertools.count(folds + 1)
+
+    def words(m):
+        whole = WHOLE[m[0]]
+        first, *rest = label(whole, next(count))
+        return TEAL + SOURCE % keep(whole) + first + ''.join(
+            SOURCE % 0 + ch for ch in rest) + '\x1b[39m'
+    text = text.replace('\t', SOURCE % 1 + ' ' + (SOURCE % 0 + ' ') * (TAB - 1))
+    return FOLD.sub(words, spelled(text, before, TEAL, '\x1b[39m'))
 
 
 def flat(text):
@@ -160,6 +170,7 @@ def flat(text):
 
 
 class Editor:
+    """`text` is what it says. `raw`, which `at` counts in, has one character for a long paste"""
     STEP, PAUSE, UNDOS = 20, 1, 500
     mode = status = ''
     top = 0  # the first row the box shows
@@ -168,34 +179,76 @@ class Editor:
         """True when the key needs nothing more. t3_vim has more of its own"""
         if kind != 'paste':
             return False
-        self.run = None
-        self.insert(value)
-        self.run = None
+        self.put(value)
         return True
+
+    def put(self, value):
+        """A paste"""
+        self.run = None
+        self.insert(self.pasted(value))
+        self.run = None
+
+    def pasted(self, text):
+        """What to insert for it. The same once more opens the one that is there"""
+        text = CONTROL.sub('', text)
+        if not self.folds or not long(text):
+            return text
+        for i in (self.at - 1, self.at):
+            if WHOLE.get(self.raw[max(i, 0):i + 1]) == text:
+                self.unfold(i)
+                return ''
+        return pasted(text)
+
+    def unfold(self, i):
+        self.run = self.column = None
+        self._splice(i, i + 1, WHOLE[self.raw[i]])
+        self.run = None
+
+    @property
+    def text(self):
+        if self.whole[0] is not self.raw:
+            self.whole = self.raw, unfold(self.raw)
+        return self.whole[1]
+
+    @property
+    def place(self):
+        """Where the cursor is in `text`"""
+        return len(unfold(self.raw[:self.at]))
+
+    def after_paste(self):
+        return self.raw[max(self.at - 1, 0):self.at] in WHOLE
 
     def shown(self, a, b):
         """That part of the text as the screen has it"""
-        part = self.text[a:b]
-        return drawn(part, len(MARK.findall(self.text, 0, a)) if MARK.search(part) else 0)
+        part = self.raw[a:b]
+        return drawn(part, len(MARK.findall(self.raw, 0, a)) if MARK.search(part) else 0,
+                     len(FOLD.findall(self.raw, 0, a)) if FOLD.search(part) else 0)
 
     def wide(self, a, b):
         return width(Editor.shown(self, a, b))
 
-    def __init__(self, text='', at=None):
-        self.killed = ''
+    def __init__(self, text='', at=None, folds=False):
+        self.killed, self.folds, self.whole = '', folds, (None, '')
         self.set(text, at)
 
     def set(self, text, at=None):
         """Another text, which undo does not go behind: history has its own way back"""
-        self.text = text
-        self.at = len(text) if at is None else max(0, min(at, len(text)))
+        self.raw = refold(text) if self.folds else FOLD.sub('\ufffd', text)
+        self.at = len(self.raw)
+        if at is not None:
+            self.at = max(0, min(at, len(text)))
+            for m in FOLD.finditer(self.raw):
+                if m.start() >= self.at:
+                    break
+                # Inside one that was open then: behind it
+                self.at = max(self.at - len(unfold(m[0])) + 1, m.end())
         self.column = None
         # Undo steps of (where, removed, length put in, cursor before). The last one still
         # takes typing while run holds: its size, where it left the cursor, and when
         self.steps, self.run = [], None
 
     def to_end(self):
-        self.at = len(self.text)
+        self.at = len(self.raw)
 
     def insert(self, text):
         text = CONTROL.sub('', text)
@@ -210,20 +263,20 @@ class Editor:
         join = False
         if typed and self.run:
             had, at, when = self.run
-            word = a and self.text[a - 1].isspace() and not text[:1].isspace()
+            word = a and self.raw[a - 1].isspace() and not text[:1].isspace()
             join = (at == self.at and now - when < self.PAUSE and not big
                     and (had < self.STEP or (text and not word)))
             size += had if join else 0
         if not join:
             self._step()
-        self.steps[-1].append((a, self.text[a:b], len(text), self.at))
-        self.text = self.text[:a] + text + self.text[b:]
+        self.steps[-1].append((a, self.raw[a:b], len(text), self.at))
+        self.raw = self.raw[:a] + text + self.raw[b:]
         self.at = a + len(text)
         self.run = (size, self.at, now) if typed and not big else None
 
     def swap(self, old, new):
         """Not typed, so the cursor stays with what it was at"""
-        for a in reversed([m.start() for m in re.finditer(re.escape(old), self.text)]):
+        for a in reversed([m.start() for m in re.finditer(re.escape(old), self.raw)]):
             at, self.run = self.at, None
             self._splice(a, a + len(old), new)
             self.at = at if at <= a else at + len(new) - len(old)
@@ -232,7 +285,7 @@ class Editor:
     def become(self, text):
         """All of it another, which one undo takes back"""
         self.run = self.column = None
-        self._splice(0, len(self.text), text)
+        self._splice(0, len(self.raw), refold(text) if self.folds else text)
         self.run = None
 
     def _step(self):
@@ -243,53 +296,56 @@ class Editor:
         if not self.steps:
             return False
         for a, gone, size, at in reversed(self.steps.pop()):
-            self.text = self.text[:a] + gone + self.text[a + size:]
+            self.raw = self.raw[:a] + gone + self.raw[a + size:]
             self.at = at
         self.run = None
         return True
 
     def _line(self):
-        start = self.text.rfind('\n', 0, self.at) + 1
-        end = self.text.find('\n', self.at)
-        return start, len(self.text) if end < 0 else end
+        start = self.raw.rfind('\n', 0, self.at) + 1
+        end = self.raw.find('\n', self.at)
+        return start, len(self.raw) if end < 0 else end
 
     def _word(self, step):
         i = self.at
         if step < 0:
-            while i and not self.text[i - 1].isalnum():
+            while i and not self.raw[i - 1].isalnum():
                 i -= 1
-                if MARK.match(self.text[i]):
+                if MARK.match(self.raw[i]) or FOLD.match(self.raw[i]):
                     return i
-            while i and self.text[i - 1].isalnum():
+            while i and self.raw[i - 1].isalnum():
                 i -= 1
         else:
-            while i < len(self.text) and not self.text[i].isalnum():
+            while i < len(self.raw) and not self.raw[i].isalnum():
                 i += 1
-                if MARK.match(self.text[i - 1]):
+                if MARK.match(self.raw[i - 1]) or FOLD.match(self.raw[i - 1]):
                     return i
-            while i < len(self.text) and self.text[i].isalnum():
+            while i < len(self.raw) and self.raw[i].isalnum():
                 i += 1
         return i
 
     def _delete(self, a, b, keep=False):
         if keep:
-            self.killed = self.text[a:b]
+            self.killed = self.raw[a:b]
         self._splice(a, b, '', typed=not keep)
 
     def layout(self, limit):
         """Visual rows as (start, end), a cursor past the last cell going to a new row"""
-        rows, start, images = [], 0, 0
-        for line in self.text.split('\n'):
+        rows, start, images, pastes = [], 0, 0, 0
+        for line in self.raw.split('\n'):
             at, used = start, 0
             for i, ch in enumerate(line, start):
-                if ch < IMAGES:
+                if ch in WHOLE:
+                    pastes += 1
+                    w = len(label(WHOLE[ch], pastes))
+                elif ch < IMAGES:
                     w = TAB if ch == '\t' else cell(ch)
                 else:
                     images += 1
                     w = len(f'[Image {images}]')
                 while used and used + w > limit:
                     # Break after the last space when the row has one
-                    space = self.text.rfind(' ', at, i)
+                    space = self.raw.rfind(' ', at, i)
                     cut = space + 1 if space > at else i
                     rows.append((at, cut))
                     at, used = cut, self.wide(cut, i)
@@ -320,14 +376,14 @@ class Editor:
         a, b = rows[i]
         used, at = 0, a
         while at < b:
-            to = after(self.text, at)
+            to = after(self.raw, at)
             used += self.wide(at, to)
             if used > column:
                 break
             at = to
         # The end of a wrapped row is the start of the next one
         if at == b and i + 1 < len(rows) and rows[i + 1][0] == b and b > a:
-            at = before(self.text, at)
+            at = before(self.raw, at)
         return at
 
     def click(self, at):
@@ -339,13 +395,13 @@ class Editor:
             self.column = None
         a, b = self._line()
         if name == 'backspace':
-            self._delete(before(self.text, self.at), self.at)
+            self._delete(before(self.raw, self.at), self.at)
         elif name in ('delete', 'c-d'):
-            self._delete(self.at, after(self.text, self.at))
+            self._delete(self.at, after(self.raw, self.at))
         elif name in ('left', 'c-b'):
-            self.at = before(self.text, self.at)
+            self.at = before(self.raw, self.at)
         elif name in ('right', 'c-f'):
-            self.at = after(self.text, self.at)
+            self.at = after(self.raw, self.at)
         elif name in ('c-left', 'm-b', 'm-left'):
             self.at = self._word(-1)
         elif name in ('c-right', 'm-f', 'm-right'):
@@ -363,7 +419,7 @@ class Editor:
         elif name == 'c-u':
             self._delete(a if a < self.at else max(a - 1, 0), self.at, True)
         elif name == 'c-k':
-            self._delete(self.at, b if b > self.at else min(b + 1, len(self.text)), True)
+            self._delete(self.at, b if b > self.at else min(b + 1, len(self.raw)), True)
         elif name == 'c-y':
             self.run = None
             self.insert(self.killed)

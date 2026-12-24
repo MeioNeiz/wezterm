@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+from t3_paste import WHOLE
 from t3_view import (
     ANSI, ASIDE, COLUMN, CONTROL, ENDASIDE, ENDWEB, JOIN, KEPT, RESET, SKIP, SOURCE, UNLINK, WEB,
     cell, keep, width)
@@ -307,7 +308,12 @@ class Select:
         box, editor, rows, start = self.boxed
         if not 0 <= y - self.box_y < len(box) or x < self.inset:
             return
-        editor.click(editor.under(rows, y - self.box_y + start, x - self.inset - 2))
+        row, column = y - self.box_y + start, x - self.inset - 2
+        at = editor.under(rows, row, column)
+        editor.click(at)
+        if editor.raw[at:at + 1] in WHOLE and at < rows[row][1] and \
+                column >= editor.wide(rows[row][0], at):
+            editor.unfold(at)
         if self.seek:
             self.end_seek()
         if self.focus and not self.focus['sent']:

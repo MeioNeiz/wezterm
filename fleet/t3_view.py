@@ -7,6 +7,7 @@ import unicodedata
 from datetime import datetime
 
 import t3_talk as talk
+from t3_paste import labels
 
 ACTIVE = ('preparing', 'starting', 'running', 'waiting')
 DONE = ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
@@ -1056,8 +1057,13 @@ def bullet(text, limit, lead, colour, previous=None, writing=False):
     return [(first if i == 0 else rest) + row for i, row in enumerate(rows)]
 
 
+def stands_for(words, whole):
+    """Words that copy as the whole they stand for"""
+    return SOURCE % keep(whole) + words[0] + ''.join(SOURCE % 0 + ch for ch in words[1:])
+
+
 def user_block(text, limit, colour=BLUE, ink=TEXT):
-    rows = wrap(tabs(clean(text, raw=True)), limit - 4)
+    rows = wrap(labels(tabs(clean(text, raw=True)), stands_for), limit - 4)
     out = [f'{USER_BG}{colour}{aside("❯ " if i == 0 else "  ")}{ink}{r}'
            f'{aside(" " * (limit - 2 - width(r)))}{RESET}' for i, r in enumerate(rows)]
     return out

@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import queue
+import random
 import re
 import signal
 import subprocess
@@ -29,6 +30,7 @@ import t3_images  # noqa: E402
 import t3_input  # noqa: E402
 import t3_link  # noqa: E402
 import t3_outside  # noqa: E402
+import t3_paste  # noqa: E402
 import t3_rewind  # noqa: E402
 import t3_safety  # noqa: E402
 import t3_seek  # noqa: E402
@@ -2151,6 +2153,262 @@ class InTalk(Pointer):
         self.assertIn('2 of 3', self.paint(app, 30, 60)[-1])
         self.type(app, 'c-o')
         self.assertEqual(app.seek['at'], ('i30', 1))
+
+
+class Folded(Pointer):
+    """A long paste is one line, and never less than itself anywhere else"""
+    LOG = '\n'.join(f'{n}: a line of some log' for n in range(80))
+    LABEL = '[Pasted text #1 +79 lines]'
+
+    def setUp(self):
+        t3_paste.KNOWN.clear()
+
+    def box(self, rows):
+        return ' '.join(' '.join(rows[-5:-1]).split())
+
+    def test_one_line_and_sent_whole(self):
+        app = self.app()
+        app.put_in = Mock()
+        app.key('text', 'look: ')
+        app.key('paste', self.LOG)
+        app.key('text', ' ok?')
+        rows = self.paint(app)
+        self.assertIn(f'❯ look: {self.LABEL} ok?', self.box(rows))
+        whole = f'look: {self.LOG} ok?'
+        self.assertEqual(app.editor.text, whole)
+        app.key('key', 'enter')
+        app.put_in.assert_called_once_with(whole, False)
+
+    def test_short_ones_and_other_boxes_are_as_they_were(self):
+        for text, folds in (('a\nb\nc', False), ('a\nb\nc\n', False), ('a\nb\nc\nd', True),
+                            ('x' * 800, False), ('x' * 801, True)):
+            e = t3_vim.editor()
+            e.take('paste', text, None)
+            self.assertEqual((e.raw != text, e.text), (folds, text))
+            e = Editor()
+            e.take('paste', text, None)
+            self.assertEqual((e.raw, e.text), (text, text))
+
+    def test_kept_by_all_that_moves_a_draft(self):
+        app = self.app()
+        self.paint(app)
+        whole = f'see {self.LOG}\nplease'
+        app.key('text', 'see ')
+        app.key('paste', self.LOG)
+        app.key('key', 'c-j')
+        app.key('text', 'please')
+
+        def there():
+            self.assertEqual(app.editor.text, whole)
+            self.assertIn(self.LABEL, self.box(self.paint(app)))
+        there()
+        app.key('key', 'c-s')
+        self.assertEqual((app.editor.text, app.stash), ('', whole))
+        app.key('key', 'c-s')
+        there()
+        app.key('key', 'c-c')
+        self.assertEqual(app.editor.text, '')
+        app.key('key', 'up')
+        there()
+        app.key('key', 'c-c')
+        app.key('key', 'c-y')
+        there()
+        app.key('key', 'left')
+        app.save()
+        # Another window, which knows nothing but what is on the disk
+        for known in t3_paste.KNOWN, t3_paste.FOLDS, t3_paste.WHOLE:
+            known.clear()
+        t3_paste.BOOK[1] = None
+        app.drafts.close()
+        app.put_up(app.thread, app.kept(app.thread.id))
+        there()
+        self.assertEqual(app.editor.place, len(whole) - 1)
+        # Without that file it is drawn in full, and still there
+        for known in t3_paste.KNOWN, t3_paste.FOLDS, t3_paste.WHOLE:
+            known.clear()
+        app.editor.set(whole)
+        self.assertEqual((app.editor.text, app.editor.raw), (whole, whole))
+
+    def test_opened_by_a_click_or_the_same_paste(self):
+        app = self.app()
+        app.key('text', 'see ')
+        app.key('paste', self.LOG)
+        rows = self.paint(app)
+        self.assertIn('paste again', rows[-1])
+        app.key('paste', self.LOG)
+        self.assertEqual((app.editor.raw, app.editor.at), ('see ' + self.LOG,) + (4 + len(self.LOG),))
+        app.key('key', 'c-_')
+        self.assertEqual(len(app.editor.raw), 5)
+        rows = self.paint(app)
+        y = next(y for y, row in enumerate(rows) if self.LABEL in row)
+        self.click(app, 2, y)
+        self.assertEqual((len(app.editor.raw), app.editor.at), (5, 0))
+        self.click(app, 70, y)
+        self.assertEqual((len(app.editor.raw), app.editor.at), (5, 5))
+        self.click(app, 12, y)
+        self.assertEqual(app.editor.raw, 'see ' + self.LOG)
+        # Changed there it is his own text
+        app.key('key', 'end')
+        app.key('text', '!')
+        self.assertEqual(app.editor.text, app.editor.raw)
+        app.editor.set(app.editor.text)
+        self.assertIn('some log!', app.editor.text)
+
+    def test_deleted_whole_and_back(self):
+        for keys in ('backspace',), ('c-w',), ('c-u',), ('home', 'delete'), ('home', 'c-k'):
+            e = t3_vim.editor()
+            e.take('paste', self.LOG, None)
+            for key in keys:
+                e.key(key)
+            self.assertEqual(e.text, '')
+            e.key('c-_')
+            self.assertEqual(e.text, self.LOG)
+
+    def test_a_copy_from_the_talk_is_whole(self):
+        app = self.app()
+        other = self.LOG.replace('log', 'file\tx')
+        for text in (self.LOG, other):
+            t3_paste.pasted(text)
+        text = f'see {self.LOG} and\n{other}, ok'
+        app.thread.turnItems['mine'] = dict(id='mine', ordinal=10**6, status='completed', text=text,
+                                            type='user_message', createdBy='user')
+        app.thread.timeline = None
+        for w in (120, 60, 24):
+            rows = self.paint(app, w=w)
+            y = next(y for y, row in enumerate(rows) if '❯ see' in row)
+            end = next(i for i in range(y, len(rows)) if 'ok' in rows[i])
+            self.assertNotIn('of some', ''.join(rows))
+            got = self.mouse(app, ('press', (0, y)), ('drag', (w - 1, end)), ('release', (w - 1, end)))
+            self.assertEqual(got.strip(), text, w)
+        self.assertIn(f'❯ see {self.LABEL} and', ''.join(self.paint(app)))
+
+    def test_two_of_them_and_a_copy(self):
+        app = self.app()
+        other = self.LOG.replace('log', 'file')
+        app.key('paste', self.LOG)
+        app.key('text', ' and ')
+        app.key('paste', other)
+        rows = self.paint(app)
+        self.assertIn(f'{self.LABEL} and [Pasted text #2 +79 lines]', self.box(rows))
+        y = next(y for y, row in enumerate(rows) if self.LABEL in row)
+        got = self.mouse(app, ('press', (0, y)), ('drag', (90, y)), ('release', (90, y)))
+        self.assertIn(self.LOG + ' and ' + other, got)
+
+    def test_vim_takes_it_as_one_character_and_loses_nothing(self):
+        rand = random.Random(7)
+        keys = [*'hjklwbeWBE0$^xXdcyDCSpPuiaIAoOrJ~vVG%.fg<>', 'esc', 'esc', 'c-w', 'backspace', 'up',
+                'left', 'right', 'home', 'end', 'c-_']
+        for round_ in range(150):
+            e = t3_vim.Vim('one (two)\nthree', folds=True)
+            for step in range(40):
+                key = rand.choice(keys)
+                if rand.random() < .1:
+                    # Never the same twice, which would open it
+                    e.take('paste', self.LOG.replace(' a ', f' {step}a '), lambda *a: None)
+                elif not e.take('key' if len(key) > 1 else 'text', key, lambda *a: None):
+                    e.key(key) if len(key) > 1 else e.insert(key)
+                self.assertTrue(0 <= e.at <= len(e.raw))
+                # Whole or not at all
+                self.assertEqual(e.text, t3_paste.unfold(e.raw))
+                self.assertEqual(sorted(re.findall(r'40: (\d+a) line', e.text)),
+                                 sorted(re.findall(r'79: (\d+a) line', e.text)))
+                rows = e.layout(30)
+                self.assertEqual(''.join(e.raw[a:b] for a, b in rows), e.raw.replace('\n', ''))
+            while e.undo():
+                pass
+            self.assertEqual(e.text, 'one (two)\nthree')
+
+    def test_an_editor_of_his_own_has_all_of_it(self):
+        e = t3_vim.editor('')
+        e.take('paste', self.LOG, None)
+        e.insert(' x')
+        e.become(self.LOG + ' y')
+        self.assertEqual((e.text, len(e.raw)), (self.LOG + ' y', 3))
+        e.become(self.LOG.replace('40:', 'forty:'))
+        self.assertIn('forty:', e.raw)
+        e.key('c-_')
+        self.assertEqual(e.text, self.LOG + ' y')
+
+    def test_in_the_talk(self):
+        app = self.app()
+        t3_paste.pasted(self.LOG)
+        app.thread.turnItems = {
+            'a': dict(id='a', ordinal=1, type='user_message', text=f'see {self.LOG} ok',
+                      status='completed'),
+            'b': dict(id='b', ordinal=2, type='user_message', status='completed',
+                      text='typed\n' * 9)}
+        app.thread.timeline = None
+        rows = self.paint(app)
+        self.assertTrue(any(f'see {self.LABEL} ok' in row for row in rows))
+        self.assertEqual(sum('typed' in row for row in rows), 9)
+        self.click(app, 4, next(y for y, row in enumerate(rows) if self.LABEL in row))
+        app.follow, app.top = False, (0, 0)
+        self.assertTrue(any('3: a line of some log' in row for row in self.paint(app)))
+        self.assertEqual(app.sent()[0], f'see {self.LOG} ok')
+
+    def test_a_question_and_a_new_thread(self):
+        app = self.app()
+        app.focus = dict(id='r', sent=True, typed=('', 0))
+        app.focus_key('paste', self.LOG)
+        self.assertEqual((app.editor.text, len(app.editor.raw)), (self.LOG, 1))
+        app.focus = None
+        app.editor.set('')
+        app.open_panel('new')
+        app.key('paste', self.LOG)
+        self.assertEqual(app.typed(), self.LOG)
+        self.assertTrue(any(self.LABEL in row for row in self.paint(app)))
+        app.save_words()
+        app.close_panel()
+        app.open_panel('new')
+        self.assertTrue(app.panel['text'].text.startswith(self.LOG))
+
+    def test_the_file_is_private_and_stays_small(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(t3_paste.KNOWN, clear=True), \
+                patch.object(t3_paste, 'BOOK', [None, None]):
+            path = Path(d)/'pastes'
+            t3_paste.follow(path)
+            t3_paste.pasted('secret ' * 200)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertLess(path.stat().st_size, 150)
+            path.write_text(path.read_text() + 'half a li\n[1]\n' + '["x", 900, "y"]\n' * 2500)
+            t3_paste.follow(path)
+            self.assertEqual(len(path.read_text().splitlines()), 1000)
+
+    def test_a_character_of_ours_from_elsewhere(self):
+        self.assertEqual(Keys().feed('\x1b[200~a\U00106000\x1b[201~\U00106000'.encode()),
+                         [('paste', 'a\ufffd'), ('text', '\ufffd')])
+        self.assertEqual(t3_vim.editor('a\U00106000').text, 'a\ufffd')
+        self.assertEqual(t3_paste.shortened('a\U00106000'), 'a\ufffd')
+
+    def test_a_large_one_does_not_hold_the_keys_up(self):
+        app = self.app()
+        app.key('paste', self.LOG * 300)  # half a megabyte
+        self.paint(app)
+        start = time.monotonic()
+        for _ in range(20):
+            app.key('text', 'x')
+            self.paint(app)
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_a_log_full_of_the_line_another_starts_with(self):
+        line = '=' * 100
+        logs = ['\n'.join(f'{line}\n== {word} {n}\n{line}' for n in range(400))
+                for word in ('step', 'stage')]
+        t3_paste.pasted(logs[0])
+        start = time.monotonic()
+        self.assertEqual(t3_paste.shortened(logs[1]), logs[1])
+        self.assertEqual(t3_paste.shortened(f'=={logs[0]}=='), f'=={t3_paste.fold(logs[0])}==')
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_a_file_named_on_the_line_after_one(self):
+        app = self.app()
+        app.key('paste', self.LOG + '\n')
+        app.key('text', '@ge')
+        self.assertEqual(app.typed_word(), ('@', 1, 'ge'))
+        app.editor.set('')
+        app.key('text', '/comp')
+        app.key('paste', self.LOG)
+        self.assertEqual(app.offering(), [])
 
 
 class Freeze(Sample):
@@ -7235,7 +7493,7 @@ class Shortcuts(Pointer):
         app.key('text', '?')
         for step in (('key', 'pgdn'), ('wheel', 1), ('key', 'down')):
             app.help_top, seen = 0, []
-            for _ in range(120):
+            for _ in range(200):
                 rows = self.paint(app, 12, 70)
                 self.assertIn('any key goes back', rows[-1])
                 seen += rows[:-1]
@@ -10528,6 +10786,279 @@ os.execv(sys.executable, [sys.executable, '-B', sys.argv[0], 'again'])
 
 def new_id_of():
     return 'shell:' + t3_client.new_id()
+
+
+class Earlier(Started):
+    """Up in the box of a new thread"""
+    gone, kept_words = Starting.gone, Starting.kept_words
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home, self.lines = Path(tmp.name), []
+        p = patch.object(t3_ui.App, 'claude_home', lambda app: self.home)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def native(self, display, project='/demo/MeioSim', **pastes):
+        self.lines.append(json.dumps(dict(
+            display=display, project=project, timestamp=1000 * (len(self.lines) + 1),
+            pastedContents={k[1:]: v for k, v in pastes.items()}), ensure_ascii=False))
+        (self.home/'history.jsonl').write_text('\n'.join(self.lines) + '\n')
+
+    def opened(self, *sent, wait=False, **more):
+        """`sent` in a thread of T3, later than any of Claude Code's"""
+        app = self.app()
+        for t in app.shell.threads.values():
+            t['worktreePath'] = '/elsewhere'
+        thread = dict(next(iter(app.shell.threads.values())), id='near', worktreePath=None)
+        app.shell.threads['near'] = thread
+        items = [dict(dict(id=f'm{i}', ordinal=i, type='user_message', status='completed', text=x,
+                           createdBy='user', startedAt=f'2026-12-01T10:{i:02}:00Z'), **more)
+                 for i, x in enumerate(sent)]
+        self.asked = []
+
+        def projection(tid):
+            self.asked.append(tid)
+            return dict(kind='snapshot', snapshotSequence=0,
+                        projection=dict(thread=thread, turnItems=items))
+        app.client.projection = projection
+        self.waiting = []
+        app.apart = lambda run, done=None: (
+            self.waiting.append((run, done)) if wait else done(run()))
+        app.open_new(dict(app.settings(), folder=''), app.client.models())
+        return app
+
+    def arrive(self):
+        for run, done in self.waiting:
+            done(run())
+        self.waiting = []
+
+    def ups(self, app, n, key='up'):
+        out = []
+        for _ in range(n):
+            app.key('key', key)
+            out.append(app.panel['text'].text)
+        app.brought = 0  # he has seen it
+        return out
+
+    def test_of_the_folder_newest_first(self):
+        self.native('old')
+        self.native('not here', '/demo/MeioSim/sim')
+        self.native('said twice')
+        self.native('[from lead] do this')
+        self.native('!ls')
+        app = self.opened('one', '[from other] an agent', 'said twice', 'two')
+        app.key('text', 'my draft')
+        self.assertEqual(self.ups(app, 5), ['two', 'said twice', 'one', 'old', 'old'])
+        self.assertEqual(self.ups(app, 4, 'down'), ['one', 'said twice', 'two', 'my draft'])
+        self.assertEqual(self.ups(app, 1, 'down'), ['my draft'])
+        self.assertEqual(self.asked, ['near'])
+
+    def test_messages_agents_sent_are_not_his(self):
+        app = self.opened('a task', createdBy='agent')
+        self.assertEqual(self.ups(app, 1), [''])
+        self.assertIn('Nothing was sent from this folder', app.footer(120))
+
+    def test_pastes_come_whole_or_not_at_all(self):
+        (self.home/'paste-cache').mkdir()
+        (self.home/'paste-cache/ab12.txt').write_text('kept\nin a file')
+        self.native('gone [Pasted text #1 +9 lines]', _1=dict(id=1, contentHash='cd34'))
+        self.native('outside [Pasted text #1]', _1=dict(id=1, contentHash='../ab12'))
+        self.native('picture [Image #1]')
+        self.native('a [Pasted text #1 +1 lines] b [Pasted text #2]',
+                    _1=dict(id=1, contentHash='ab12'), _2=dict(id=2, content='[Image #7] \\1'))
+        app = self.opened()
+        self.assertEqual(self.ups(app, 2), ['a kept\nin a file b [Image #7] \\1'] * 2)
+
+    def test_a_broken_file(self):
+        self.native('fine')
+        (self.home/'history.jsonl').write_text(
+            '{"project": "/demo/MeioSim"\n["/demo/MeioSim"]\n"/demo/MeioSim"\n' + self.lines[0] +
+            '\n{"project": "/demo/MeioSim", "display": 3}\n')
+        self.assertEqual(self.ups(self.opened(), 1), ['fine'])
+
+    def test_up_moves_in_the_text_first(self):
+        app = self.opened('one\ntwo')
+        app.key('text', 'a\nb')
+        self.assertEqual(self.ups(app, 1), ['a\nb'])
+        self.assertEqual(self.waiting + self.asked, [])
+        self.assertEqual(self.ups(app, 1), ['one\ntwo'])
+
+    def test_sent_as_the_first_message_and_the_draft_is_kept(self):
+        app = self.opened('one')
+        app.key('text', 'my draft')
+        self.ups(app, 1)
+        app.save_words()
+        self.assertEqual(self.kept_words(app), ['my draft'])
+        app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], ['one'])
+        self.assertEqual(self.kept_words(app), ['my draft'])
+        self.assertIn('/new brings it back', app.footer(120))
+
+    def test_only_looked_at(self):
+        app = self.opened('one')
+        self.ups(app, 1)
+        app.key('key', 'esc')
+        self.assertIsNone(app.panel)
+        self.assertEqual((app.unsent, self.kept_words(app)), ('', []))
+
+    def test_edited(self):
+        app = self.opened('one', 'two')
+        app.key('text', 'my draft')
+        self.ups(app, 1)
+        app.key('text', ' more')
+        app.save_words()
+        self.assertEqual(self.kept_words(app), ['my draft\ntwo more'])
+        self.assertEqual(self.ups(app, 3), ['my draft', 'two', 'one'])
+        self.assertEqual(self.ups(app, 3, 'down'), ['two', 'my draft', 'two more'])
+        app.key('key', 'esc')
+        self.assertEqual(app.unsent, 'my draft\ntwo more')
+
+    def test_enter_waits_for_what_up_brings(self):
+        app = self.opened('one', wait=True)
+        self.assertEqual(self.ups(app, 1), [''])
+        app.key('key', 'enter')
+        self.assertIsNotNone(app.panel)
+        self.assertIn('Still looking', app.footer(120))
+        self.arrive()
+        self.assertEqual(app.panel['text'].text, 'one')
+        app.brought = 0
+        app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], ['one'])
+
+    def test_what_comes_late_changes_nothing_typed(self):
+        app = self.opened('one', wait=True)
+        self.ups(app, 1)
+        app.key('text', 'x')
+        self.arrive()
+        self.assertEqual(app.panel['text'].text, 'x')
+        app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], ['x'])
+
+    def test_a_t3_that_does_not_answer(self):
+        self.native('fine')
+        app = self.opened('one')
+
+        def projection(tid):
+            raise t3_client.T3Error('gone')
+        app.client.projection = projection
+        self.assertEqual(self.ups(app, 1), ['fine'])
+
+    def test_another_folder(self):
+        self.native('sim', '/demo/MeioSim/sim')
+        app = self.opened('one')
+        app.key('text', 'my draft')
+        self.assertEqual(self.ups(app, 1), ['one'])
+        app.panel['values']['folder'] = '/demo/MeioSim/sim'
+        self.assertEqual(self.ups(app, 1), ['sim'])
+        self.assertEqual(self.ups(app, 1, 'down'), ['my draft'])
+
+    def test_what_was_left_there_comes_first(self):
+        app = self.opened('one')
+        app.panel['text'].set('left')
+        self.gone(app)
+        app.open_new(dict(app.settings(), folder=''), app.client.models())
+        self.assertEqual(self.ups(app, 2), ['left', 'one'])
+        self.assertEqual(self.ups(app, 1, 'down'), ['left'])
+
+    def test_with_its_picture(self):
+        app = self.opened('see [Image 1]', attachments=[dict(type='image', id='a', name='a.png')])
+        with patch.object(app, 'add_image', return_value='\U00108000') as add:
+            self.assertIn('\U00108000', self.ups(app, 1)[0])
+        add.assert_called_once()
+
+    def test_an_enter_on_its_way_does_not_start_what_has_just_come(self):
+        app = self.opened('delete it all', wait=True)
+        app.key('text', 'my draft')
+        self.ups(app, 1)
+        self.arrive()
+        app.key('key', 'enter')
+        self.assertEqual((app.panel['text'].text, app.sending), ('delete it all', []))
+        self.assertIn('only just come', app.footer(120))
+        time.sleep(t3_setup.SURE)
+        app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], ['delete it all'])
+
+    def test_an_enter_after_one_more_up(self):
+        app = self.opened('one', 'two')
+        for key in 'up', 'up', 'enter':
+            app.key('key', key)
+        self.assertEqual([m['text'] for m in app.sending], ['one'])
+
+    def test_prompts_that_never_come(self):
+        app = self.opened('one', wait=True)
+        self.ups(app, 1)
+        since, text = app.panel['looking']
+        app.panel['looking'] = since - 60, text
+        app.key('key', 'enter')
+        self.assertIsNone(app.starting)
+        self.arrive()
+        self.assertEqual(app.panel['text'].text, '')
+        app.key('key', 'enter')
+        self.assertIsNotNone(app.starting)
+
+    def test_no_list_over_an_earlier_prompt(self):
+        app = self.opened('first', 'see @ge')
+        rows = [dict(name='gear.zig', put='@gear.zig', about='', hint='')]
+        with patch.object(app, 'file_rows', return_value=rows):
+            self.assertEqual(self.ups(app, 2), ['see @ge', 'first'])
+            self.ups(app, 1, 'down')
+            app.key('key', 'enter')
+        self.assertEqual([m['text'] for m in app.sending], ['see @ge'])
+
+    def test_another_folder_from_its_newest(self):
+        for text in 'abcd':
+            self.native(text, '/demo/MeioSim/sim')
+        app = self.opened('one', 'two', 'three')
+        app.key('text', 'my draft')
+        self.ups(app, 2)
+        app.panel['values']['folder'] = '/demo/MeioSim/sim'
+        self.assertEqual(self.ups(app, 4), ['d', 'c', 'b', 'a'])
+        app.panel['values']['folder'] = '/demo/MeioSim/none'
+        self.assertEqual(self.ups(app, 1), ['my draft'])
+        self.assertIn('Nothing was sent from this folder', app.footer(120))
+
+    def test_a_picture_that_fails_in_the_hidden_draft(self):
+        app = self.opened('one')
+        mark = '\U00108000'
+        app.image_reads[mark] = None
+        app.panel['text'].set(f'see {mark}')
+        self.ups(app, 1)
+        app.image_read(mark, '/a.png', '')
+        self.assertEqual(self.ups(app, 1, 'down'), ['see /a.png'])
+
+    def test_what_no_box_can_hold(self):
+        self.native('a\x1b[31mb\x07 \U00106000\U00108000')
+        app = self.opened()
+        app.key('text', 'my draft')
+        self.assertEqual(self.ups(app, 2), ['a[31mb \ufffd\ufffd'] * 2)
+        self.assertEqual(app.own_words(), 'my draft')
+
+    def test_a_kept_draft_has_its_folder(self):
+        app = self.opened('one')
+        app.key('text', 'my draft')
+        self.ups(app, 1)
+        app.key('key', 'enter')
+        file, = Path(app.cache_root).glob('cc-t3-ui/words-*.json')
+        kept = json.loads(file.read_text())
+        self.assertEqual((kept['text'], kept['place'][1]), ('my draft', ''))
+
+    def test_one_thread_that_cannot_be_read(self):
+        self.native('fine')
+        app = self.opened('one')
+        app.client.projection = lambda tid: dict(kind='snapshot', projection=None)
+        self.assertEqual(self.ups(app, 1), ['fine'])
+
+    def test_vim(self):
+        app = self.opened('one')
+        app.panel['text'] = t3_vim.Vim('')
+        app.key('key', 'esc')
+        app.key('text', 'k')
+        self.assertEqual(app.panel['text'].text, 'one')
+        app.key('text', 'j')
+        self.assertEqual(app.panel['text'].text, '')
 
 
 if __name__ == '__main__':

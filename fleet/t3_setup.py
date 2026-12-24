@@ -12,6 +12,7 @@ from t3_accounts import CODEX, live_names, naming
 from t3_client import INTERACTION, RUNTIME, T3Error, Uncertain, new_id, wait_until
 from t3_images import MARK
 from t3_input import Editor, flat
+from t3_paste import follow
 from t3_vim import editor
 from t3_view import (ACTIVE, BLUE, BOLD, DIM, FAINT, MAUVE, RESET, TEXT, USER_BG, Thread, clean,
                      fit, fold, width, wrap)
@@ -244,6 +245,7 @@ class Setup:
             # What is typed next may be a new message, so not on the same line
             text, self.unsent = self.unsent + '\n', ''
             back = text
+        follow(self.cache_folder()/'pastes')
         self.panel = dict(kind=kind, text=editor(text), field=None, filter=Editor(words), at=0,
                           picked=False, settled=False, account=None, back=back, missing='')
         was, self.picker = self.picker, False
@@ -272,6 +274,7 @@ class Setup:
     def open_new(self, values, catalog, text=''):
         """The same panel with everything settled, t3_new.py. A `text` starts at once"""
         self.catalog, self.picker, self.fresh = catalog, False, True
+        follow(self.cache_folder()/'pastes')
         self.panel = dict(kind='new', text=editor(text), field=None, filter=Editor(), at=0,
                           picked=True, settled=True, account=None, back='', missing='',
                           values=dict(values, runtime=ACCESS))
@@ -293,7 +296,7 @@ class Setup:
         """Not from save(): what is sent has to be in the thread's file first"""
         p, now = self.panel, ''
         if p and p['kind'] == 'new':
-            now = self.typed()
+            now = self.own_words()
             if self.starting and now == self.editor.text:
                 now = ''
             now = '\n'.join(filter(None, (now, self.half_edited())))
@@ -374,7 +377,7 @@ class Setup:
             p['text'].text
 
     def close_panel(self):
-        text = self.typed()
+        text = self.own_words()
         if self.panel['kind'] == 'new' and text.strip() and not (
                 self.starting and text == self.editor.text):
             # While the panel still says for which folder
@@ -412,7 +415,8 @@ class Setup:
         elif kind == 'key' and key == 'enter':
             rows = self.shown() if field else []
             if new and not field:
-                self.start()
+                if not self.still_looking():
+                    self.start()
             elif rows:
                 value = rows[min(p['at'], len(rows) - 1)]['value']
                 if new:
@@ -434,7 +438,7 @@ class Setup:
         elif key in ('m-enter', 's-enter', 'c-j', 'c-enter'):
             p['text'].insert('\n')
         elif key in ('up', 'down'):
-            p['text'].vertical(1 if key == 'down' else -1, self.size[1] - self.inset - 4)
+            self.older(1 if key == 'down' else -1)
         elif kind == 'key':
             p['text'].key(key)
 
@@ -523,11 +527,18 @@ class Setup:
         p = self.panel
         if self.no_thread_yet(self.typed()):
             return
-        v, text, self.panel = p['values'], self.typed(), None
+        v, text = p['values'], self.typed()
+        hidden = self.hidden(text)
+        if hidden:
+            self.save_words()  # while the panel still says for which folder
+        self.panel = None
+        self.unsent = '\n'.join(filter(None, (self.unsent, hidden)))
         self.begin(dict(base=self.client.base, cid=new_id('cc-t3-ui:'),
                         title=title_of(MARK.sub('', text)),
                         native=not p['picked'] and bool(p['missing'] or not p['settled']),
                         **v), text=text)
+        if hidden:
+            self.say('What else you typed is kept · /new brings it back', 12)
 
     def begin(self, launch, kept=None, text=''):
         if self.starting:

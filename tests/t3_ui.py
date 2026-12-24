@@ -523,6 +523,29 @@ class Starting(Case):
         self.assertEqual(row['worktreePath'], str(below))
         self.assertEqual(row['modelSelection']['options'], [{'id': 'effort', 'value': 'high'}])
 
+    def test_up_in_a_new_one_brings_the_prompts_of_the_folder(self):
+        place = self.server.repo/'earlier'
+        place.mkdir()
+        file = self.server.home/'.claude/history.jsonl'
+        old = file.read_text() if file.exists() else None
+        self.addCleanup(lambda: file.unlink() if old is None else file.write_text(old))
+        file.write_text((old or '') + json.dumps(dict(
+            display='from native', project=str(place), timestamp=1000, pastedContents={})) + '\n')
+        u = self.typed('claude', '--', 'from t3', folder=place)
+        u.until('Echo: from t3', 20)
+        u.close(signal.SIGTERM)
+        u = self.typed('claude', folder=place)
+        u.until('Opus 5.6')
+        u.send('draft')
+        u.until('draft')
+        u.send('\x1b[A')
+        u.until(lambda s: 'from t3' in s and 'draft' not in s)
+        u.send('\x1b[A')
+        u.until('from native')
+        u.send('\r')
+        u.until('Echo: from native', 20)
+        self.assertEqual(len(self.made('from native')), 1)
+
     def test_the_lists_in_the_box_of_a_typed_claude(self):
         # T3 keeps a folder's list for minutes, so one no other test has asked about
         place = self.server.repo/'with skills'
@@ -1287,6 +1310,22 @@ class Talking(Case):
             u.send('\x03')
             self.assertTrue(wait_until(lambda: not t.queued()))
         self.assertNotIn('held', ' '.join(self.server.prompts(t.sid())))
+
+    def test_a_long_paste_is_folded_and_arrives_whole(self):
+        log = '\n'.join(f'{n}: some log' for n in range(60))
+        t, u = self.open('Folded')
+        u.until('Echo: hello')
+        u.send(f'see \x1b[200~{log}\x1b[201~ ok')
+        u.until('see [Pasted text #1 +59 lines] ok')
+        files = self.server.home/'.cache/cc-t3-ui'
+        self.assertTrue(wait_until(lambda: any(
+            json.loads(p.read_text()).get('draft') == f'see {log} ok' for p in files.glob('*.json'))))
+        u.close(signal.SIGKILL)
+        u = self.ui(t.id)
+        u.until('see [Pasted text #1 +59 lines] ok')
+        u.send('\r')
+        self.assertTrue(wait_until(lambda: f'see {log} ok' in texts(t), 20))
+        u.until(lambda s: '❯ see [Pasted text #1 +59 lines] ok' in s and '59: some log' not in s)
 
     def test_pasted_tabs_arrive(self):
         t = self.server.start('hello', 'Tabs')

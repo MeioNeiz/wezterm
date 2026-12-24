@@ -314,6 +314,9 @@ class Images:
         for e in (self.editor, self.panel and self.panel['text']):
             if e:
                 e.swap(mark, became)
+        p = self.panel or {}
+        p.update({k: new(p[k]) for k in ('before', 'recalled') if k in p},
+                 laid=[new(x) for x in p.get('laid', ())])
         for name in ('stash', 'before', 'recalled', 'taken', 'cold', 'unsent'):
             setattr(self, name, new(getattr(self, name)))
         self.early = self.early and (new(self.early[0]), self.early[1])
@@ -406,10 +409,11 @@ class Images:
                 why = error
         return here, why
 
-    def with_images(self, text):
-        """An earlier message as it was sent"""
-        found = next((i.get('attachments') for i in reversed(self.thread.items())
-                      if i['type'] == 'user_message' and self.is_typed(i, text)), None)
+    def with_images(self, text, found=None):
+        """An earlier message as it was sent. found: its attachments, of another thread"""
+        if found is None:
+            found = next((i.get('attachments') for i in reversed(self.thread.items())
+                          if i['type'] == 'user_message' and self.is_typed(i, text)), None)
         marks = []
         for a in found or []:
             if a.get('type') == 'image':

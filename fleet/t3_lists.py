@@ -12,6 +12,7 @@ from t3_bang import is_shell
 from t3_client import T3Error
 from t3_images import spelled
 from t3_input import Editor, flat
+from t3_paste import FOLD, WHOLE
 from t3_view import (
     BLUE, BOLD, DIM, FAINT, MAUVE, RESET, TEXT, USER_BG, clean, clip, fit, trim, width)
 
@@ -168,7 +169,8 @@ class Lists:
         """The box a list can open over, if there is one"""
         p = self.panel
         if p:
-            return p['text'] if p['kind'] == 'new' and not p['field'] else None
+            return p['text'] if p['kind'] == 'new' and not (
+                p['field'] or self.from_folder()) else None
         if self.thread and not (self.recipient or self.focus or self.from_history() or
                                 self.from_queue()):
             return self.editor
@@ -177,10 +179,12 @@ class Lists:
         """(/ or @, where it starts, the rest of it up to the cursor)"""
         e = self.typed_in()
         if not e or is_shell(e.text) or e.mode not in ('', 'INSERT') or \
-                e.text[e.at:e.at + 1].strip():
+                e.raw[e.at:e.at + 1].strip():
             return None
-        m = re.search(r'(?:\A(/)|(?:\A|(?<=\s))(@))([^\s/@][^\s@]*|)\Z',
-                      e.text[max(0, e.at - 400):e.at])
+        # A paste that ends with a line is as good as that line's end
+        part = FOLD.sub(lambda m: m[0] if WHOLE[m[0]][-1:].strip() else '\n',
+                        e.raw[max(0, e.at - 400):e.at])
+        m = re.search(r'(?:\A(/)|(?:\A|(?<=\s))(@))([^\s/@][^\s@]*|)\Z', part)
         start = e.at - len(m[3]) - 1 if m else 0
         return (m[1] or m[2], start, m[3]) if m and (m[2] or not start) else None
 
@@ -236,7 +240,7 @@ class Lists:
                 self.enter_field(row['name'])
                 return True
             # Never with a draft behind it, which would go to the agent
-            behind = e.text[e.at:].strip()
+            behind = e.raw[e.at:].strip()
             if key == 'enter' and whole:
                 if behind and row['name'] in ALONE:
                     self.say(f'Not sent: /{word} has other text behind it')

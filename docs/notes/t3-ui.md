@@ -57,6 +57,27 @@ t3_client.py, then this list.
 - T3 keeps the pictures of a message taken back from the queue. Codex leaves out one it cannot
   decode and says nothing
 
+## A long paste
+
+- Over 800 characters or more than three lines, as in Claude Code: `[Pasted text #1 +79 lines]`
+  in the box and in the talk. The same paste again, or a click on it, opens it to edit;
+  ctrl-x ctrl-e and ctrl-o show it whole
+- In the editor it is one private-use character (`fleet/t3_paste.py`), so no key can cut one in
+  half. Only the editor knows that: `raw` and `at` count with it, `text` is always whole, and that
+  is what goes to T3, the draft file, ctrl-s and history. New code outside reads `text`, never `raw`
+- Folded again after a restart by `~/.cache/cc-t3-ui/pastes`: the first 40 characters, length,
+  probe and hash of each. What is not in there, such as a paste in T3's own app, is drawn whole
+- `/find` finds nothing inside a folded one until ctrl-o. A drag over it copies all of it
+
+## Up in the box of a new thread
+
+- What was sent from that folder, newest first: by its 20 newest threads in T3, and by native
+  Claude Code, whose `~/.claude/history.jsonl` has a folder with each prompt (`fleet/t3_before.py`).
+  Read at the first up. An enter given while it is read waits, or it would start an empty thread
+- Left out: agents' messages, `!` commands, and native prompts with a picture or with a paste that
+  Claude Code has deleted, as they could not be sent whole. Native Codex: its history has no folder
+- The draft it hides comes back with down, and after a start with /new
+
 ## Finding in the open talk
 
 `/find`, or alt-up and then `/`: `t3_seek.py`. As in Claude Code's transcript, whose keys these are.

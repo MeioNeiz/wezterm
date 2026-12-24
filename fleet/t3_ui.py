@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import t3_client  # noqa: E402
 import t3_safety  # noqa: E402
 from t3_bang import Bang  # noqa: E402
+from t3_before import Before  # noqa: E402
 from t3_client import (Client, GONE_IN, T3Error, Uncertain, Unsent, VERIFIED, new_id,  # noqa: E402
                        wait_until)
 import t3_link  # noqa: E402
@@ -37,6 +38,7 @@ from t3_left import Inherits  # noqa: E402
 from t3_lists import Lists  # noqa: E402
 from t3_outside import CAPTURE, ENTER, LEAVE, RELEASE, Outside  # noqa: E402
 from t3_rewind import Rewind  # noqa: E402
+from t3_paste import follow, shortened  # noqa: E402
 from t3_read import REFUSALS, UNREAD, Reading, letters, row_after  # noqa: E402
 from t3_seek import Seek  # noqa: E402
 from t3_select import Select, linking  # noqa: E402
@@ -73,10 +75,13 @@ HELP = '''**Sending**
   Closed with an error, as :cq does, the box stays as it was
 - ctrl-v: the image on the clipboard. An image file dropped here, or its path pasted, goes
   in as the image too. Backspace takes it out whole
+- a paste of more than three lines or 800 characters is one line, here and in the talk. All of
+  it is sent. The same paste again or a click opens it, and ctrl-x ctrl-e shows it in full
 - tab or the right arrow in an empty box: takes the grey words, the agent's guess at what you
   say next. Enter does not send them until they are taken
 - up: takes back what is queued, all of it, to edit: enter sends it, tab queues it again.
-  With nothing queued, earlier messages and cleared text. Down brings the draft back
+  With nothing queued, earlier messages and cleared text. Down brings the draft back.
+  In the box of a new thread: what was sent from that folder before
 - alt-q: send a queue held by a stop
 - ! first in the box: a command. Enter runs it here, in the thread's folder, also while a turn
   runs. Your next message takes it along, with the end of a long output. Esc stops it, and
@@ -279,7 +284,7 @@ ID = re.compile(rf'(\s*)[\'"`]?\b((?:[\w-]+:)*{UUID}(?::[\w-]+)*)[\'"`]?')
 
 
 class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, Images, Subagents,
-          Usage, Suggest, Outside, Dial, Inherits):
+          Usage, Suggest, Outside, Dial, Inherits, Before):
     def __init__(self, client, want=None, mail=None):
         self.client, self.want, self.mail = client, want, mail
         self.events = queue.SimpleQueue()
@@ -474,6 +479,7 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
         self.early = self.guess = None
         self.search = self.shut = self.seek = None
         kept = self.read_since(drafts.load() if kept is None else kept)
+        follow(self.cache_folder()/'pastes')
         self.editor = editor(kept.get('draft', ''), kept.get('at'))
         self.recipient = self.kept_recipient(kept)
         # Whether these arrived is only known once the history is here
@@ -636,7 +642,7 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
 
     def record(self):
         pending = [{k: m[k] for k in ('cid', 'mid', 'text')} for m in self.sending]
-        text, at, cleared = self.editor.text, self.editor.at, self.cleared
+        text, at, cleared = self.editor.text, self.editor.place, self.cleared
         if self.from_history():
             text, at = self.before, len(self.before)
         elif self.before.strip():
@@ -1326,7 +1332,7 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
             self.go_back()
         e, text = self.editor, '\n'.join(map(self.words_back, texts))
         if e.text.strip():
-            e.set(f'{text}\n{e.text}', len(text) + 1 + e.at)
+            e.set(f'{text}\n{e.text}', len(text) + 1 + e.place)
         else:
             e.set(text)
 
@@ -1496,7 +1502,8 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
         early, when = f['typed']
         early = early if time.monotonic() - when < 1 else ''
         if early or e.text:
-            e.insert(early + value)
+            e.insert(early)
+            e.put(value) if kind == 'paste' else e.insert(value)
         else:
             self.key(kind, value)
 
@@ -1506,7 +1513,7 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
         if f['sent']:
             if kind in ('text', 'paste'):
                 e.to_end()
-                e.insert(value)
+                e.put(value) if kind == 'paste' else e.insert(value)
             elif value not in ('enter', 'tab', 'esc'):
                 return False
             return True
@@ -1515,7 +1522,9 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
             # Enter was meant for a question that is gone, so it sends nothing either
             half, self.focus = self.half.pop(place, ''), None
             e.to_end()
-            e.insert(half + (value if kind in ('text', 'paste') else ''))
+            e.insert(half + value * (kind == 'text'))
+            if kind == 'paste':
+                e.put(value)
             return True
         q, many = self.asked_now(), len(ask[2]) > 1
         if kind == 'key' and value in ('m-enter', 's-enter', 'c-j', 'c-enter'):
@@ -2301,7 +2310,7 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
 
     def clear_or_leave(self):
         if self.editor.text:
-            self.editor.killed = self.editor.text
+            self.editor.killed = self.editor.raw
             changed = not self.from_history()
             self.clear(self.before)  # the draft an earlier message hid
             if changed:
@@ -2447,8 +2456,10 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
             last = self.partial if i == len(items) - 1 else None
             to = message_out(item) if item['type'] == 'dynamic_tool' else None
             child = to and self.thread.native_subagent(to[0])
+            told = dict(item, text=shortened(item.get('text'))) if not expanded and \
+                item['type'] == 'user_message' and not from_agent(item) else item
             out = self.ran_lines(item, limit) or draw(
-                dict(item, subagent=child) if child else item, limit, expanded, last,
+                dict(item, subagent=child) if child else told, limit, expanded, last,
                 self.accent(), self.hue)
             message = self.thread.messages.get(item.get('messageId')) or {}
             out = timed(item, out, limit, message.get('createdAt'))
@@ -3014,7 +3025,7 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
                           heard_lines(m, word, w, self.hue, self.queued_sender(m))
                           if from_agent(m) else self.queued_lines(m.get('text'), w))
         for m in self.sending:
-            blocks.append(user_block(spelled(m['text']), w, DIM, DIM) + [
+            blocks.append(user_block(shortened(spelled(m['text'])), w, DIM, DIM) + [
                 note('Not confirmed by T3 yet', YELLOW)] * (m['state'] == 'unconfirmed'))
         rows, most = [row for block in blocks for row in block], max(self.size[0] // 4, 4)
         if len(rows) > most:
@@ -3113,7 +3124,7 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
         box = []
         for i, (a, b) in enumerate(rows[start:start + most]):
             lead = f'{colour}❯{RESET} ' if i + start == 0 else '  '
-            join = JOIN % 0 if a and editor.text[a - 1] != '\n' else ''
+            join = JOIN % 0 if a and editor.raw[a - 1] != '\n' else ''
             box.append(join + aside(lead) + editor.shown(a, b))
         if not editor.text:
             box[0] += FAINT + fit(hint, w - 3) + RESET
@@ -3313,6 +3324,9 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
             return f' {DIM}{fit("enter sends it to the agent · esc back to this thread", w - 2)}{RESET}'
         if t and t.ended:
             return f' {DIM}{fit("ctrl-p threads · /id · ? shortcuts", w - 2)}{RESET}'
+        if self.editor.after_paste():
+            text = 'paste again or click it to open it · enter sends all of it'
+            return f' {DIM}{fit(text, w - 2)}{RESET}'
         hints = ['enter sends · tab queues · ctrl-enter cuts in' if self.reads_now() else
                  'enter queues' if t.active() else 'tab takes the suggestion' if self.suggested()
                  else 'enter sends',
