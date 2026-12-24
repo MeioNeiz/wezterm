@@ -212,21 +212,21 @@ trap 'rm -rf "$work"' EXIT
 { ps -axo pid= 2>/dev/null || "$HOME/.claude/bin/cc-codex" pids; } | tr -d ' ' >"$work/pids"
 printf '%s\n' "$registry" >"$work/registry"
 
-# <file>:<first line> of each file in DIR, in the order of ls OPTIONS. Not awk: gawk stops at
-# a file that went since ls saw it, and every session after it would be without its pane
+# <file> TAB <first line> of each file in DIR, in the order of ls OPTIONS. Not as arguments:
+# gawk stops at a file that went since ls saw it, and every session after it would be without
+# its pane
 first_lines() {
-	(cd "$1" 2>/dev/null && ls ${2:-} 2>/dev/null | tr '\n' '\0' |
-		xargs -0 grep -asHm1 '' 2>/dev/null)
+	(cd "$1" 2>/dev/null && ls ${2:-} 2>/dev/null |
+		awk '{ if ((getline line < $0) > 0) print $0 "\t" line; close($0) }' 2>/dev/null)
 }
 
 # sid -> pane. A stale pane can still name a session that has moved, so newest file wins.
 first_lines "$PANE_MAP" -t |
-	awk '{ i = index($0, ":"); print substr($0, i + 1) "\t" substr($0, 1, i - 1) }' >"$work/panes"
+	awk '{ i = index($0, "\t"); print substr($0, i + 1) "\t" substr($0, 1, i - 1) }' >"$work/panes"
 
 case $mode in
 all | row | digest)
-	first_lines "$PANE_STATE" |
-		awk '{ i = index($0, ":"); print substr($0, 1, i - 1) "\t" substr($0, i + 1) }' >"$work/states"
+	first_lines "$PANE_STATE" >"$work/states"
 	;;
 *) : >"$work/states" ;;
 esac

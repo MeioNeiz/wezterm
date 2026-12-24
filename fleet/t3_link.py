@@ -437,9 +437,11 @@ def deliver(want, sid, text, allow_cold=False, mid=None, idle=False, t3=None, no
         t3_safety.check(t.sid(), t.driver(), t.last_status(), t.ran(), allow_cold=allow_cold)
         check(not idle or t.state() == 'idle' and not t.queued(), f'{name} is not idle')
         # Unsigned is Jacob at a shell, or the Mac: never held back or joined for a trial
-        way = (how(thread, name) if text.startswith('[from ') else HOWS[0]) if plain else ''
+        signed = text.startswith('[from ')
+        way = (how(thread, name) if signed else HOWS[0]) if plain else ''
         now = now or way == HOWS[0]
-        joins = not mid and way != 'turn'
+        # Below an agent's message Jacob's words would read as the agent's
+        joins = signed and not mid and way != 'turn'
         # Its id tells later ones whether they may join it
         mid = mid or new_id(t3_spawn.PLAIN[0] if joins else 'one-')
         # A command is only one at the start of a turn

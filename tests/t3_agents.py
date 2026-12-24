@@ -636,21 +636,31 @@ class Later(Agents):
 
         def later(text):
             return self.sh('wz', 'send', '--later', name, text)
-        self.assertIn('queued as its next turn', later('one'))
-        many = [f'more {i}' for i in range(8)]
+        self.assertIn('queued as its next turn', later('[from anna] one'))
+        many = [f'[from anna] more {i}' for i in range(8)]
         with ThreadPoolExecutor(8) as pool:
             for out in pool.map(later, many):
                 self.assertIn('added to the message that waits', out)
         self.say(t, "Jacob's own")
-        self.assertIn('queued as its next turn', later('after him'))
+        self.assertIn('queued as its next turn', later('[from anna] after him'))
         self.assertIn('queued as its next turn', later('/compact now'))
-        self.assertIn('queued as its next turn', later('after that'))
-        self.assertIn('added to', later('and this'))
+        self.assertIn('queued as its next turn', later('[from anna] after that'))
+        self.assertIn('added to', later('[from anna] and this'))
         (self.home/title).touch()
         self.done(t, 90)
         turns = self.turns(t)[2:]
-        self.assertEqual(sorted(turns[0].split('\n\n')), sorted(['one', *many]))
-        self.assertEqual(turns[1:], ["Jacob's own", 'after him', '/compact now', 'after that\n\nand this'])
+        self.assertEqual(sorted(turns[0].split('\n\n')), sorted(['[from anna] one', *many]))
+        self.assertEqual(turns[1:], ["Jacob's own", '[from anna] after him', '/compact now',
+                                     '[from anna] after that\n\n[from anna] and this'])
+
+    def test_later_from_a_shell_stays_apart(self):
+        t = self.busy('Sofa')
+        want = ['[from anna] one', "Jacob's, from a shell", 'and one more', '[from anna] two']
+        for text in want:
+            self.assertIn('queued as its next turn', self.sh('wz', 'send', '--later', 'sofa', text))
+        (self.home/'Sofa').touch()
+        self.done(t, 90)
+        self.assertEqual(self.turns(t)[2:], want)
 
     def test_later_claude(self):
         self.one_turn('Desk', False)
@@ -670,8 +680,8 @@ class Later(Agents):
                 out = self.sh('wz', 'send', name, f'[from anna] {text}')
                 self.assertRegex(out, 'queued as|added to')
             self.assertIn('queued as' if alone else 'added to',
-                          self.sh('wz', 'send', '--later', name, 'three'))
-            self.sh('wz', 'send', '--later', name, 'four')
+                          self.sh('wz', 'send', '--later', name, '[from anna] three'))
+            self.sh('wz', 'send', '--later', name, '[from anna] four')
             # Unsigned, as from Jacob's shell or the Mac, does not follow it
             soon = ['--now', name, '[from anna] soon'] if title[-1] == 'c' else [name, 'soon']
             self.assertIn('given to the turn it is on', self.sh('wz', 'send', *soon))
@@ -701,7 +711,7 @@ class Later(Agents):
         self.does(t, 'cc-spawn --tab --cwd "$PWD" --t3 --name mate -- "hold mate-go"')
         w = self.server.watch(self.sh('cc-codex', 't3', 'find', 'mate').split()[0])
         self.assertTrue(wait_until(w.active, 60))
-        self.sh('wz', 'send', '--later', 'mate', 'from another')
+        self.sh('wz', 'send', '--later', 'mate', '[from another] hello')
         self.assertIn('added to', self.does(t, 'wz send --later mate "job two"'))
         self.assertIn('added to', self.does(t, 'wz send --later mate "job three"'))
         (self.home/'mate-go').touch()

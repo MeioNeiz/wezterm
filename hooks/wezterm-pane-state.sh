@@ -179,13 +179,13 @@ printf '%s\t%s\t%s\t%s\n' "$state" "$stamp" "$detail" "$sid" \
 # Any other edge cancels it, including a parked Stop or a new prompt.
 request="$HOME/.codex/fleet/claude-stop/$sid"
 if [ -n "$sid" ] && [ -f "$request" ]; then
+	# Before the request is taken: a terminal that closes now would leave it taken and not done
+	trap '' HUP
 	if [ "$state" = "done" ] && printf '%s' "$payload" |
 		jq -e --arg sid "$sid" '.session_id == $sid and
 			(.agent_id | not) and (.stop_hook_active | not)' >/dev/null 2>&1
 	then
 		mv "$request" "$request.$$" 2>/dev/null || exit 0
-		# Before the fork: a terminal that closes at once would take it with it
-		trap '' HUP
 		(
 			exec "$HOME/.claude/bin/cc-codex" claude-stop "$sid" "$$" "$stamp"
 		) </dev/null >/dev/null 2>&1 &

@@ -397,6 +397,16 @@ class SelfHandover(unittest.TestCase):
             self.assertFalse(self.transfer.exists())
         self.assertFalse(f.log())
 
+    def test_terminal_closes_as_the_request_is_taken(self):
+        f = self.f
+        self.state('working')
+        f.cmd('cc-handover', '--new', '--keep', '--tab', **self.env)
+        put(f.bin/'mv', '#!/bin/bash\n/usr/bin/mv "$@"\n'
+            '[[ $1 != */claude-stop/* ]] || kill -HUP $PPID\n')
+        (f.bin/'mv').chmod(0o755)
+        self.state('done')
+        self.pending()
+
     def test_hold_between_request_and_stop(self):
         f = self.f
         self.state('working')
