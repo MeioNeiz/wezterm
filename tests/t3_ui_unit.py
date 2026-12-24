@@ -31,6 +31,7 @@ import t3_link  # noqa: E402
 import t3_outside  # noqa: E402
 import t3_rewind  # noqa: E402
 import t3_safety  # noqa: E402
+import t3_seek  # noqa: E402
 import t3_select  # noqa: E402
 import t3_setup  # noqa: E402
 import t3_view  # noqa: E402
@@ -1876,6 +1877,280 @@ of lines of each file. Tell me when both are checked."""
             for item in app.thread.items():
                 for row in t3_ui.draw(item, w, False):
                     self.assertLessEqual(width(row), max(w, 6), (w, row))
+
+
+class InTalk(Pointer):
+    """/find, and alt-up and alt-down"""
+
+    def app(self, n=60, expanded=False, **more):
+        app = super().app()
+        items = app.thread.turnItems
+        items.clear()
+        app.thread.runs.clear()
+        app.thread.timeline = None
+        for i in range(n):
+            text = more.get(f'x{i}') or f'Line {i} of **the** talk'
+            items[f'i{i}'] = dict(id=f'i{i}', ordinal=i, status='completed', text=text, type=(
+                'user_message' if i % 20 == 5 else 'assistant_message'))
+        app.follow, app.top = True, (0, 0)
+        self.paint(app)
+        return app
+
+    def type(self, app, *keys):
+        for key in keys:
+            kind = 'key' if key in ('enter', 'esc', 'up', 'down', 'm-up', 'm-down', 'backspace', 'c-c',
+                                    'pgup', 'c-o', 'tab', 'end', 'home', 'c-u') else 'text'
+            app.key(kind, key)
+            self.paint(app)
+            while app.seek and app.seek_more(1):
+                pass
+        rows = self.paint(app)
+        # Marked, by what a terminal does with it
+        self.marked = [m for row in app.screen for m in re.findall('\x1b\\[7m(.*?)\x1b\\[27m', row)]
+        return rows
+
+    def shown(self, rows, text):
+        return any(text in row for row in rows[1:-4])
+
+    def test_spans(self):
+        rows = draw(dict(id='a', type='assistant_message', status='completed', text=(
+            'A **bold** word that `wraps` over the end\n\n```py\nabcdefghijklmnopqrstuvwxyz0123456789\n```'
+            '\n\n| one | two |\n|---|---|\n| red fox runs far | blue |')), 24, False)
+        plain = [ANSI.sub('', r) for r in rows]
+        for words in ('BOLD  word', 'word that wraps over', 'wxyz0123', 'the end abc', 'fox runs'):
+            found = t3_seek.spans(rows, words)
+            self.assertEqual(len(found), 1, (words, plain))
+            got = ''.join(plain[n][a:b] for n, a, b in found[0])
+            self.assertEqual(re.sub(r'[\s│]', '', got).lower(), re.sub(r'\s', '', words).lower())
+        self.assertEqual(t3_seek.spans(rows, 'red blue'), [])
+        self.assertEqual(t3_seek.spans(rows, ' '), [])
+        wide = t3_seek.spans(['日本語 text'], '本語')
+        self.assertEqual(wide, [[(0, 2, 6)]])
+
+    def test_find_as_it_is_typed_and_back(self):
+        app = self.app(x10='the needle', x30='a Needle and a needle', x58='nee')
+        before = self.paint(app)
+        app.editor.set('/find')
+        rows = self.type(app, 'enter')
+        self.assertIn('Find', rows[-3])
+        rows = self.type(app, 'nee')
+        self.assertEqual((self.marked, app.seek['at']), (['nee'], ('i58', 0)))
+        rows = self.type(app, 'dle')
+        self.assertEqual((app.seek['at'], self.marked), (('i30', 1), ['needle']))
+        self.assertTrue(self.shown(rows, 'a Needle and a needle'))
+        self.assertIn('3 of 3', rows[-3])
+        self.type(app, 'up', 'up')
+        self.assertEqual(app.seek['at'], ('i10', 0))
+        self.type(app, 'up')
+        self.assertEqual((app.seek['at'], app.notice), (('i30', 1), 'From the end again'))
+        rows = self.type(app, 'esc')
+        self.assertIsNone(app.seek)
+        self.assertEqual((rows[1:-4], app.follow, app.editor.text), (before[1:-4], True, ''))
+        self.assertEqual(self.marked, [])
+        # What was typed there is not gone
+        app.editor.set('/find')
+        self.type(app, 'enter', 'up')
+        self.assertEqual(app.seek['editor'].text, 'needle')
+
+    def test_one_in_sight_moves_nothing(self):
+        app = self.app()
+        before = self.paint(app)
+        app.editor.set('/find line 55')
+        rows = self.type(app, 'enter')
+        self.assertEqual((rows[1:-4], self.marked), (before[1:-4], ['Line 55']))
+        rows = self.type(app, 'backspace', '6', 'enter')
+        self.assertEqual((rows[1:-4], self.marked), (before[1:-4], ['Line 56']))
+        # What the agent writes meanwhile does not push it away
+        app.thread.turnItems['z'] = dict(id='z', ordinal=99, type='assistant_message',
+                                         status='completed', text='new\n\n' * 30)
+        self.assertEqual(self.type(app)[1:-4], before[1:-4])
+
+    def test_none_above_is_looked_for_below(self):
+        app = self.app(x50='needle', x55='needle')
+        self.type(app, 'home')
+        app.editor.set('/find needle')
+        self.type(app, 'enter')
+        self.assertEqual(app.seek['at'], ('i50', 0))
+
+    def test_nothing_found_stays_to_be_changed(self):
+        app = self.app()
+        app.editor.set('/find nowhere')
+        rows = self.type(app, 'enter', 'enter')
+        self.assertTrue(app.seek['bar'])
+        self.assertIn('nothing found', rows[-3])
+        self.assertTrue(app.follow)
+
+    def test_the_draft_and_the_words_after_are_kept(self):
+        app = self.app(x30='needle', x31='needle')
+        app.submit = Mock()
+        app.editor.set('half a draft ')
+        rows = self.type(app, 'm-up', '/', 'needle?', 'backspace', 'enter')
+        self.assertIn('2 of 2', rows[-1])
+        self.assertIn('half a draft', rows[-3])
+        self.assertIsNone(app.cursor)
+        self.type(app, 'enter', 'tab', 'N')
+        self.assertEqual((app.seek['at'], app.editor.text), (('i30', 0), 'half a draft '))
+        app.submit.assert_not_called()
+        app.seek['run_at'] -= 1
+        # The first letters of a word were taken for keys
+        self.type(app, 'n', 'n', 'ow')
+        self.assertIsNone(app.seek)
+        self.assertEqual(app.editor.text, 'half a draft nnow')
+        self.type(app, 'm-up', '{')
+        app.seek['run_at'] -= 1
+        self.type(app, 'x')
+        self.assertEqual(app.editor.text, 'half a draft nnowx')
+        self.type(app, 'm-up')
+        app.key('paste', 'nN\n/')
+        self.assertEqual((app.seek, app.editor.text), (None, 'half a draft nnowxnN\n/'))
+        # Without words to find, n is only a letter
+        self.type(app, 'm-up', 'n')
+        self.assertEqual((app.seek, app.editor.text), (None, 'half a draft nnowxnN\n/n'))
+
+    def test_a_message_of_more_lines_is_no_search(self):
+        app = self.app()
+        text = '/find the bug in this:\n\n  def f()'
+        app.editor.set(text)
+        with patch.object(app, 'put_in') as sent:
+            self.type(app, 'enter')
+        self.assertIsNone(app.seek)
+        self.assertEqual((sent.call_args[0][0], app.editor.text), (text, text))
+
+    def test_a_word_after_a_slow_n(self):
+        app = self.app(x30='needle')
+        app.editor.set('/find needle')
+        self.type(app, 'enter', 'enter')
+        with patch.object(app, 'next_found', side_effect=lambda _: time.sleep(t3_seek.TYPING + .1)):
+            self.type(app, 'n', 'o')
+        self.assertEqual(app.editor.text, 'no')
+
+    def test_no_restart_during_a_search(self):
+        app = self.app()
+        app.demo, app.client.link_up = False, Mock()
+        app.new_ready = app.restart_asked = True
+        self.type(app, 'm-up')
+        app.update(time.monotonic())
+        self.assertFalse(app.restarting)
+        self.type(app, '/', 'foo')
+        app.update(time.monotonic())
+        self.assertFalse(app.restarting)
+        self.type(app, 'esc', 'esc')
+        app.update(time.monotonic())
+        self.assertTrue(app.restarting)
+
+    def test_own_messages(self):
+        app = self.app(70, x25='[from anna] not mine')
+        tops = []
+        for key in ('m-up', 'm-up', '{', '{'):
+            rows = self.type(app, key)
+            tops.append(rows[1].strip(' ❯')[:7])
+        self.assertEqual(tops, ['Line 45', 'Line 5 ', 'Line 5 ', 'Line 5 '])
+        self.assertEqual(app.notice, 'Your first message here')
+        self.assertTrue(self.type(app, '}')[1].strip(' ❯').startswith('Line 45'))
+        self.type(app, 'm-down', 'm-down')
+        self.assertTrue(app.follow)
+        self.type(app, 'esc')
+        self.type(app, 'm-down')
+        self.assertIsNone(app.seek)
+        rows = self.type(app, 'm-up', 'c-c')
+        self.assertTrue(rows[1].strip(' ❯').startswith('Line 45'))
+        self.assertTrue(app.running and not app.leave_until)
+
+    def test_a_click_in_the_box_is_for_typing(self):
+        app = self.app()
+        app.editor.set('a draft')
+        rows = self.type(app, 'm-up')
+        self.click(app, 4, next(y for y, row in enumerate(rows) if 'a draft' in row))
+        self.type(app, 'n')
+        self.assertEqual((app.seek, app.editor.text), (None, 'a ndraft'))
+
+    def test_one_near_the_end_and_back_from_it(self):
+        app = self.app(47)
+        self.type(app, 'm-up')
+        self.type(app, 'm-up')
+        first = app.top
+        self.assertEqual(first[0], 'i5')
+        for _ in range(3):
+            self.type(app, 'm-down')
+        self.assertTrue(app.follow)
+
+    def test_nothing_sent_yet(self):
+        app = self.app(4)
+        self.type(app, 'm-up')
+        self.assertEqual((app.seek, app.notice), (None, 'Nothing was sent here yet'))
+
+    def test_no_letter_answers_a_question(self):
+        app = self.app(x30='needle')
+        app.attend, ask = Mock(), dict(id='r')
+        app.focus = dict(id='r', sent=False)
+        with patch.object(app, 'focus_key') as answers, patch.object(app, 'question', return_value=[]):
+            for key in ('m-up', 'enter', 'n', '1'):
+                app.key('text' if len(key) == 1 else 'key', key)
+        answers.assert_not_called()
+        self.assertEqual((app.focus, app.waved, app.editor.text), (None, 'r', 'n1'))
+        app.begin_seek('')
+        self.assertFalse(app.may_attend())
+
+    def test_letters_of_the_line_do_nothing_else(self):
+        app = self.app()
+        app.editor.set('/find')
+        self.type(app, 'enter', '?', '@', '!', '/')
+        self.assertEqual((app.seek['editor'].text, app.help, app.editor.text), ('?@!/', False, ''))
+
+    def test_vim(self):
+        app = self.app(x30='needle')
+        app.editor = t3_vim.Vim('a draft', 3)
+        text, mode = app.editor.text, app.editor.mode
+        self.type(app, 'm-up', '/', 'needle', 'enter', 'n', 'esc')
+        self.assertEqual((app.editor.text, app.editor.mode, app.seek), (text, mode, None))
+
+    def test_output_is_not_fetched_to_be_searched(self):
+        app = self.app()
+        for i in range(20):
+            app.thread.turnItems[f'i{i}'].update(type='command_execution', input=f'run {i}',
+                                                 outputOmitted=True)
+        self.type(app, 'c-o')
+        with patch.object(app, 'do') as asks:
+            app.editor.set('/find run 3')
+            self.type(app, 'enter')
+            self.assertEqual(app.seek['at'], ('i3', 0))
+            wanted = asks.call_count
+        self.assertLess(wanted, 20)
+        self.assertGreater(wanted, 0)  # those on the screen
+
+    def test_a_long_talk_is_searched_bit_by_bit(self):
+        app = self.app(4000, x3='needle')
+        app.begin_seek('needle')
+        longest, turns = 0, 0
+        while app.seek['at'] is None and turns < 4000:
+            start = time.monotonic()
+            app.mind_seek()
+            longest, turns = max(longest, time.monotonic() - start), turns + 1
+        self.assertEqual(app.seek['at'], ('i3', 0))
+        self.assertGreater(turns, 3)
+        # The next one without waiting, though not all was looked at
+        app = self.app(4000, x3990='needle', x3989='needle')
+        app.begin_seek('needle')
+        app.seek_more(0)
+        for _ in range(12):
+            app.seek_more(0)
+        self.assertEqual(app.seek['at'], ('i3990', 0))
+        app.seek['bar'] = False
+        app.key('text', 'N')
+        self.assertEqual(app.seek['at'], ('i3989', 0))
+        self.assertTrue(app.seek['todo'])
+
+    def test_a_resize_and_a_turned_row_keep_the_place(self):
+        app = self.app(x30='needle ' * 3)
+        app.editor.set('/find needle')
+        self.type(app, 'enter', 'up', 'enter')
+        self.assertEqual(app.seek['at'], ('i30', 1))
+        self.paint(app, 30, 60)
+        while app.seek_more(1):
+            pass
+        self.assertIn('2 of 3', self.paint(app, 30, 60)[-1])
+        self.type(app, 'c-o')
+        self.assertEqual(app.seek['at'], ('i30', 1))
 
 
 class Freeze(Sample):

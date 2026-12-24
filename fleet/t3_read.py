@@ -102,6 +102,7 @@ class Reading:
         if p:
             return p['text'] if p['kind'] == 'new' and not p['field'] else None
         if self.thread and not (self.focus or self.posting or self.picker or self.search or
+                                self.seek and self.seek['bar'] or
                                 self.show_mail or self.review or self.addressing is not None):
             return self.editor
 

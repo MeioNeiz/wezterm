@@ -119,6 +119,7 @@ class Update:
         return bool(t and t.loaded and not (
             self.going or self.for_now() or self.starting or self.sending or self.taking or self.lost or self.posting or self.later or
             self.changing or self.early or self.recall or self.keys.buffer or
+            self.search or self.seek or  # after it their enter would send what is in the box
             self.edit_asked or self.outside or self.on_worker or self.commands_on or
             self.image_reads or self.image_fetching) and
             self.client.link_up.is_set())
@@ -128,7 +129,8 @@ class Update:
         return now - self.touched > (QUIET_DRAFT if draft else QUIET) + self.new_spread and \
             self.follow and self.editor.mode in ('', 'INSERT') and not (
             self.focus or self.rewind or self.usage or self.panel or self.picker or self.help or
-            self.review or self.sel or self.search or self.recipient or self.show_mail or self.expanded or
+            self.review or self.sel or self.search or self.seek or self.recipient or self.show_mail or
+            self.expanded or
             self.addressing is not None or self.frozen is not None or self.identity is not None)
 
     def update(self, now):

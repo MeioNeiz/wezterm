@@ -38,6 +38,7 @@ from t3_lists import Lists  # noqa: E402
 from t3_outside import CAPTURE, ENTER, LEAVE, RELEASE, Outside  # noqa: E402
 from t3_rewind import Rewind  # noqa: E402
 from t3_read import REFUSALS, UNREAD, Reading, letters, row_after  # noqa: E402
+from t3_seek import Seek  # noqa: E402
 from t3_select import Select, linking  # noqa: E402
 from t3_subagents import Subagents  # noqa: E402
 from t3_suggest import Suggest  # noqa: E402
@@ -130,6 +131,10 @@ HELP = '''**Sending**
 - ? in an empty box, or /help: this page
 - /: commands and skills, @: files, as you type. Enter or tab takes the one marked, esc closes
 - @ in an empty box: agents too, for a message to one. @@ types a literal @. ctrl-n: messages
+- /find, or alt-up and then /: find text in this talk. Up is an older place, down a newer one.
+  Enter ends the typing: then N and n do that, / asks anew, and esc or any other key goes back
+  to the box. Of tool output, what ctrl-o has shown is found
+- alt-up, alt-down: your messages, one back or on. { and } as well from there
 - ctrl-r: search what was sent here
 - /mail NAME TEXT: native inbox. /mail t3:ID TEXT: queue a T3 turn. NAME@mac: over there'''
 
@@ -273,7 +278,7 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 ID = re.compile(rf'(\s*)[\'"`]?\b((?:[\w-]+:)*{UUID}(?::[\w-]+)*)[\'"`]?')
 
 
-class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images, Subagents,
+class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, Images, Subagents,
           Usage, Suggest, Outside, Dial, Inherits):
     def __init__(self, client, want=None, mail=None):
         self.client, self.want, self.mail = client, want, mail
@@ -302,6 +307,7 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
         self.identity = self.frozen = None
         self.mouse = True
         self.setup_select()
+        self.setup_seek()
         self.setup_lists()
         self.setup_find()
         self.setup_far()
@@ -466,7 +472,7 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
         # Those it was left with go on ahead of new ones
         self.eager, self.behind = dict.fromkeys(self.meant.pop(tid, ())), {}
         self.early = self.guess = None
-        self.search = self.shut = None
+        self.search = self.shut = self.seek = None
         kept = self.read_since(drafts.load() if kept is None else kept)
         self.editor = editor(kept.get('draft', ''), kept.get('at'))
         self.recipient = self.kept_recipient(kept)
@@ -856,6 +862,9 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
                             '/rewind', '/branch', '/usage') or \
                 text.startswith('/mail ') and not self.subagent():
             self.slash(text.strip())
+            return
+        if re.fullmatch(r'/find( [^\n]*)?', text.strip()):  # with more lines it is a message
+            self.seek_command(text)
             return
         if self.by_their_name(text.strip()):
             return
@@ -1409,7 +1418,7 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
         return not (self.outside or self.focus or self.editor.text or self.waved == self.asked_at[0] or
                     self.for_its_parent() or
                     self.recipient or self.picker or self.help or self.usage or self.panel or self.search or
-                    self.show_mail or self.review or self.posting or self.starting or self.sel or
+                    self.seek or self.show_mail or self.review or self.posting or self.starting or self.sel or
                     self.frozen is not None or self.identity is not None or
                     self.addressing is not None)
 
@@ -2140,6 +2149,8 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
         if self.picker:
             self.picker_key(kind, value)
             return
+        if self.seek_key(kind, value):
+            return
         if self.ask_page and (kind == 'wheel' or value in ('pgup', 'pgdn')):
             self.ask_top += min(3, self.ask_page) * value if kind == 'wheel' else \
                 self.ask_page * (1 if value == 'pgdn' else -1)
@@ -2461,7 +2472,7 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
     def whole(self, item):
         """T3 leaves tool output out of the stream. Fetched once a version, when looked at"""
         key, t = (item['id'], item.get('updatedAt')), self.thread
-        if key not in self.bodies:
+        if key not in self.bodies and not self.no_fetching:
             self.bodies[key] = None
 
             def done(result):
@@ -2472,7 +2483,7 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
                     self.bodies[key] = (result or {}).get('item')
             self.do(lambda: self.client.call('orchestration.getTurnItem', {
                 'threadId': item.get('threadId') or t.id, 'itemId': item['id']}), done)
-        return self.bodies[key] or item
+        return self.bodies.get(key) or item
 
     def window(self, items, height, limit):
         if height < 1:
@@ -3143,6 +3154,9 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
         elif self.search:
             panel, low = self.search_rows(w, h), []
             box, cursor = self.search_box(w)
+        elif self.seek and self.seek['bar']:
+            panel, covers = [], False
+            box, cursor = self.seek_box(w)
         elif self.panel:
             box, cursor = self.panel_box(h, w)
             panel, low = self.panel_offers(self.panel_rows(w, h), w, h, len(box)), []
@@ -3208,9 +3222,11 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
             self.choice_y = above + self.choice_row
         if self.typing:
             self.cursor = above + self.typing[0], self.typing[1]
-        elif not self.focus:
+        elif not self.focus or self.seek:
             self.cursor = (2 + len(shown) + len(panel) + len(low) + cursor[0],
                            cursor[1])
+        if self.seek and not self.seek['bar']:
+            self.cursor = None  # letters do not go to the box now
         self.box_y = 2 + len(shown) + len(panel) + len(low)
         if not self.boxed or box is not self.boxed[0]:
             self.boxed = None
@@ -3235,6 +3251,8 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
             return f' {DIM}@@ for a literal @ · paste to insert text{RESET}'
         if self.search:
             return ''
+        if self.seek and not self.panel:
+            return self.seek_words(w)
         if self.offering():
             return f' {DIM}{fit(self.offer_words(), w - 2)}{RESET}'
         if self.moving and self.moving[0][-1] == self.editor.text:
@@ -3433,7 +3451,7 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
         if (self.identity is not None or self.frozen is not None or
                 self.picker or self.help or self.focus or self.addressing is not None or
                 self.thread and self.thread.pending()
-                or self.panel or self.search or self.listing or self.offering()
+                or self.panel or self.search or self.seek or self.listing or self.offering()
                 or self.show_mail or self.review or self.posting or not self.thread or
                 not self.screen or h < 8 or not getattr(self, 'box_height', 0)):
             return False
@@ -3462,7 +3480,7 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
         rows = [clip(row.replace('\n', ' '), w) for row in self.frame(h, w)[:h]]
         rows += [''] * (h - len(rows))
         self.hits = {}
-        lines = [self.linked(y, row) for y, row in enumerate(self.highlight(rows))]
+        lines = [self.linked(y, row) for y, row in enumerate(self.highlight(self.lit(rows)))]
         self.write(lines)
         self.was_drawn()
 
@@ -3508,6 +3526,7 @@ class App(Setup, Select, Lists, Find, Far, Rewind, Reading, Update, Bang, Images
             self.mind_far(now)
             self.mind_back(now)
             self.mind_usage(now)
+            self.mind_seek()
             self.mind_commands(now)
             self.mind_outside(fd)
             self.mind_dial()

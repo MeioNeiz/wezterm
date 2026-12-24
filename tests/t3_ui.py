@@ -107,6 +107,37 @@ class Reading(Case):
         u.send('\x1b[<65;1;1M' * 3)
         u.until(lambda s: 'scrolled back' not in s)
 
+    def test_find_in_the_talk_and_his_own_message(self):
+        u = self.ui('long-one', size=(20, 80))
+        u.until('Line 199')
+        end = u.screen.text().splitlines()[1:14]
+        u.send('a draft\x1b[1;3A')
+        u.until(lambda s: s.splitlines()[1].startswith('❯ long'))
+        u.send('/')
+        u.until('Find')
+        u.send('line 7')
+        u.until('of 11')
+        u.send('8\r')
+        u.until(lambda s: 'Line 78' in s and '1 of 1' in s and 'a draft' in s)
+        u.send('/')
+        u.until('Find')
+        u.send('Line 12\x1b[A')
+        u.until(lambda s: 'of 11' in s and 'Line 12' in s)
+        u.send('\x03')  # back to where that one began
+        u.until(lambda s: 'Line 78' in s and 'a draft' in s and 'Find' not in s)
+        time.sleep(.5)
+        u.send('no')
+        u.until('a draftno')
+        u.send('\x15\x1b[F')
+        u.until('Line 199')
+        self.assertEqual(u.screen.text().splitlines()[1:14], end)
+        u.send('/find zebra\r')
+        u.until('nothing found')
+        u.send('\x1b')
+        u.until(lambda s: 'Find' not in s and 'Line 199' in s)
+        u.send('\x04')  # leaves no draft for the next test
+        u.close()
+
     def test_a_larger_window_and_back_keeps_the_place(self):
         u = self.ui('long-one', size=(20, 80))
         u.until('Line 199')

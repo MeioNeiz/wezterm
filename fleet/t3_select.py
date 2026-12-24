@@ -104,7 +104,7 @@ def parts(row):
     return out
 
 
-def invert(row, low, high):
+def invert(row, low, high, look=CHOSEN, end=None):
     """One solid block, margins and blanks too, as a terminal selects. Only the text is copied"""
     row += ' ' * (high - width(row))
     out, x, on, under = [], 0, False, ''
@@ -113,15 +113,15 @@ def invert(row, low, high):
             out.append(token)
             under = '' if token == RESET else token if '[48;' in token else under
             if on and (token == RESET or '[48;' in token):
-                out.append(CHOSEN)
+                out.append(look)
             continue
         n = cell(token)
         if n and (low < x + n and x < high) != on:
             on = not on
-            out.append(CHOSEN if on else under or UNCHOSEN)
+            out.append(look if on else end or under or UNCHOSEN)
         out.append(token)
         x += n
-    return ''.join(out) + (under or UNCHOSEN) * on
+    return ''.join(out) + (end or under or UNCHOSEN) * on
 
 
 class Select:
@@ -308,6 +308,8 @@ class Select:
         if not 0 <= y - self.box_y < len(box) or x < self.inset:
             return
         editor.click(editor.under(rows, y - self.box_y + start, x - self.inset - 2))
+        if self.seek:
+            self.end_seek()
         if self.focus and not self.focus['sent']:
             self.waved, self.focus = self.focus['id'], None
 

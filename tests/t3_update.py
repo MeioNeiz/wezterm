@@ -66,11 +66,11 @@ class Updating(Case):
     def test_not_while_it_is_used_and_not_to_a_broken_one(self):
         t, u = self.open('In use')
         u.send('/help\r')
-        u.until('Stopping and leaving')
+        u.until('any key goes back')
         self.change('t3_ui.py', "'enter sends'", "'enter SENDS'")
         time.sleep(5)
         u.pump()
-        self.assertIn('Stopping and leaving', u.screen.text())
+        self.assertIn('any key goes back', u.screen.text())
         u.send('\x1b')
         u.until('enter SENDS', 25)
         path = self.code/'fleet/t3_ui.py'

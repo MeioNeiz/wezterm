@@ -57,6 +57,21 @@ t3_client.py, then this list.
 - T3 keeps the pictures of a message taken back from the queue. Codex leaves out one it cannot
   decode and says nothing
 
+## Finding in the open talk
+
+`/find`, or alt-up and then `/`: `t3_seek.py`. As in Claude Code's transcript, whose keys these are.
+
+- Alt-up and alt-down begin it, as no terminal can take them for an esc and a letter. Alt-/ is
+  taken: from vim's INSERT it is esc and `/`, which is ctrl-r's search
+- Two states. While the words are typed, all letters are theirs. After enter, `n N { } /` are keys
+  and any other letter goes to the box, with those pressed just before it: "no" is a word. Enter
+  and tab do nothing then, one too many would send the draft
+- j, k, g, G, space and q of Claude's are left out: each would be one more letter to lose. Arrows,
+  home, end, ctrl-u, ctrl-d, ctrl-b and ctrl-f scroll
+- The drawn rows are searched, so what is found can be shown. Hidden output is not found, and with
+  ctrl-o only what T3 has sent: asking for all of it would be a call for each tool
+- Not here: Claude keeps the prompt above the view on top of the screen
+
 ## Times
 
 Jacob, 24 Dec: "the time of the last message sent like claude". `timed()` puts it at the right end of

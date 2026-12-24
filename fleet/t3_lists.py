@@ -25,6 +25,7 @@ OURS = (('new', 'first message', 'a new thread'), ('model', '', "this thread's m
         ('id', '', 'the full thread and session ids'), ('mail', 'NAME TEXT', 'message an agent'),
         ('copy', '', 'freeze the screen'), ('help', '', 'keys and commands'),
         ('restart', '', 'this window on the newest version'),
+        ('find', 'WORDS', 'text in this talk'),
         ('detach', '', 'leave; the agent keeps running'))
 # Taken as a message with anything after them
 ALONE = ('id', 'usage', 'copy', 'help', 'detach', 'restart', 'rewind', 'branch')
