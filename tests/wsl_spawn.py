@@ -262,6 +262,77 @@ fi"""))
             self.assertEqual(self.front()['default'], str(new if user == b else user))
             b = new
 
+    def test_a_split_gives_focus_and_zoom_back(self):
+        b = self.sleeper('split-pane', '--pane-id', '0', '--right')
+        for user, zoomed in ((0, False), (b, False), (b, True)):
+            for form in (['--name', 'beside'], ['--shell'], ['--codex', '--name', 'other', '--bottom']):
+                self.cli('activate-pane', '--pane-id', str(user))
+                if zoomed:
+                    self.cli('zoom-pane', '--pane-id', str(user), '--zoom')
+                new = int(self.launch('--squeeze', *form))
+                now = self.panes()
+                self.assertEqual(now[new]['tab_id'], now[0]['tab_id'])
+                self.assertEqual(([p for p in now if now[p]['is_active']], now[user]['is_zoomed']),
+                                 ([user], zoomed), form)
+                self.assertEqual(self.front()['default'], str(user))
+                self.cli('kill-pane', '--pane-id', str(new))
+
+    def test_a_split_in_a_tab_at_the_back(self):
+        user = self.sleeper('spawn', '--pane-id', '0')
+        new = int(self.launch('--squeeze', '--name', 'behind'))
+        now = self.panes()
+        self.assertEqual((now[0]['is_active'], now[new]['is_active']), (True, False))
+        self.assertEqual(self.front()['default'], str(user))
+
+    def test_replace_leaves_focus_in_the_successor(self):
+        self.stub('cc-codex', 'exit 0') # its guard says yes
+        sid = '12345678-1234-1234-1234-123456789abc'
+        b = self.sleeper('split-pane', '--pane-id', '0', '--right')
+        new = int(self.launch('--from', str(b), '--replace', str(b), '--resume', sid))
+        self.assertEqual((sorted(self.panes()), self.front()['default']), ([0, new], str(new)))
+        # Elsewhere in the tab when it happens: stays there
+        self.cli('activate-pane', '--pane-id', '0')
+        last = int(self.launch('--from', str(new), '--replace', str(new), '--resume', sid))
+        self.assertEqual((sorted(self.panes()), self.front()['default']), ([0, last], '0'))
+
+    def shell_tab(self):
+        user = self.sleeper('spawn', '--pane-id', '0')
+        start = (self.home/'focus').stat().st_size
+        p = subprocess.run([ROOT/'bin/cc-spawn', '--from', '0', '--cwd', self.home, '--shell',
+                            '--new-tab'], env=self.env, cwd=self.home, capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        new = int(p.stdout)
+        self.assertEqual(self.panes()[new]['workspace'], 'default')
+        self.front()
+        seen = (self.home/'focus').read_text()[start:].splitlines()
+        staged = {x.split()[0] for x in seen if x.startswith('__cc_spawn_')}
+        self.assertEqual({x for x in seen if not x.startswith('__cc_spawn_')}, {f'default {user}'})
+        self.assertFalse([x for x in staged if len(x) != len('__cc_spawn_') + 10])
+        queued = list((self.home/'.claude/fleet/actions.d').iterdir())
+        self.assertEqual([x.read_text() for x in queued], [f'tabbeside\t{new}\t0\n'])
+        return new
+
+    def test_a_shell_tab(self):
+        self.shell_tab()
+        self.assertFalse((self.home/'notices').exists())
+        self.assertFalse(list((self.home/'.claude').glob('.spawn.*')))
+
+    def test_a_tab_without_the_windows_bridge(self):
+        # As on macOS: the same mux through a wezterm that is only on PATH
+        plain = self.home/'plain'
+        plain.mkdir()
+        (self.bin/'wezterm').rename(plain/'wezterm')
+        self.env['PATH'] = f'{plain}:' + self.env['PATH']
+        self.shell_tab()
+        (self.home/'fail').touch()
+        p = subprocess.run([ROOT/'bin/cc-spawn', '--from', '0', '--cwd', self.home, '--new-tab',
+                            '--name', 'stuck', '--', 'private brief'], env=self.env,
+                           cwd=self.home, capture_output=True, text=True, timeout=20)
+        self.assertEqual((p.returncode, p.stdout), (1, ''))
+        self.until(lambda: not [x for x in self.panes().values()
+                                if x['workspace'].startswith('__cc')])
+
     def test_handover_from_another_workspace(self):
         far = self.sleeper('spawn', '--new-window', '--workspace', 'other')
         self.sleeper('spawn', '--pane-id', str(far))

@@ -382,7 +382,7 @@ class Continuity(unittest.TestCase):
         self.assertIn('tab beside the tab of pane 11 in workspace tools', f.cmd(*args,'--workspace','auto','--dry-run'))
         self.assertFalse(f.log())
         f.cmd(*args,'--workspace','auto')
-        self.assertIn('spawn --window-id 4',f.log())
+        self.assertIn('move-pane-to-new-tab --pane-id 14 --window-id 4',f.log())
         self.assertNotIn('--pane-id 11',f.log())
 
 

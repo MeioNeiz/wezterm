@@ -41,7 +41,7 @@ cc-spawn - start a Claude session in a new pane, with a task
                      tab. Room is three across on the big monitor, two on the laptop
   --squeeze          split that very pane, room or not
   --tab              the same filling for a Claude session; a new tab for --shell.
-                     WSL agent tabs open at the end without taking focus and notify you
+                     On WSL an agent's opens at the end and notifies you
   --new-tab          always a new tab, right of this one
   --window           a new window in this pane's workspace (outside wezterm:
                      --workspace, never "default"). A workspace has one window: one it
@@ -102,10 +102,10 @@ cc-spawn - start a Claude session in a new pane, with a task
                      them share it, and SendMessage reach whichever is listed first
   --dry-run          print what it would run
 
-Prints the new pane id. The session id is chosen here and passed as --session-id, so it
-is known before the session has started. The environment is cleaned first, which is the
-whole point: without it the new session inherits CLAUDE_CODE_CHILD_SESSION and saves no
-transcript.
+Prints the new pane id; focus stays where it was. The session id is chosen here and
+passed as --session-id, so it is known before the session has started. The environment is
+cleaned first, which is the whole point: without it the new session inherits
+CLAUDE_CODE_CHILD_SESSION and saves no transcript.
 
   cc-spawn --cwd ~/work/api 'read src/auth.ts and list every path that skips the guard'
   cc-spawn --cwd ~/work/api 'run the failing test and tell me why it fails'
@@ -491,10 +491,11 @@ fi
 perm=" --dangerously-skip-permissions"
 $ask && perm=" --permission-mode default"
 
-wsl_agent=false
-if ! $shell && [[ $OSTYPE == linux* && -x $HOME/.claude/bin/wezterm ]]; then
-	wsl_agent=true  # setup.sh installs the Windows bridge only on WSL
-fi
+wsl=false
+[[ $OSTYPE == linux* && -x $HOME/.claude/bin/wezterm ]] &&
+	wsl=true # setup.sh installs the Windows bridge only on WSL
+wsl_agent=$wsl
+$shell && wsl_agent=false
 
 if [[ -n $t3_ui ]]; then
 	cmd=(env -u CLAUDE_CONFIG_DIR "${CLEAN_ENV[@]:1}" "$HOME/.claude/bin/cc-t3-ui" "$t3_ui")
@@ -778,10 +779,10 @@ fi
 
 $codex || $shell || [[ -n $t3_thread || -z $account ]] || acct_trust "$account" "$cwd"
 
-# On Windows, spawn into an existing window selects the new tab. Moving a pane
-# into that window appends a tab without selecting it, even if the user changed
-# tabs during launch. Never activate a tab to reposition it afterwards.
-if $wsl_agent && [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
+# Spawning into an existing window selects the new tab. Moving a pane into that window
+# appends a tab without selecting it, even if the user changed tabs during launch.
+# On Windows never activate a tab to reposition it afterwards.
+if [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
 	# A slow GUI can miss the first five-second list deadline. Only repeat
 	# the read, before creating any gate or opening a pane. Discard partial
 	# output on failure and never guess a window for a missing source.
@@ -799,16 +800,18 @@ if $wsl_agent && [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
 	[[ $ws_window =~ ^[0-9]+$ ]] || die "cannot locate the window for pane $pane"
 fi
 
-# A split makes its pane the active one of its tab and undoes a zoom there. A handover's comes
-# unasked, perhaps where Jacob types, so both go back. By direction: activate-pane would also
-# bring a tab from the back to the front
+# A split makes its pane the active one of its tab and undoes a zoom there. It may be where
+# Jacob types, so both go back. By direction: activate-pane would also bring a tab from the
+# back to the front
 was_active=""
 was_zoomed=false
 note_active() {
-	[[ -n $transfer && $where == --* ]] || return 0
+	[[ $where == --* ]] || return 0
 	read -r was_active was_zoomed < <(wzcli list --format json 2>/dev/null | jq -r --arg h "$host" '
 		(map(select((.pane_id | tostring) == $h))[0].tab_id) as $t
 		| .[] | select(.tab_id == $t and .is_active) | "\(.pane_id) \(.is_zoomed)"' 2>/dev/null)
+	# The replaced pane is about to close: focus belongs in its successor
+	[[ -z $replace || $was_active != "$pane" ]] || was_active=""
 }
 give_back() { # $1: the new pane
 	[[ -n $was_active ]] || return 0
@@ -954,6 +957,22 @@ gated_launch() {
 	return 75
 }
 
+# gated_open's tab without the gate, which needs GNU timeout. Ten characters: wezterm.lua's
+# closed_ws.staging knows the workspace by that
+background_tab() {
+	local id
+	id=$(wzcli spawn --new-window --workspace "__cc_spawn_$(printf '%010d' $$)" \
+		--cwd "$cwd" -- "${cmd[@]}")
+	[[ $id =~ ^[0-9]+$ ]] || return 1
+	if ! wzcli move-pane-to-new-tab --pane-id "$id" --window-id "$ws_window" >/dev/null &&
+		! WZCLI_TIMEOUT=$retry_deadline wzcli move-pane-to-new-tab --pane-id "$id" \
+			--window-id "$ws_window" >/dev/null; then
+		WZCLI_EMPTY_OK=1 wzcli kill-pane --pane-id "$id" >/dev/null
+		return 1
+	fi
+	printf '%s\n' "$id"
+}
+
 if [[ -n $resume$fork ]]; then
 	"$HOME/.claude/bin/cc-codex" native "$provider" "$resume$fork" "$action" \
 		${cache_checked:+"$cache_checked"} || exit 1
@@ -970,7 +989,7 @@ tab | window) ;;
 	;;
 esac
 note_active
-if $wsl_agent; then
+if $wsl_agent || { $wsl && [[ $where == tab ]]; }; then
 	form="split"
 	[[ $where == tab || $where == window ]] && form=$where
 	new=$(gated_launch "$form") || case $? in
@@ -980,7 +999,7 @@ if $wsl_agent; then
 	esac
 else
 	case $where in
-	tab) new=$(wzcli spawn "${tab_at[@]}" --cwd "$cwd" -- "${cmd[@]}") ;;
+	tab) new=$(background_tab) ;;
 	window) new=$(wzcli spawn --new-window --workspace "$window_ws" --cwd "$cwd" \
 		-- "${cmd[@]}") ;;
 	*) new=$(wzcli split-pane --pane-id "$host" "$where" --cwd "$cwd" -- "${cmd[@]}") &&
@@ -1016,7 +1035,7 @@ if $wsl_agent && [[ $where == tab || $where == window ]]; then
 	"$HOME/.claude/bin/wz" notify --quiet --pane "$new" --rank 0.1 -- \
 		"$title${name:+ · $name}" "New tab${window_ws:+ in $window_ws}" </dev/null >/dev/null 2>&1
 elif [[ $where == tab && ${tab_at[0]} == --pane-id ]]; then
-	# Foreground tabs can use the GUI's MoveTab to sit beside their caller.
+	# Off Windows the GUI's MoveTab can put the tab beside its caller.
 	actions="$HOME/.claude/fleet/actions.d"
 	mkdir -p "$actions" 2>/dev/null
 	tmp="${actions%/*}/.action.$$.$RANDOM"

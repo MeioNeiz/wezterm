@@ -134,12 +134,13 @@ command -v jq >/dev/null || {
 # only the missing ones are added, as a group of their own. A matcher is rewritten on any
 # group holding one of these commands, or an edit here would never reach settings.json
 tmp=$(mktemp)
-jq --arg home "$HOME" '
+jq --arg home "$HOME" --arg os "$(uname)" '
 def hook($arg): { type: "command", command: ("\"$HOME/.claude/hooks/wezterm-pane-state.sh\" " + $arg) };
 def limits($arg): { type: "command", command: ("\"$HOME/.claude/hooks/cc-limits.sh\" " + $arg), timeout: 5 };
 def hold($arg): { type: "command", command: ("\"$HOME/.claude/hooks/cc-hold.sh\" " + $arg), timeout: 5 };
 def nag($arg): { type: "command", command: ("\"$HOME/.claude/hooks/cc-context-nag.sh\" " + $arg), timeout: 5 };
 def t3guard: { type: "command", command: "\"$HOME/.claude/hooks/cc-t3-guard.sh\"", timeout: 5 };
+def pkillguard: { type: "command", command: "\"$HOME/.claude/hooks/cc-pkill-guard.sh\"", timeout: 5 };
 def norm: gsub("\""; "") | sub("^~"; "$HOME") | split($home) | join("$HOME");
 # A list, not an object: one event can want two groups with different matchers
 [
@@ -150,6 +151,8 @@ def norm: gsub("\""; "") | sub("^~"; "$HOME") | split($home) | join("$HOME");
 	{ key: "UserPromptSubmit", value: { hooks: [hook("working"), limits("prompt"), hold("prompt"), nag("prompt"), t3guard] } },
 	{ key: "PreToolUse", value: { hooks: [limits("tool")] } },
 	{ key: "PreToolUse", value: { matcher: "SendMessage|Bash", hooks: [hold("tool")] } },
+	(if $os == "Darwin" then { key: "PreToolUse", value: { matcher: "Bash", hooks: [pkillguard] } }
+		else empty end),
 	{ key: "PostToolUse", value: { hooks: [{ type: "command", command: "\"$HOME/.claude/hooks/cc-context-nag.sh\"", timeout: 5 }] } },
 	{ key: "PreCompact", value: { hooks: [{ type: "command", command: "\"$HOME/.claude/hooks/cc-compact-guide.sh\"", timeout: 5 }] } },
 	{ key: "Notification", value: { matcher: "permission_prompt|push_notification|worker_permission_prompt|model_refusal_fallback|quota_auto_resume_stale|quota_auto_resume_disabled|auth_storage_failure", hooks: [hook("notify")] } },

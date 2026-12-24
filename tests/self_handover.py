@@ -489,8 +489,9 @@ case "$1" in'''))
         self.stop_with_list_failures('true')
         self.pending()
         # Initial verify, transfer preflight, workspace and locked verify, then off WSL
-        # cc-spawn's one unretried look for a tab with room
-        self.assertEqual((self.f.home/'lookups').read_text().split(), ['5', '20'] * 4 + ['5'])
+        # cc-spawn's one unretried look for a tab with room, and one for the source's window
+        self.assertEqual((self.f.home/'lookups').read_text().split(),
+                         ['5', '20'] * 4 + ['5'] + ['5', '20'])
         self.assertEqual(self.f.log().count('spawn '), 1)
 
     def test_stop_list_retry_exhausted(self):

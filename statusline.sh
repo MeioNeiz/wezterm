@@ -27,6 +27,7 @@ readonly BADGE_ODD=$'\033[48;2;250;179;135m\033[38;2;30;30;46m'
 readonly BADGE_STOP=$'\033[48;2;243;139;168m\033[38;2;30;30;46m'
 readonly MAX_TITLE=64
 readonly MAX_NOTE=52
+readonly MAX_PEER=56
 readonly NOTES="$HOME/.claude/fleet/notes.tsv"
 readonly CTX_DIR="$HOME/.claude/cache/context"
 readonly RATE_EVERY=5
@@ -490,6 +491,8 @@ if [[ -n $session ]]; then
 		| if . == ($t | fold) then "\u001f" + . else . end' \
 		"$HOME"/.claude/sessions/*.json 2>/dev/null | head -1)
 	[[ $peer == $'\x1f'* ]] && peer=${peer#$'\x1f'} title=""
+	# Cut, it is no longer an address: cc-peers has the whole name
+	((${#peer} > MAX_PEER)) && peer="${peer:0:$((MAX_PEER - 1))}…"
 fi
 
 # The title is the pane's identity colour rather than a fixed blue. It is the first thing
