@@ -1,9 +1,10 @@
 #!/usr/bin/python3
 """A stand-in `claude` for a T3 server under test: stream-json, no network, no model.
-The prompt's first word picks what it does: slow, slower, long, tool, run (a shell
+The prompt's first word picks what it does: slow, slower, long, tool, wait, on, run (a shell
 command), escape, ask, form, approve, fail; else an echo. T3 passes a streaming reply on by
 paragraph, so slow writes paragraphs. Every prompt goes to $HOME/fake-claude.log, for
-counting deliveries. $HOME/fake-limits, if there, is the rate_limit_info it reports."""
+counting deliveries; one that starts with lost is lost the first time. $HOME/fake-limits, if
+there, is the rate_limit_info it reports."""
 import json
 import os
 import queue
@@ -13,6 +14,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 ARGS = sys.argv[1:]
@@ -39,6 +41,7 @@ MODEL = option('--model') or 'claude-opus-5-6'
 prompts, answers = queue.Queue(), {}
 stop, moved = threading.Event(), threading.Event()
 wlock = threading.Lock()
+answered = {}  # the message the running turn is for
 
 
 def out(**m):
@@ -50,6 +53,29 @@ def out(**m):
 def log(**m):
     with open(f'{HOME}/fake-claude.log', 'a') as f:
         f.write(json.dumps({'pid': os.getpid(), 'sid': SID, **m}) + '\n')
+
+
+def write_down(text):
+    """What it has read, where the real one keeps it"""
+    path = Path(HOME, '.claude/projects/fake', f'{SID}.jsonl')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc).isoformat()
+    with path.open('a') as f:
+        f.write(json.dumps(dict(type='user', timestamp=now,
+                                message=dict(role='user', content=text))) + '\n')
+
+
+def lost_on_its_way(text):
+    """The first time, a prompt that starts with lost"""
+    with open(f'{HOME}/fake-claude.log') as f:
+        return text.startswith('lost') and json.dumps({'lost': text})[1:-1] not in f.read()
+
+
+def stage(prompt, state):
+    """T3 keeps a turn open for a message it was given until this says it was started"""
+    if prompt:
+        out(type='command_lifecycle', command_uuid=prompt, state=state, session_id=SID,
+            uuid=str(uuid.uuid4()))
 
 
 def reader():
@@ -83,7 +109,11 @@ def reader():
             content = m['message']['content']
             text = content if isinstance(content, str) else ''.join(
                 c.get('text', '') for c in content)
+            if lost_on_its_way(text):
+                log(lost=text)
+                continue
             log(prompt=text)
+            stage(m.get('uuid'), 'queued')
             prompts.put((text, m.get('uuid')))
     prompts.put(None)
 
@@ -95,7 +125,7 @@ def message(blocks, mid, reason=None):
             out(type='rate_limit_event', rate_limit_info=json.load(f), session_id=SID,
                 uuid=str(uuid.uuid4()))
     out(type='assistant', parent_tool_use_id=None, session_id=SID, uuid=str(uuid.uuid4()),
-        message={'id': mid, 'type': 'message', 'role': 'assistant', 'model': MODEL,
+        **answered, message={'id': mid, 'type': 'message', 'role': 'assistant', 'model': MODEL,
                  'content': blocks, 'stop_reason': reason, 'stop_sequence': None,
                  'usage': {'input_tokens': 10, 'output_tokens': 10,
                            'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0}})
@@ -103,7 +133,7 @@ def message(blocks, mid, reason=None):
 
 def event(**e):
     out(type='stream_event', parent_tool_use_id=None, session_id=SID, uuid=str(uuid.uuid4()),
-        event=e)
+        event=e, **answered)
 
 
 def say(chunks, delay=0.0):
@@ -178,12 +208,13 @@ def turn(text):
     if word == 'tool':
         tool('Bash', {'command': 'ls -la', 'description': 'List files'}, 'total 0\nREADME.md')
         return say(['Listed the files.'])
-    if word == 'wait':
+    if word == 'wait' or text.startswith('on '):  # on goes on after it, as the real one does
         def held(_):
             while not (moved.is_set() or stop.is_set()):
                 time.sleep(0.05)
             return 'Moved to the background.' if moved.is_set() else 'Stopped.'
-        return say([tool('Bash', {'command': 'sleep 600', 'description': 'Wait'}, held)])
+        got = tool('Bash', {'command': 'sleep 600', 'description': 'Wait'}, held)
+        return say([got] + ([f'part {i}.\n\n' for i in range(300)] if word != 'wait' else []), 0.1)
     if word == 'run':
         got = subprocess.run(text[4:], shell=True, capture_output=True, text=True)
         return say([f'exit {got.returncode}: {got.stdout}{got.stderr}'])
@@ -219,8 +250,13 @@ while True:
     item = prompts.get()
     if item is None:
         break
-    text, _ = item
+    text, prompt = item
     stop.clear()
+    answered.clear()
+    if prompt:
+        answered.update(user_message_uuid=prompt, user_message_uuids=[prompt])
+    write_down(text)
+    stage(prompt, 'started')
     begun = time.time()
     out(type='system', subtype='init', cwd=os.getcwd(), session_id=SID, uuid=str(uuid.uuid4()),
         tools=['Bash', 'AskUserQuestion'], mcp_servers=[], model=MODEL, slash_commands=[],
@@ -235,4 +271,5 @@ while True:
         stop_reason=None if halted else 'end_turn', total_cost_usd=0,
         usage={'input_tokens': 10, 'output_tokens': 10, 'cache_creation_input_tokens': 0,
                'cache_read_input_tokens': 0},
-        modelUsage={}, permission_denials=[], errors=['fake failure'] if failed else [])
+        modelUsage={}, permission_denials=[], errors=['fake failure'] if failed else [], **answered)
+    stage(prompt, 'cancelled' if halted else 'completed')

@@ -81,6 +81,25 @@ What is on its way back is on disk before T3 is asked to let go of it (`taking` 
 file). A window that ends then, or a new one, asks T3 what became of each: cancelled goes in
 the box, still queued or read by the turn does not.
 
+## A message unread when its turn is stopped (24 Dec)
+
+Tried on Claude Code 2.1.358 in T3 with a fake model, `tests/t3_ui_claude.py`:
+
+- Claude goes on to what waits by itself. T3 closes it, 2s later it is ended: the message is in
+  the conversation, the answer is cut, a tool it began ends with 137. The next turn has it
+- T3 shows it as cancelled and advises to send it again, which doubles it. Ours leaves that
+  out and says `Not answered: the turn was stopped first`
+- Stopped within some 40ms of enter, Claude often never gets it. T3 hands it on as history
+  with the next turn
+
+So T3's status does not say, Claude's transcript does (`t3_link.unread`, up to 2.5s, about 0.2s
+as a rule). Not there: back in the box, or up finds it. **Never sent again by itself**: on a
+slow machine it may be there later, and a double is worse than asking. Codex keeps no such
+transcript: only what surely never started comes back, the rest is marked.
+
+Ctrl-enter with an empty box cuts nothing if the turn already has all there is: no other turn
+would follow to answer it.
+
 ## Copying (Jacob, 24 Dec)
 
 "the auto copy on highlight is cool" and "copying needs to format properly like it does in

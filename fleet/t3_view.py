@@ -695,7 +695,8 @@ class Thread:
                     old = self.timeline[-1] if self.timeline else {}
                     if (old is self.turnItems.get(payload['id']) and
                             old.get('ordinal') == payload.get('ordinal') and
-                            old.get('runId') == payload.get('runId')):
+                            old.get('runId') == payload.get('runId') and
+                            payload['type'] != 'user_message'):
                         self.timeline[-1] = payload
                     else:
                         self.timeline = None
@@ -783,8 +784,22 @@ class Thread:
         waiting = {r['id'] for r in self.queued()}
         own = [i for i in self.turnItems.values()
                if i.get('runId') not in gone and i.get('runId') not in waiting]
-        self.timeline = self.inherited + sorted(own, key=lambda i: i['ordinal'])
+        self.timeline = self.inherited + [
+            dict(i, missed=self.missed(i)) if i['type'] == 'user_message' else i
+            for i in sorted(own, key=lambda i: i['ordinal'])
+            # Its advice to send it again would double it, see t3_link.unread
+            if i.get('title') != 'Steer delivery not confirmed']
         return self.timeline
+
+    def missed(self, item):
+        """What did not happen to a message as its turn was stopped first"""
+        run = self.runs.get(item.get('runId')) or {}
+        if run.get('status') != 'interrupted':
+            return ''
+        if 'steer' in (item.get('inputIntent') or ''):
+            return 'Not answered' if item.get('status') == 'cancelled' else ''
+        return 'Not read' if not run.get('startedAt') and \
+            run.get('userMessageId') == item.get('messageId') else ''
 
 
 def clock(item):
@@ -1022,9 +1037,12 @@ def draw(item, limit, expanded, previous=None, accent=TEXT, hue=lambda name: '')
     if kind == 'user_message':
         extra = len(item.get('attachments') or [])
         extra = f'\n[{extra} attachment{"s" * (extra > 1)}, see T3]' if extra else ''
+        missed = item.get('missed') or ''
+        why = [PEACH + trim(f'  ⎿  {missed}: the turn was stopped first', limit) + RESET
+               ] * bool(missed)
         if from_agent(item):
-            return heard_block(item, limit, expanded, hue, extra)
-        return user_block(item.get('text', '') + extra, limit)
+            return heard_block(item, limit, expanded, hue, extra) + why
+        return user_block(item.get('text', '') + extra, limit, *(DIM, DIM) * (missed == 'Not read')) + why
     if kind == 'assistant_message':
         if not item.get('text'):
             return []

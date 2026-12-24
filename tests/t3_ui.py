@@ -810,6 +810,18 @@ class Talking(Case):
             u.until(lambda s: 'Stops as soon' not in s and 'Stopping' not in s and '● idle' in s)
             self.assertEqual(max(t.runs.values(), key=lambda r: r['ordinal'])['status'],
                              'interrupted', wait)
+            # Either the agent has read it or it is back in the box, and never both
+            end = time.time() + 3.5
+            while time.time() < end:
+                u.pump(.05)
+            back = f'slower {n}' in re.split(r'─{9,}', u.screen.text())[-2]
+            # T3 puts what an earlier turn never got in front of it, as history
+            read = self.server.read(t.sid())
+            self.assertEqual(sum(x.split('\n')[-1] == f'slower {n}' for x in read) + back, 1,
+                             (wait, back, [x[-300:] for x in read[-2:]]))
+            if back:
+                u.send('\x03')
+                u.until('❯ Message')
         for n, wait in enumerate((0, .02, .1, .3)):
             u.send(f'slower again {n}\r')
             self.assertTrue(wait_until(lambda: t.active(), 15))
@@ -822,7 +834,7 @@ class Talking(Case):
             self.assertIsNone(t.active())
             self.assertEqual([bool(r.get('queueHeld')) for r in t.queued()], [True])
             u.send('\x1b[A')
-            u.until(lambda s: f'❯ held {n}' in s and '⎿' not in s)
+            u.until(lambda s: f'❯ held {n}' in s and '⎿  Queue held' not in s)
             u.send('\x03')
             self.assertTrue(wait_until(lambda: not t.queued()))
         self.assertNotIn('held', ' '.join(self.server.prompts(t.sid())))
@@ -977,6 +989,76 @@ class Talking(Case):
         u.send('and this\r')
         u.until('Echo: and this')
         u.until('Echo: first held')
+
+    def test_closed_right_after_the_last_enter(self):
+        t = self.server.start('hello', 'Closed at once')
+        self.assertTrue(settled(t))
+        u = self.ui(t.id)
+        u.until('Echo: hello')
+        said = ['slower then close', 'one more', 'the last']
+        for text in said:
+            u.send(text + '\r')
+        u.send('\x04')
+        self.assertEqual(u.close(), 0)
+        self.assertTrue(wait_until(lambda: self.server.prompts(t.sid())[1:] == said, 5),
+                        self.server.prompts(t.sid()))
+
+    def test_what_a_stopped_turn_had_not_read(self):
+        """Claude goes on to what waits by itself. What never reached it comes back, and is not
+        sent again unasked"""
+        t = self.server.start('hello', 'Not read')
+        self.assertTrue(settled(t))
+        u = self.ui(t.id)
+        u.until('Echo: hello')
+        read = lambda: self.server.read(t.sid())
+
+        def given(turn, *texts):
+            u.send(turn + '\r')
+            self.assertTrue(wait_until(lambda: turn in read(), 15))
+            # ctrl-enter leaves a turn that has only just begun
+            self.assertTrue(wait_until(lambda: u.pump(.02) or t.active() and any(
+                i['type'] == 'assistant_message' and i.get('runId') == t.active()['id']
+                for i in t.turnItems.values()), 15))
+            for text in texts:
+                u.send(text + '\r')
+            self.assertTrue(wait_until(lambda: u.pump(.02) or sorted(texts) == sorted(
+                i['text'] for i in t.turnItems.values()
+                if i.get('text') in texts and i['status'] == 'pending')))
+
+        def wait(seconds):
+            end = time.time() + seconds
+            while time.time() < end:
+                u.pump(.05)
+        box = lambda: re.split(r'─{9,}', u.screen.text())[-2]
+        for texts, back in ((('a first', 'a second'), ''), (('lost one', 'a third'), 'lost one')):
+            given(f'slower {texts[0]}', *texts)
+            u.send('\x1b')
+            u.until('Not answered: the turn was stopped first')
+            u.until(lambda s: '● idle' in s)
+            wait(3.5)
+            self.assertEqual(box().split(), f'❯ {back or "Message"}'.split())
+            self.assertNotIn('Resend it if needed', u.screen.text())
+            self.assertEqual([read().count(text) for text in texts], [text != back for text in texts])
+            u.send('\x03')
+            u.until(lambda s: '❯ Message' in s)
+        for n, (text, now) in enumerate((('before that', 'and now'), ('lost two', 'then now'))):
+            given(f'slower two {n}', text)
+            u.send(now + '\x18\x13')
+            lost = text.startswith('lost')
+            want = [text] * (not lost) + [now]
+            self.assertTrue(wait_until(lambda: u.pump(.05) or any(
+                x.endswith(now) for x in read()), 15), read()[-4:])
+            wait(3.5)
+            got = read()[read().index(f'slower two {n}') + 1:]
+            self.assertEqual([x.split('\n')[-1] for x in got], want)
+            self.assertEqual(box().split(), f'❯ {text if lost else "Message"}'.split())
+            self.assertFalse(t.queued() or t.active())
+            u.send('\x03')
+            u.until(lambda s: '❯ Message' in s)
+        given('slower three', 'the last')
+        u.send('\x18\x13')
+        u.until('it has your message and reads it next')
+        self.assertTrue(t.active())
 
     def test_held_ones_go_in_before_what_is_sent_after_them(self):
         for keys, more in (('one more\rand another\r', ['one more', 'and another']),

@@ -28,8 +28,8 @@ from t3_select import CHOSEN, invert  # noqa: E402
 from t3_setup import title_of  # noqa: E402
 from t3_read import letters  # noqa: E402
 from t3_view import (  # noqa: E402
-    ANSI, BOLD, DIM, ITALIC, RESET, SOURCE, Shell, Thread, clean, cut, draw, fit, inline, markdown,
-    width, wrap)
+    ANSI, BOLD, DIM, ITALIC, RESET, SOURCE, Shell, Thread, clean, cut, draw, epoch, fit, inline,
+    markdown, width, wrap)
 
 # Not whoever runs this: their editorMode would turn typing into commands
 t3_vim.SETTINGS = Path(os.devnull)
@@ -1444,6 +1444,26 @@ of lines of each file. Tell me when both are checked."""
                             ('zsh -lc "$X"', 'zsh -lc "$X"'), ('zsh -lc ls', 'ls')):
             self.assertEqual(self.body(self.show(app, self.ran(given))), ['● Bash ' + want])
 
+    def test_what_was_not_read_is_not_shown_as_read(self):
+        app = self.app()
+        run = app.thread.runs['run']
+        for of_run, given, shown in (
+                (dict(status='interrupted'), dict(status='cancelled', inputIntent='steer'),
+                 'Not answered'),
+                (dict(status='interrupted'), dict(status='completed', inputIntent='steer'), None),
+                (dict(status='running'), dict(status='cancelled', inputIntent='steer'), None),
+                (dict(status='interrupted', startedAt=None), dict(inputIntent='queued_turn'),
+                 'Not read'),
+                (dict(status='interrupted'), dict(inputIntent='queued_turn'), None)):
+            run.update(startedAt='2026-12-24T05:00:00Z', userMessageId='m')
+            run.update(of_run)
+            for text in ('do it', '[from anna] do it'):
+                rows = '\n'.join(self.show(app, dict(type='user_message', text=text, messageId='m',
+                                                     **given)))
+                self.assertIn('do it', rows)
+                got = re.search(r'⎿  (.*): the turn was stopped first', rows)
+                self.assertEqual(got and got[1], shown, (of_run, given, text))
+
     def test_queued_ones(self):
         app = self.app()
         run = dict(next(iter(app.thread.runs.values())), id='q', status='queued', userMessageId='m')
@@ -2751,6 +2771,21 @@ class Recall(Busy):
                              (status, ago))
             self.assertEqual(len(app.eager), 1)
 
+    def test_send_now_stops_no_turn_that_nothing_would_follow(self):
+        """It has the message. Stopped, it would not answer it, nor would another turn"""
+        for queued, typed, cuts in ((False, '', False), (True, '', True), (False, 'now', True)):
+            app = self.running()
+            app.thread.runs['run']['startedAt'] = '2026-12-24T05:00:00Z'
+            app.thread.turnItems['m'] = dict(id='m', ordinal=99, type='user_message', runId='run',
+                                             messageId='m', status='pending', inputIntent='steer')
+            app.eager['m'] = 'run'
+            if queued:
+                self.queue('one', app=app)
+            app.key('text', typed)
+            self.assertEqual('run.interrupt' in [c[0] for c in self.cut(app, 'c-enter')], cuts,
+                             (queued, typed))
+            self.assertEqual('reads it next' in '\n'.join(self.plain(app)), not cuts)
+
     def test_send_now_never_answers_nor_stops_for_nothing(self):
         self.assertEqual(self.cut(self.running(), 'c-enter'), [])
         app = self.running()
@@ -2795,6 +2830,32 @@ class Recall(Busy):
                    if c.args[0] == 'queued-message.promote-to-steer']
             self.assertEqual([(c.kwargs['queuedRunId'], c.kwargs['targetRunId']) for c in got],
                              [('q', run) for run in asks], key)
+
+    def test_a_message_stopped_before_it_was_read_comes_back(self):
+        for typed, started, who, box, up in (
+                ('', None, 'user', 'do it', None), ('next', None, 'user', 'next', 'do it'),
+                ('', '2026-12-24T05:00:00Z', 'user', '', None), ('', None, 'agent', '', None)):
+            app = self.running()
+            app.thread.runs['run']['status'] = 'completed'
+            app.thread.runs['new'] = new = dict(id='new', ordinal=9, status='starting',
+                                                userMessageId='m', startedAt=started)
+            app.thread.messages['m'] = dict(id='m', text='do it', createdBy=who)
+            app.stopping = 'new'
+            app.list_do = lambda run, done: done(run())
+            app.key('text', typed)
+            before = len(app.cleared)
+            with patch('t3_link.heard', return_value=True):
+                for status in ('starting', 'interrupted', 'interrupted'):
+                    app.on_t3(app.stream(app.thread), dict(
+                        kind='event', sequence=app.thread.sequence + 1, event=dict(
+                            type='run.updated', payload=dict(new, status=status))))
+            self.assertEqual(app.editor.text, box)
+            self.assertEqual([text for _, text in app.cleared[before:]], [up] if up else [])
+            self.assertIsNone(app.stopping)
+            if up:
+                app.key('key', 'c-u')
+                app.key('key', 'up')
+                self.assertEqual(app.editor.text, up)
 
     def in_a_row(self, answers=()):
         """Three sent one after the other, and what T3 was told: a queue row by its message"""
@@ -2910,7 +2971,7 @@ class Recall(Busy):
                 app.key('text', 'and this')
             app.key('key', key)
             self.assertEqual([x for x in told if x[0] != 'guard'], want, key)
-            self.assertEqual(told[0][0] == 'guard', key != 'm-q')
+            self.assertEqual(told[0][0], 'guard')
             self.assertEqual(list(app.eager)[:2], ['m0', 'm2'], key)
             self.assertEqual(len(app.eager), 2 + (key == 'enter'), key)
             if key == 'enter':
@@ -2986,6 +3047,196 @@ class Recall(Busy):
             app, told = self.three_queued(None, answer)
             app.open(demo_id('codex'))
             self.assertEqual([row for row, _ in told], asked)
+
+    def stopped_with(self, lost, *keys, **status):
+        """Messages the turn was given, then these keys. What is told once T3 says where each
+        ended up, and what the transcript is asked for"""
+        app, told, asked = self.running(), [], []
+        app.thread.runs['run'].update(startedAt=(datetime.now(timezone.utc) - timedelta(
+            seconds=9)).isoformat())
+        app.thread.turnItems = {'said': dict(id='said', ordinal=1, type='assistant_message',
+                                             runId='run')}
+        for n, text in enumerate(status):
+            who = 'agent' if text == 'agent' else 'user'
+            app.thread.messages[text] = dict(id=text, text=text, createdBy=who, ordinal=n)
+            app.thread.turnItems[text] = dict(id=text, ordinal=9 - n, type='user_message',
+                                              runId='run', messageId=text, status='pending',
+                                              inputIntent='steer')
+        app.eager = dict.fromkeys(status)
+        for kind, value in keys:
+            app.key(kind, value)
+        self.assertEqual(app.stopping, 'run')
+        app.do = lambda run, done: done(run())
+        app.list_do = app.do
+        app.client.command = lambda kind, *a, **kw: told.append(kind)
+
+        def unread(sid, given, *_):
+            asked.append((sid, [text for text, since in given]))
+            return [text for text, _ in given if text in lost]
+
+        def event(kind, row):
+            app.on_t3(app.stream(app.thread), dict(
+                kind='event', sequence=app.thread.sequence + 1,
+                event=dict(type=kind, payload=dict(row))))
+        with patch('t3_link.unread', unread):
+            event('run.updated', dict(app.thread.runs['run'], status='interrupted'))
+            self.assertEqual((told, asked, app.editor.text), ([], [], ''), 'before T3 has said')
+            for text, at in status.items():
+                event('turn-item.updated', dict(app.thread.turnItems[text], status=at))
+        self.assertEqual(told, [], 'it was sent again')
+        self.assertIsNone(app.stopped)
+        return app, asked
+
+    def test_closing_waits_for_what_was_just_sent_but_not_for_long(self):
+        for busy, moved in ((.05, True), (30, False)):
+            app, told = self.queue('one', 'two'), []
+            app.eager = dict.fromkeys(('m0', 'm1'))
+            app.client.command = lambda kind, **kw: told.append(kw['queuedRunId'])
+            rows = dict(thread=app.thread.thread, runs=list(app.thread.runs.values()))
+            app.client.projection = lambda tid: dict(kind='snapshot', snapshotSequence=1,
+                                                     projection=rows)
+            del app.thread.runs['q1']  # the screen does not have it yet
+            app.do(lambda busy=busy: time.sleep(busy))
+            threading.Thread(target=app.work, args=(app.jobs,), daemon=True).start()
+            began = time.monotonic()
+            app.finish()
+            self.assertLess(time.monotonic() - began, 1.5)
+            self.assertEqual(told, ['q0', 'q1'] if moved else [])
+
+    def test_what_was_not_read_when_the_turn_stopped(self):
+        given = dict(two='cancelled', read='completed', one='cancelled', agent='cancelled')
+        for keys in ([('key', 'esc')], [('text', 'now'), ('key', 'c-enter')]):
+            for lost, box in ((('one', 'two'), 'one\ntwo'), (('two',), 'two'), ((), '')):
+                app, asked = self.stopped_with(lost, *keys, **given)
+                self.assertEqual(app.editor.text, box, (keys, lost))
+                self.assertEqual([texts for _, texts in asked], [['one', 'two']])
+                self.assertEqual('\n'.join(self.plain(app)).count('Not answered: the turn was'), 3)
+            _, asked = self.stopped_with((), *keys, one='completed')
+            self.assertEqual(asked, [])
+
+    def test_what_a_stopped_turn_may_not_have_read(self):
+        """One T3 has queued again still comes. Its own message is asked for only if the agent
+        did nothing, as it may be far up the transcript"""
+        app = self.running()
+        run, at = app.thread.runs['run'], '2026-12-24T05:00:00Z'
+        items = app.thread.turnItems = {}
+        run.update(status='interrupted', startedAt=at, userMessageId='own')
+        for mid in ('own', 'one'):
+            app.thread.messages[mid] = dict(id=mid, text=mid, createdBy='user', createdAt=at)
+        items['one'] = dict(id='one', ordinal=99, type='user_message', runId='run',
+                            messageId='one', status='cancelled', inputIntent='steer')
+        since = epoch(at)
+        self.assertEqual(app.unsure(run), [('own', since), ('one', since)])
+        self.assertEqual(app.unsure(dict(run, startedAt=None)), [('own', None), ('one', None)])
+        app.thread.messages['own']['text'] = '/compact'
+        self.assertEqual(app.unsure(run), [('one', since)])
+        app.thread.messages['own']['text'] = 'own'
+        items['said'] = dict(id='said', ordinal=98, type='assistant_message', runId='run')
+        self.assertEqual(app.unsure(run), [('one', since)])
+        app.thread.runs['q'] = dict(id='q', ordinal=9, status='queued', userMessageId='one')
+        self.assertEqual(app.unsure(run), [])
+
+    def test_the_first_message_of_a_new_thread_counts_as_unread(self):
+        app = self.running()
+        run = app.thread.runs['run']
+        run.update(status='interrupted', startedAt=None, userMessageId='own')
+        app.thread.messages['own'] = dict(id='own', text='own', createdBy='user')
+        app.thread.turnItems = {
+            'w': dict(id='w', ordinal=1, type='command_execution', runId='run',
+                      title='Workspace ready', status='completed'),
+            'h': dict(id='h', ordinal=2, type='handoff', runId='run', title='Recovered context')}
+        self.assertEqual(app.unsure(run), [('own', None)])
+        run['startedAt'] = '2026-12-24T05:00:00Z'
+        self.assertEqual([text for text, _ in app.unsure(run)], ['own'])
+
+    def test_the_transcript_is_that_of_the_turn_that_stopped(self):
+        """The next turn may have begun by then, on another account. Only Claude keeps one"""
+        for driver, want in (('claudeAgent', ('old', ['own'])), ('codex', None)):
+            app, asked = self.running(), []
+            for n, sid in enumerate(('old', 'new')):
+                app.thread.providerThreads[sid] = dict(
+                    id=sid, driver=driver, nativeThreadRef=dict(nativeId=sid))
+            run = dict(id='was', ordinal=8, status='interrupted', userMessageId='own',
+                       providerThreadId='old', startedAt='2026-12-24T05:00:00Z')
+            app.thread.runs.update(was=run, next=dict(run, id='next', ordinal=9, status='running',
+                                                      providerThreadId='new', userMessageId='x'))
+            app.thread.messages['own'] = dict(id='own', text='own', createdBy='user')
+            app.list_do = lambda run, done: done(run())
+            with patch('t3_link.unread', lambda sid, given: asked.append(
+                    (sid, [text for text, _ in given])) or ['own']):
+                app.after_stop(run)
+            self.assertEqual(asked, [want] if want else [], driver)
+            self.assertEqual(app.editor.text, 'own' if want else '')
+
+    def test_not_read_in_a_thread_left_by_then(self):
+        """Its box is another thread's now. Up finds the message there"""
+        app = self.running()
+
+        def unread(sid, given):
+            app.thread = Mock(id='other')
+            return ['one']
+        app.thread.runs['run'].update(status='interrupted', startedAt=None, userMessageId='one')
+        app.thread.messages['one'] = dict(id='one', text='one', createdBy='user')
+        app.list_do = lambda run, done: done(run())
+        app.give_back = Mock()
+        with patch('t3_link.unread', unread):
+            app.after_stop(app.thread.runs['run'])
+        app.give_back.assert_not_called()
+
+    def test_t3s_advice_to_send_it_again_is_not_shown(self):
+        app = self.running()
+        notice = dict(id='n', ordinal=99, type='system_notice', runId='run', status='completed')
+        for title, shown in (('Steer delivery not confirmed', False), ('Something else', True)):
+            app.thread.turnItems['n'] = dict(notice, title=title, message='Resend it if needed')
+            app.thread.timeline = None
+            self.assertEqual('Resend it if needed' in '\n'.join(self.plain(app)), shown)
+
+    def test_claudes_transcript_says_what_it_read(self):
+        at = '2026-12-24T05:00:00.500Z'
+        since = epoch(at)
+        with tempfile.TemporaryDirectory() as d, patch('t3_link.CC', Path(d)):
+            path = Path(d)/'projects/p/sid.jsonl'
+            asked = [('do it', since), ('never', None)]
+            self.assertEqual(t3_link.unread('sid', asked, 0), ['do it', 'never'])
+            path.parent.mkdir(parents=True)
+            for kind, said, when, read in (
+                    ('user', 'do it', at, True), ('user', 'do it', '2026-12-24T05:00:00Z', False),
+                    ('user', 'before\n  do it \nafter', at, True), ('user', 'do it not', at, False),
+                    ('user', [dict(type='text', text='do it')], at, True),
+                    ('user', [dict(type='tool_result', content='do it')], at, False),
+                    ('queued_command', 'do it', at, True), ('queue-operation', 'do it', at, False)):
+                row = dict(type=kind, timestamp=when, content=said, message=dict(content=said))
+                if kind == 'queued_command':
+                    row = dict(type='attachment', timestamp=when, attachment=dict(type=kind, prompt=said))
+                path.write_text('not json "user"\n' + json.dumps(row) + '\n')
+                self.assertEqual(t3_link.unread('sid', asked, 0),
+                                 ['never'] if read else ['do it', 'never'], (kind, said, when))
+            path.write_text('')
+            threading.Timer(.2, lambda: path.write_text(json.dumps(dict(
+                type='user', timestamp=at, message=dict(content='do it'))))).start()
+            self.assertEqual(t3_link.unread('sid', asked[:1]), [])
+
+    def test_a_cold_session_is_woken_by_alt_q_only_when_asked_twice(self):
+        app, told = self.queue('one', app=self.app(), queueHeld=True), []
+        app.do = lambda run, done: done(self.tried(run))
+        app.client.command = lambda kind, **kw: told.append(kind)
+        cold = t3_safety.Refused('cold', 'cold')
+        app.guard = lambda allow_cold=False: Mock(side_effect=None if allow_cold else cold)
+        app.key('key', 'm-q')
+        self.assertEqual(told, [])
+        self.assertIn('alt-q again to send', '\n'.join(self.plain(app)))
+        app.wake = app.thread.id, time.time() - 1
+        app.key('key', 'm-q')
+        self.assertEqual(told, [], 'long after')
+        app.wake = 'another', time.time() + 8
+        app.key('key', 'm-q')
+        self.assertEqual(told, [], 'asked for another thread')
+        app.key('key', 'm-q')
+        self.assertEqual(told, ['queue.resume'])
+        app.guard = lambda allow_cold=False: Mock(side_effect=t3_safety.Refused('hold', 'on hold'))
+        app.key('key', 'm-q')
+        self.assertEqual(told, ['queue.resume'])
+        self.assertIn('not resumed: on hold', '\n'.join(self.plain(app)))
 
     def test_a_stopping_turn_is_given_nothing(self):
         app = self.running()

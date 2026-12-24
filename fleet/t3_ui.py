@@ -22,6 +22,7 @@ import t3_client  # noqa: E402
 import t3_safety  # noqa: E402
 from t3_client import (Client, GONE_IN, T3Error, Uncertain, Unsent, VERIFIED, new_id,  # noqa: E402
                        wait_until)
+import t3_link  # noqa: E402
 from t3_link import Pane  # noqa: E402
 from t3_input import Editor, Keys, drawn, flat  # noqa: E402
 from t3_accounts import (  # noqa: E402
@@ -105,6 +106,8 @@ HELP = '''**Sending**
 
 # As the odd badge of statusline.sh
 ODD = '\x1b[48;2;250;179;135m\x1b[38;2;30;30;46m'
+NOT_ITS_OWN = ('user_message', 'notification', 'system_notice', 'checkpoint', 'handoff', 'error',
+               'run_interrupt_request', 'run_interrupt_result')
 WRITING = ('user_message', 'assistant_message', 'reasoning', 'plan')
 STALE = 120  # seconds, of another machine's list
 
@@ -277,7 +280,8 @@ class App(Setup, Select, Lists, Reading, Update):
         self.half = {}  # answers in words not sent yet, by (request, question)
         self.forms = {}  # how far each question form was filled in, by request
         self.leave_until = self.stop_until = 0
-        self.stopping = self.cold = None
+        self.stopping = self.stopped = self.cold = None
+        self.wake = None, 0  # the cold thread alt-q was refused for, and till when it may ask again
         self.given, self.stop_next = set(), set()  # message ids
         self.seeded = {}  # threads T3 is writing a title for: the one they have till then
         self.crossed = 0  # when ctrl-x was pressed: ctrl-s after it is send now
@@ -409,6 +413,7 @@ class App(Setup, Select, Lists, Reading, Update):
         self.half_answers = kept.get('answers') or []
         self.fill_in(self.half_answers)
         self.cache, self.focus, self.recall, self.stopping, self.cold = {}, None, None, None, None
+        self.stopped = None
         self.recalled, self.taken, self.before = None, None, ''
         self.stash = kept.get('stash') if isinstance(kept.get('stash'), str) else ''
         self.cleared = [list(c) for c in kept.get('cleared') or []]
@@ -504,6 +509,23 @@ class App(Setup, Select, Lists, Reading, Update):
             self.drafts.close()
             self.sending = []
             self.thread = None
+
+    def finish(self):
+        """Closing: T3 gets what was sent just now, if it answers soon"""
+        if self.thread:
+            given, tid, mids = threading.Event(), self.thread.id, list(self.eager)
+
+            def ask():
+                # Jobs run in order: T3 has them all by now, and the screen may not know yet
+                now = Thread(tid)
+                now.apply(self.client.projection(tid))
+                run, rows = now.active(), self.for_now(now, mids)
+                if run and rows:
+                    self.move_up(rows, run)()
+            if mids and self.reads_now():
+                self.do(ask)
+            self.do(given.set)
+            given.wait(1)
 
     def save(self, background=False):
         if self.thread and not self.posting:
@@ -666,7 +688,9 @@ class App(Setup, Select, Lists, Reading, Update):
                                                        if r['status'] not in ('completed', 'failed',
                                                                               'interrupted',
                                                                               'cancelled')]:
-                self.stopping = None
+                self.stopped, self.stopping = self.stopping, None
+            if self.stopped:
+                self.after_stop(t.runs.get(self.stopped) or {})
             if self.stop_next:
                 self.stop_what_starts()
             if self.eager:
@@ -763,10 +787,11 @@ class App(Setup, Select, Lists, Reading, Update):
                 eager[mid] = None  # asked again with the next change in the thread
         self.do(self.move_up(rows[:1], run), done)
 
-    def for_now(self):
+    def for_now(self, thread=None, mids=None):
         """As typed: T3 puts one that came too late for its turn at the end of the queue"""
-        rows = {q.get('userMessageId'): q for q in self.thread.queued() if not q.get('queueHeld')}
-        return [rows[mid] for mid in self.eager if mid in rows]
+        rows = {q.get('userMessageId'): q for q in (thread or self.thread).queued()
+                if not q.get('queueHeld')}
+        return [rows[mid] for mid in (self.eager if mids is None else mids) if mid in rows]
 
     def for_this_turn(self):
         """Those of the user in the queue that a turn can read as it runs"""
@@ -781,6 +806,23 @@ class App(Setup, Select, Lists, Reading, Update):
         except T3Error as error:
             if isinstance(error, (Uncertain, Unsent)):
                 raise
+
+    def send_held(self):
+        tid, (asked, until) = self.thread.id, self.wake
+        guard = self.guard(asked == tid and time.time() < until)
+        self.eager.update((mid, None) for mid in self.for_this_turn())
+
+        def run():
+            guard()
+            self.client.command('queue.resume', threadId=tid)
+
+        def done(result):
+            if isinstance(result, t3_safety.Refused) and result.kind == 'cold':
+                self.wake = tid, time.time() + 8
+                self.say('alt-q again to send · Reloading this chat uses extra quota')
+            elif isinstance(result, Exception):
+                self.say(f'not resumed: {result}')
+        self.do(run, done)
 
     def move_up(self, rows, run):
         tid = self.thread.id
@@ -889,8 +931,7 @@ class App(Setup, Select, Lists, Reading, Update):
             self.submit()
             return
         self.eager.update((mid, None) for mid in self.for_this_turn())
-        said = [i for i in t.turnItems.values() if i.get('runId') == run['id'] and
-                i['type'] not in ('user_message', 'notification')]
+        said = self.said(run)
         # Stopped before the agent has read what started it, a turn takes that message with it
         begun = run['status'] == 'running' and (
             said or time.time() - epoch(run.get('startedAt')) > 1)
@@ -900,12 +941,23 @@ class App(Setup, Select, Lists, Reading, Update):
             self.submit(later=writing)
             if writing and self.sending:
                 self.eager.setdefault(self.sending[-1]['mid'])
-        if writing and self.eager:
+        if writing and self.eager and (t.queued() or self.coming()):
             eager = self.eager
             self.interrupt(hold=False)
             self.eager = eager
-        else:
-            self.hurry()
+            return
+        if writing and not text.strip() and any(
+                i['type'] == 'user_message' and i.get('status') == 'pending' and
+                i.get('runId') == run['id'] for i in t.turnItems.values()):
+            # Cut now, no turn would follow to answer it
+            self.say('it has your message and reads it next · esc stops the turn')
+        self.hurry()
+
+    def said(self, run):
+        """What the agent has done in a turn"""
+        return [i for i in self.thread.turnItems.values() if i.get('runId') == run['id'] and
+                i['type'] not in NOT_ITS_OWN and
+                i.get('title') not in ('Preparing workspace', 'Workspace ready')]
 
     def interrupt(self, hold=True):
         t = self.thread
@@ -931,6 +983,53 @@ class App(Setup, Select, Lists, Reading, Update):
                                        reason='Stopped in the terminal',
                                        **({'holdQueue': True} if held else {}))
         self.do(stop, done)
+
+    def after_stop(self, run):
+        """What the agent surely has not had comes back. It is never sent again unasked: on a
+        slow machine it may have come through all the same"""
+        t, given = self.thread, self.unsure(run)
+        if given is None:
+            return
+        self.stopped = None
+        # Not t.sid(), which is the next turn's by now
+        at = t.providerThreads.get(run.get('providerThreadId')) or {}
+        sid = (at.get('nativeThreadRef') or {}).get('nativeId')
+        if (at.get('driver') or 'claudeAgent') != 'claudeAgent':
+            given = [g for g in given if g[1] is None]
+
+        def done(texts):
+            if self.thread is t and texts and not isinstance(texts, Exception):
+                self.give_back('\n'.join(texts))
+        if given:
+            self.list_do(lambda: t3_link.unread(sid, given), done)
+
+    def unsure(self, run):
+        """What a stopped turn was given and may not have had, as text and time, no time if it
+        surely has not. None while T3 has yet to say. Codex is only asked for the sure ones"""
+        if run.get('status') != 'interrupted':
+            return []
+        t = self.thread
+        again = {r.get('userMessageId') for r in t.runs.values() if r['status'] != 'cancelled'}
+        steers = sorted((i for i in t.turnItems.values() if i['type'] == 'user_message' and
+                         i.get('runId') == run['id'] and i.get('messageId') not in again and
+                         'steer' in (i.get('inputIntent') or '')), key=lambda i: i['ordinal'])
+        if any(i.get('status') == 'pending' for i in steers):
+            return None
+        mids = [i['messageId'] for i in steers if i.get('status') == 'cancelled']
+        if not run.get('startedAt') or not self.said(run):
+            mids.insert(0, run.get('userMessageId'))
+        return [(m['text'], epoch(m.get('createdAt')) if run.get('startedAt') else None)
+                for m in map(t.messages.get, mids) if m and not from_agent(m) and
+                not m.get('attachments') and (m.get('text') or '').strip() and
+                not (run.get('startedAt') and is_command(m['text']))]
+
+    def give_back(self, text):
+        if self.editor.text or self.before or self.recipient or self.from_history():
+            self.clear(text)
+            self.say('stopped before it was read · up brings it back')
+        else:
+            self.editor.set(text)
+            self.say('stopped before it was read: it is back in the box')
 
     def coming(self):
         """Messages T3 was given and has not made a turn of yet, nor given to one"""
@@ -1877,10 +1976,7 @@ class App(Setup, Select, Lists, Reading, Update):
             self.picked = self.first_pick()
         elif value == 'm-q':
             if self.thread and any(r.get('queueHeld') for r in self.thread.queued()):
-                tid = self.thread.id
-                self.eager.update((mid, None) for mid in self.for_this_turn())
-                self.do(lambda: self.client.command('queue.resume', threadId=tid),
-                        lambda r: self.say(f'not resumed: {r}') if isinstance(r, Exception) else None)
+                self.send_held()
         elif value == 'c-c':
             self.clear_or_leave()
         elif value == 'c-d' and empty:
@@ -3118,6 +3214,7 @@ def run(app, typed=False):
         try:
             app.save()
             app.save_words()
+            app.finish()
         finally:
             try:
                 # The last picture stays while the new version starts

@@ -30,6 +30,12 @@ PORT = 4999
 INSIDE = 'T3_TEST_NAMESPACE'
 
 
+def claude_binary():
+    found = sorted((Path.home()/'.local/share/claude/versions').glob('*'),
+                   key=lambda p: p.stat().st_mtime)
+    return found[-1] if found else None
+
+
 def codex_binary():
     """The standalone one: ~/.local/bin/codex may be a launcher that reads HOME"""
     found = sorted((Path.home()/'.codex/packages/standalone/releases').glob('*/bin/codex'),
@@ -68,6 +74,7 @@ def enter():
     os.execvpe('unshare', args,
                {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C.UTF-8', INSIDE: '1',
                 'T3_TEST_CODEX': str(codex_binary() or ''),
+                'T3_TEST_CLAUDE': str(claude_binary() or ''),
                 'T3_TEST_SQLITE': shutil.which('sqlite3') or '',
                 'T3_TEST_BINARY': str(versions[-1] if versions else Path(t3).resolve())})
 
@@ -85,7 +92,8 @@ def with_the_test(parent, sig):
 class Server:
     codex = False
 
-    def __init__(self):
+    def __init__(self, claude=False):
+        self.claude = claude  # the real one, its model a script on loopback
         # unittest cannot register close until construction has succeeded.
         with ExitStack() as cleanup:
             self.setup(cleanup)
@@ -99,7 +107,8 @@ class Server:
         for d in (self.home, self.base, self.repo, self.bin, self.home/'.claude/sessions'):
             d.mkdir(parents=True)
         (self.bin/'t3').symlink_to(os.environ['T3_TEST_BINARY'])
-        (self.bin/'claude').symlink_to(REPO/'tests/fixtures/fake_claude.py')
+        (self.bin/'claude').symlink_to(os.environ['T3_TEST_CLAUDE'] if self.claude else
+                                       REPO/'tests/fixtures/fake_claude.py')
         self.env = {'HOME': str(self.home), 'PATH': f'{self.bin}:/usr/bin:/bin', 'TERM':
                     'xterm-256color', 'LANG': 'C.UTF-8', 'T3CODE_HOME': str(self.base),
                     'T3CODE_TELEMETRY_ENABLED': 'false'}
@@ -108,8 +117,11 @@ class Server:
         subprocess.run([*git, 'init', '-q'], check=True)
         subprocess.run([*git, 'commit', '-q', '--allow-empty', '-m', 'x'], check=True)
         self.process = self.model = None
+        if self.claude:
+            self.with_claude()
         if self.codex:
             self.with_codex()
+        if self.model:
             cleanup.callback(self.model.wait)
             cleanup.callback(self.model.kill)
         cleanup.callback(self.down)
@@ -123,6 +135,21 @@ class Server:
         self.client.subscribe('shell', 'orchestration.subscribeShell', {})
         wait_until(lambda: self.shell)
         self.project = next(iter(self.shell['projects']))['id']
+
+    def with_claude(self):
+        for key, value in {'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{PORT - 1}',
+                           'ANTHROPIC_API_KEY': 'sk-ant-fake', 'DISABLE_AUTOUPDATER': '1',
+                           'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1'}.items():
+            self.env[key] = os.environ[key] = value
+        self.model = subprocess.Popen(
+            [sys.executable, '-B', REPO/'tests/fixtures/fake_anthropic.py', str(PORT - 1),
+             self.home/'requests.log'], start_new_session=True,
+            preexec_fn=partial(with_the_test, os.getpid(), signal.SIGKILL))
+
+    def requests(self):
+        """What the model was asked, each with the user's texts in it"""
+        path = self.home/'requests.log'
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
     def with_codex(self):
         """The real Codex, its model a script on loopback"""
@@ -203,6 +230,12 @@ class Server:
         path = self.home/'fake-claude.log'
         rows = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
         return [r['prompt'] for r in rows if 'prompt' in r and sid in (None, r['sid'])]
+
+    def read(self, sid):
+        """What Claude has in the conversation, by its transcript"""
+        path = self.home/f'.claude/projects/fake/{sid}.jsonl'
+        rows = path.read_text().splitlines() if path.exists() else []
+        return [json.loads(x)['message']['content'] for x in rows]
 
 
 class Screen:

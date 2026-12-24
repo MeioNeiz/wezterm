@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from codex_fleet import BIN, CC, ID, check, process, read
-from t3_view import clean, fold
+from t3_view import clean, epoch, fold
 
 PANES = CC/'fleet/t3-panes'  # <pane>.json, there while a UI shows a thread in that pane
 THREADS = CC/'fleet/t3-threads'  # <sid>.json, kept: a session T3 owns is not resumed natively
@@ -92,6 +92,45 @@ def t3_wrote(sid):
     except (OSError, AttributeError):
         return False
     return bool(found) and found[-1] == b't3-code'
+
+
+def heard(sid, text, since):
+    """Whether a Claude session has this in its transcript, from then on"""
+    path = next((CC/'projects').glob(f'*/{sid}.jsonl'), None)
+    try:
+        with path.open('rb') as f:
+            f.seek(max(path.stat().st_size - (4 << 20), 0))
+            rows = [row for row in f if b'"user"' in row or b'"queued_command"' in row]
+    except (OSError, AttributeError):
+        return False
+
+    def lines(text):
+        return '\n' + '\n'.join(line.strip() for line in text.strip().split('\n')) + '\n'
+    for row in rows:
+        try:
+            r = json.loads(row)
+        except ValueError:
+            continue
+        said = r.get('type') == 'user' and (r.get('message') or {}).get('content') or \
+            r.get('type') == 'attachment' and (r.get('attachment') or {}).get('prompt') or ''
+        if isinstance(said, list):
+            said = '\n'.join(b.get('text') or '' for b in said if isinstance(b, dict))
+        # Claude puts several that waited into one
+        if lines(text) in lines(said) and epoch(r.get('timestamp')) >= since:
+            return True
+    return False
+
+
+def unread(sid, given, wait=2.5):
+    """Which of (text, since) Claude has not taken in, since None where T3 is sure of it. T3
+    calls a message cancelled when its turn is stopped first, but Claude goes on to it by itself
+    till T3 ends it 2 s later: the answer is cut, the message is in the conversation"""
+    end = time.time() + wait
+    while True:
+        late = [g for g in given if g[1] is not None and not heard(sid, *g)]
+        if not late or time.time() > end:
+            return [g[0] for g in given if g[1] is None or g in late]
+        time.sleep(.05)
 
 
 def me():
