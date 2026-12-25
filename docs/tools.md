@@ -646,6 +646,9 @@ T3's own text handoff writes 37k to 40k and leaves the summary out, a whole resu
   past the 5h target, as then there is least to lose (cc-compact-guide.sh leaves the sign)
 - Where to: only the `fallback` in account-limits, below its caps and its 5h target. Once in 5h
   a thread, so it never bounces
+- One thread that must not leave its account: `python3 -B fleet/t3_move.py stay THREAD-ID`, the
+  whole id from `cc-t3 list`. At a cap it waits for its own. Undo: delete the file `stay` it
+  leaves in `fleet/t3-move/<thread>/`
 - No account with room: it stops, what it was sent is kept, and once one has room (looked at each
   minute, by one process for all) it goes on by itself, four agents a minute. Within the hour with
   its conversation, later afresh from its notes. A restart of T3 or the PC ends that process:

@@ -142,7 +142,7 @@ pruned after 8 days.
   here, to, sid, text) that cc-limits.sh blocked or cut; `sending.json` what T3 is being given,
   resent as the same command if that was cut short; `state.json` the last move (from, to, sid,
   used, until: no other move before it; stay: no soft one); `note.md` what `cc-account moved`
-  printed; `parked` waits for room
+  printed; `stay` never leaves its account; `parked` waits for room
   on any account (thread, here, cwd, since); `promise-*` notes of t3-finish meanwhile; `left-<epoch>` asks of a move that failed.
   `cache/limits/compacted-<sid>` a T3 agent just compacted, taken by its next hook
 - **`cache/privacy-dots`** `time\tkind app, ...` by cc-privacy, one line per change in

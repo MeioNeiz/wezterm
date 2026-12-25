@@ -97,7 +97,7 @@ def ask(kind, want, here, to, sid, text):
     was = state(thread)
     if want == 'soft':
         check(time.time() >= was.get('stay', 0), 'could not move just now')
-    if not may(was, to):
+    if not may(thread, was, to):
         to = '-'
     check(to != '-' or want == 'hard' and switch() != 'moves', 'nowhere to go')
     with locked(thread, 'asks'):
@@ -109,9 +109,10 @@ def ask(kind, want, here, to, sid, text):
     print('waits' if to == '-' else 'goes')
 
 
-def may(was, to):
-    """One move in a window, so that two full accounts never pass it back and forth"""
-    return time.time() >= was.get('until', 0) or to == was.get('to')
+def may(thread, was, to):
+    """One move in a window, so that two full accounts never pass it back and forth. A thread
+    with a file `stay` is for its own account only"""
+    return not (place(thread)/'stay').exists() and (time.time() >= was.get('until', 0) or to == was.get('to'))
 
 
 def detached(*args):
@@ -335,7 +336,7 @@ def step(t3, thread, since):
     want = 'hard' if any(a['want'] == 'hard' for a in found) else 'soft'
     unseen = last['at'] + UNSEEN if last['kind'] == 'unseen' else 0
     to = was['to'] if follows else room(last['here'], cwd, 'away' if time.time() < unseen else want)
-    if to != 'stay' and not may(was, to):
+    if to != 'stay' and not may(thread, was, to):
         to = ''
     chosen, only = None, 0
     if to not in ('', 'stay'):
@@ -489,7 +490,7 @@ def watch():
                     if to != 'stay' and time.time() < p.get('only', 0):
                         to = ''
                     if over or going < ATONCE and to and (
-                            to == 'stay' or may(state(p['thread']), to)):
+                            to == 'stay' or may(p['thread'], state(p['thread']), to)):
                         path.unlink(missing_ok=True)
                         going += 1
                         going_on.append(subprocess.Popen(
@@ -636,6 +637,10 @@ def main(args):
         ask(*args[1:], sys.stdin.read())
     elif args[:1] == ['run'] and len(args) == 2:
         run(args[1])
+    elif args[:1] == ['stay'] and len(args) == 2:
+        check(args[1].startswith('thread:'), 'stay needs the whole thread id')
+        place(args[1]).mkdir(parents=True, exist_ok=True)
+        (place(args[1])/'stay').touch()
     elif args == ['note']:
         note()
     elif args == ['watch']:
@@ -643,7 +648,7 @@ def main(args):
     elif args == ['again']:
         again()
     else:
-        raise ValueError('ask KIND WANT FROM TO SID, run THREAD, watch, again or note')
+        raise ValueError('ask KIND WANT FROM TO SID, run THREAD, stay THREAD, watch, again or note')
 
 
 if __name__ == '__main__':

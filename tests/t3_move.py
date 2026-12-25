@@ -415,6 +415,21 @@ class Moves(Case):
         self.assertNotEqual(lab.at(t)[3][1], lab.at(t)[1][1])
         self.assertIn('cut short', self.texts(t)[3])
 
+    def test_a_thread_kept_on_its_account(self):
+        lab, t = self.lab, self.start('Kept here')
+        subprocess.run([sys.executable, '-B', REPO/'fleet/t3_move.py', 'stay', t.id], check=True)
+        lab.fill(92)
+        self.assertIn('nowhere to go', self.ask(t, text='x', want='soft'))
+        lab.fill(99)
+        self.ask(t, text='later')
+        self.assertTrue(wait_until((self.place(t)/'parked').exists, 20))
+        self.run_with('pass', t)
+        self.assertEqual(len(t.runs), 1)
+        lab.fill(3)
+        self.run_with('pass', t)
+        lab.rest(t, 2)
+        self.assertEqual((lab.at(t)[1][0], self.texts(t)[1]), (WORK, 'later'))
+
     def test_esc_stays_stopped(self):
         lab, t = self.lab, self.start('Esc')
         lab.put(t, 'slower')
