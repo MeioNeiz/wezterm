@@ -13,7 +13,7 @@
 
 source "$HOME/.claude/bin/cc-account" --lib
 set -u
-PACE_AHEAD=${PACE_AHEAD:-20} PACE_SLACK=${PACE_SLACK:-5}
+PACE_SLACK=${PACE_SLACK:-5}
 WINDOW=18000
 STALE=600 # as old as wezterm.lua's right status still shows
 SAMPLES="$ACCT_HOME/cache/pace"
@@ -35,16 +35,6 @@ acct_for "$dir"
 now=$(date +%s)
 
 hhmm() { date -d "@$1" +%H:%M 2>/dev/null || date -r "$1" +%H:%M; }
-
-# the strictest 5h stop for account $1 in dir; 100 when none applies
-stop5() {
-	local a d win stop s=100
-	while read -r a d win stop _; do
-		[[ $win == 5h && $stop =~ ^[0-9]+$ ]] || continue
-		acct_covers "$a" "$d" "$1" "$dir" && ((stop < s)) && s=$stop
-	done <"$ACCT_LIM_FILE"
-	echo "$s"
-}
 
 T3_LIMITS=""
 T3_ASKED=false
@@ -97,7 +87,8 @@ for acct in ${ACCT_NAMES:-$ACCT}; do
 	[[ $at =~ ^[0-9]+$ ]] || at=0
 	[[ $r7_at =~ ^[0-9]+$ ]] || r7_at=0
 	((now - at > STALE)) && from_t3 "$acct" "$at" "$r7_at" && via=", by T3"
-	stop=$(stop5 "$acct")
+	acct_ahead "$acct" "$dir"
+	stop=$ACCT_STOP5
 	acct_limits "$acct" "$dir"
 	if [[ $LIM_STOP == *" week "* ]]; then
 		off=true

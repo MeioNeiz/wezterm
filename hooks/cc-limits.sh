@@ -7,7 +7,8 @@
 # An account with a fallback (cc-account) moves the session there instead, resumed in place
 # once its turn ends, so long as the fallback is below its own caps: the move only ever
 # goes to an account with room, so two can never pass a session back and forth. With no
-# pane to resume in (no WEZTERM_PANE) it stops, saying how to resume it by hand.
+# pane to resume in (no WEZTERM_PANE) it stops, saying how to resume it by hand. A T3 agent
+# goes on in its own thread: t3_move.
 # Usage comes from the statusLine's per-account cache, so it lags by at most one response;
 # a T3 agent has no statusLine, so its account's is brought up to date from T3's logs first.
 # That lag lets a turn die on the server's own limit (`failed`, StopFailure): failed().
@@ -19,6 +20,105 @@ acct_load
 acct_current
 account=$ACCT
 dir=${CLAUDE_PROJECT_DIR:-$PWD}
+
+# No account has room: what is blocked goes out by itself once one has
+t3_waits() {
+	local why mark=$HOME/.claude/cache/limits/$account-t3-waits-${LIM_KEY:-0}
+	if [[ ! -e $mark ]]; then
+		: >"$mark"
+		("$HOME/.claude/bin/wz" notify --sticky "T3 agents wait: $account is full" \
+			"${LIM_STOP:-It hit its usage limit}. They go on by themselves once an account has room." \
+			</dev/null >/dev/null 2>&1 &)
+	fi
+	case $1 in
+	prompt)
+		printf '{"decision":"block","reason":"%s"}\n' \
+			"Usage cap: $LIM_STOP. This message is kept and goes out once an account has room."
+		;;
+	tool)
+		why="Usage cap: $LIM_STOP. No tool but TaskStop, for servers and monitors you left"
+		why+=" running, until an account has room. Then you"
+		why+=" go on by yourself from your own notes. Do not retry or work round it. End this turn"
+		why+=" now. Your last reply is your note: what is done and proven, what is not, what still"
+		why+=" runs, the next step."
+		printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse",%s,%s}}\n' \
+			'"permissionDecision":"deny"' "\"permissionDecisionReason\":\"$why\""
+		;;
+	esac
+}
+
+# A T3 agent goes on on the fallback in its own thread: fleet/t3_move.py gives it one message
+# there and keeps what is blocked here for it. `hard` at a cap. `soft` before one: a prompt at
+# the warning, or right after a compaction, with little context to lose, at the warning or
+# past the 5h target. Prints the refusal and exits, or returns and all is as without it
+t3_move() {
+	local kind=$1 input=$2 want="" sid mark new why text="" src how ask to=""
+	[[ ${CLAUDE_CODE_ENTRYPOINT:-} == t3-code && -n ${T3CODE_THREAD_ID:-} ]] || return 0
+	[[ $input =~ \"session_id\"[[:space:]]*:[[:space:]]*\"([0-9a-f-]{36})\" ]] || return 0
+	sid=${BASH_REMATCH[1]}
+	new=$HOME/.claude/cache/limits/compacted-$sid
+	mark=$HOME/.claude/cache/limits/moving-$sid
+	how=""
+	[[ $kind == tool && -s $mark && -n $(find "$mark" -mmin -15 2>/dev/null) ]] &&
+		read -r how to <"$mark"
+	if [[ -n $LIM_STOP || $kind == failed ]]; then
+		want=hard
+	elif [[ $input =~ \"agent_id\"[[:space:]]*:[[:space:]]*\"[^\"] ]]; then
+		return 0 # a subagent of its own is no reason to stop it
+	elif [[ -e $new ]]; then
+		rm -f "$new"
+		acct_ahead "$account" "$dir"
+		[[ -z $LIM_WARN ]] && ((AHEAD <= 0)) || want=soft
+	elif [[ $kind == prompt && -n $LIM_WARN || $how == goes ]]; then
+		want=soft
+	fi
+	[[ -n $want ]] || return 0
+	ACCT_TO=${to:-}
+	[[ -n $how ]] || acct_move "$account" "$dir" "$want"
+	[[ -n $ACCT_TO || $want == hard ]] || return 0
+	if [[ $kind == prompt ]]; then
+		text=$(jq -r '.prompt // empty' <<<"$input" 2>/dev/null)
+		[[ $want == soft && $text == "<task-notification"* ]] && return 0
+	fi
+	# Died on a limit the cache does not hold, so its figures say there is room
+	ask=$kind
+	[[ $kind != failed || -n $LIM_STOP ]] || ask=unseen
+	if [[ -z $how ]]; then
+		src=${BASH_SOURCE[0]}
+		src=$(readlink "$src" || echo "$src")
+		how=$(printf '%s' "$text" | python3 -B "${src%/hooks/*}/fleet/t3_move.py" ask "$ask" \
+			"$want" "$account" "${ACCT_TO:--}" "$sid" 2>/dev/null) && [[ -n $how ]] || return 0
+		mkdir -p "${mark%/*}" && [[ $kind == tool ]] && echo "$how $ACCT_TO" >"$mark"
+	fi
+	# It may stop what it started: that is what the move waits for
+	[[ $kind == tool && $input =~ \"tool_name\"[[:space:]]*:[[:space:]]*\"(TaskStop|KillShell|KillBash)\" ]] && exit 0
+	if [[ $how == waits ]]; then
+		t3_waits "$kind"
+		exit 0
+	fi
+	mark=$HOME/.claude/cache/limits/$account-t3-${LIM_KEY:-pace}
+	if [[ ! -e $mark ]]; then
+		: >"$mark"
+		("$HOME/.claude/bin/wz" notify "T3 agents: $account to $ACCT_TO" \
+			"${LIM_STOP:-${LIM_WARN:-$account is past its 5h target}}. They go on on $ACCT_TO." \
+			</dev/null >/dev/null 2>&1 &)
+	fi
+	case $kind in
+	prompt)
+		printf '{"decision":"block","reason":"%s"}\n' \
+			"This agent goes on on $ACCT_TO, as $account is at its limit. It gets this message there."
+		;;
+	tool)
+		why="$account is at its limit, so you go on on $ACCT_TO in this same thread, with a fresh"
+		why+=" context and your own notes. No more tools here, but TaskStop for servers and monitors"
+		why+=" you left running; builds and tests are waited for. End this turn now. Your last reply"
+		why+=" is your note: what is done and proven, what is not, what still runs, the next step."
+		printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse",%s,%s}}\n' \
+			'"permissionDecision":"deny"' "\"permissionDecisionReason\":\"$why\""
+		;;
+	esac
+	exit 0
+}
 
 # Arg `failed`, StopFailure: a turn died. On a usage limit (the transcript's last API
 # error, else the message text; a throttle shares error rate_limit and is left alone) the server
@@ -65,7 +165,10 @@ failed() {
 		printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$r5" "$r5_at" "$r7" "$r7_at" \
 			"${spend:--}" >"$f.$$" && mv -f "$f.$$" "$f"
 	fi
-	acct_fallback "$account" "$dir"
+	LIM_KEY="$account-failed-${reset:-0}"
+	t3_move failed "$input"
+	[[ ${CLAUDE_CODE_ENTRYPOINT:-} != t3-code ]] || return 0
+	acct_fallback "$account" "$dir" resume
 	to=$ACCT_FALLBACK
 	[[ -n $to ]] || return 0
 	acct_limits "$to" "$dir"
@@ -130,12 +233,16 @@ if [[ ${CLAUDE_CODE_ENTRYPOINT:-} == t3-code ]]; then
 fi
 
 acct_limits "$account" "$dir"
+if [[ ${CLAUDE_CODE_ENTRYPOINT:-} == t3-code ]]; then
+	IFS= read -r -d '' input
+	t3_move "${1:-}" "$input"
+fi
 [[ -n $LIM_KEY ]] || exit 0
 
 moving=""
-# T3 picks the account of its own threads and resumes them itself
+# A T3 thread that could not move stops: a resume here would be a second writer
 if [[ -n $LIM_STOP && ${CLAUDE_CODE_ENTRYPOINT:-} != t3-code ]]; then
-	acct_fallback "$account" "$dir"
+	acct_fallback "$account" "$dir" resume
 	if [[ -n $ACCT_FALLBACK ]]; then
 		stop=$LIM_STOP key=$LIM_KEY
 		acct_limits "$ACCT_FALLBACK" "$dir"

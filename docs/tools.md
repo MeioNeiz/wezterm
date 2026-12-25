@@ -623,13 +623,40 @@ at most one response; a turn that dies on the server's usage limit writes the tr
 (below). `cc-account limits [dir]` shows where each account stands, and `use`
 refuses to lend a folder already over its cap.
 
-**Fallback**: `<name|*> <folder|*> fallback <account>`. At a cap there the hook moves the
+**Fallback**: `<name|*> <folder|*> fallback <account> [handover]`. With `handover` nothing
+is resumed whole there: a T3 agent and a new session go, a native session stops as at any cap. At a cap there the hook moves the
 session rather than stopping it: `cc-account switch --force --then`, resumed in place once
 its turn ends. A refused prompt is resent on the new account as the `--then`, and a turn cut
 off at a tool call gets "carry on". Only to an account below its own caps, so a session
 never bounces between two; one move per session (`cache/limits/moving-<sid>`, 15 min); a
 switch that fails stops it as before. Jacob's rule was `work * fallback personal` only
 (2026-10-29); now each falls back to the other, personal spent to 100% first, work to 90%.
+
+**A T3 agent whose account is full** goes on on the fallback in its own thread
+(`fleet/t3_move.py`, asked by cc-limits.sh). The move is one message with the new account and
+T3's `freshContext`: T3 queues it, and its turn is a new session there. Thread, name, pane,
+worktree and the lead of a ledger stay; what waited in the queue goes along behind it. The
+message has the agent run `cc-account moved`, which prints its notes from the old transcript:
+the last compaction summary, what it was sent, its last replies and commands, files, its part
+in the ledger. 1k to 8k tokens whatever the size of the context, as nothing old is resumed.
+T3's own text handoff writes 37k to 40k and leaves the summary out, a whole resume writes all.
+
+- When: at a cap, in mid-turn too (the refusal asks for a last reply as a note) and after a turn
+  the server's limit killed; at the warning with the next prompt; right after a compaction also
+  past the 5h target, as then there is least to lose (cc-compact-guide.sh leaves the sign)
+- Where to: only the `fallback` in account-limits, below its caps and its 5h target. Once in 5h
+  a thread, so it never bounces
+- No account with room: it stops, what it was sent is kept, and once one has room (looked at each
+  minute, by one process for all) it goes on by itself, four agents a minute. Within the hour with
+  its conversation, later afresh from its notes. A restart of T3 or the PC ends that process:
+  the hourly `sync/pull.sh` starts it again (`t3_move.py again`)
+- It waits for a build, test or subagent of its own that still runs, a question, a held queue.
+  After 5 min a toast, after an hour it looks again once an hour. A soft one does not wait, the agent stays
+- Nothing is lost: what the hook blocks is in `fleet/t3-move/<thread>/asks` until T3 has it, and
+  in `left-<time>` there if the move fails, with a toast. Whoever started the thread hears of the
+  turn after the move, not of the one that was cut
+- Off: `mkdir -p ~/.config/wezterm && echo off > ~/.config/wezterm/t3-move`. Then caps stop a T3
+  agent, as they did. `moves` in it: it moves, but does not wait for room
 
 **Pacing the 5h window: `cc-pace [dir] [-v]`.** For a coordinator's periodic check: each account
 by itself against `min(5h stop, % of its window gone + PACE_AHEAD)`, 20 points ahead of even use

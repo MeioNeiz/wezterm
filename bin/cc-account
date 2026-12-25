@@ -27,6 +27,7 @@
 #   source ~/.claude/bin/cc-account --lib
 #   acct_load; acct_for <dir>; acct_start <dir>; acct_current; acct_env <name>
 #   acct_suffix <name>; acct_limits <name> <dir>; acct_fallback <name> <dir>
+#   acct_move <name> <dir> hard|soft; acct_ahead <name> <dir>
 #   acct_t3_limits [now]; acct_blind <name>; cache_until <sid> [ms]; cache_until_t3 <sid> [s]
 
 ACCT_FILE="$HOME/.claude/accounts"
@@ -251,19 +252,57 @@ acct_limits() {
 		$((at % 86400 / 3600)) $((at % 3600 / 60))
 }
 
-# ACCT_FALLBACK: where account $1 working in $2 goes at a cap; empty when it stops there
+# ACCT_FALLBACK: where account $1 working in $2 goes at a cap; empty when it stops there.
+# With $3 = resume, for one that would take its whole context along: a line that ends in
+# `handover` does not count
 # shellcheck disable=SC2034
 acct_fallback() {
-	local a d win to
+	local a d win to how
 	ACCT_FALLBACK=""
 	[[ -z ${CC_ACCOUNT_PIN:-} ]] || return 0
 	[[ -r $ACCT_LIM_FILE ]] || return 0
-	while read -r a d win to _; do
+	while read -r a d win to how _; do
 		[[ $win == fallback && -n $to && $to != "$1" ]] || continue
+		[[ ${3:-} != resume || $how != handover ]] || continue
 		acct_covers "$a" "$d" "$1" "$2" || continue
 		ACCT_FALLBACK=$to
 		return 0
 	done <"$ACCT_LIM_FILE"
+}
+
+# How far account $1 is past its 5h target in $2, into AHEAD: below 0 is room. The target is the
+# share of the window that is gone plus PACE_AHEAD, at most ACCT_STOP5, the strictest 5h stop
+PACE_AHEAD=${PACE_AHEAD:-20}
+acct_ahead() {
+	local a d win stop r5=0 r5_at=0 target
+	ACCT_STOP5=100
+	while read -r a d win stop _; do
+		[[ $win == 5h && $stop =~ ^[0-9]+$ ]] || continue
+		acct_covers "$a" "$d" "$1" "$2" && ((stop < ACCT_STOP5)) && ACCT_STOP5=$stop
+	done 2>/dev/null <"$ACCT_LIM_FILE"
+	acct_suffix "$1"
+	[[ -r $ACCT_HOME/cache/rate-limits$ACCT_SUFFIX ]] &&
+		IFS=$'\t' read -r _ r5 r5_at _ <"$ACCT_HOME/cache/rate-limits$ACCT_SUFFIX"
+	((ACCT_NOW)) || ACCT_NOW=$(date +%s)
+	[[ $r5 =~ ^[0-9]+$ && $r5_at =~ ^[0-9]+$ ]] && ((r5_at > ACCT_NOW)) || r5=0 r5_at=$((ACCT_NOW + 18000))
+	target=$(((18000 - (r5_at - ACCT_NOW)) * 100 / 18000 + PACE_AHEAD))
+	((target > ACCT_STOP5)) && target=$ACCT_STOP5
+	AHEAD=$((r5 - target))
+}
+
+# ACCT_TO: where a T3 agent of account $1 in $2 may go (hooks/cc-limits.sh, fleet/t3_move.py), its
+# fallback if that is below its caps and its 5h target; for a `soft` move, one that could
+# wait, below its warning too. Leaves LIM_* those of $1
+acct_move() {
+	local stop warn
+	ACCT_TO=""
+	acct_fallback "$1" "$2"
+	[[ -n $ACCT_FALLBACK ]] || { acct_limits "$1" "$2"; return 0; }
+	acct_limits "$ACCT_FALLBACK" "$2"
+	stop=$LIM_STOP warn=$LIM_WARN
+	acct_ahead "$ACCT_FALLBACK" "$2"
+	[[ -z $stop ]] && ((AHEAD < 0)) && [[ $3 != soft || -z $warn ]] && ACCT_TO=$ACCT_FALLBACK
+	acct_limits "$1" "$2"
 }
 
 # ACCT for a session started in $1: acct_for's, or its fallback when that account is at a
@@ -273,12 +312,13 @@ acct_fallback() {
 # lags a response, so at 99% of a 100% stop the first turn dies on the server's limit, and
 # a turn that dies fires no hook that could move it (cc-limits.sh failed is too late)
 acct_start() {
-	local stop
+	local stop how=resume
+	[[ ${2:-} != new ]] || how=""
 	acct_for "$1"
 	acct_limits "$ACCT" "$1"
 	[[ -n $LIM_STOP || ${2:-} == new && -n $LIM_WARN ]] || return 0
 	stop=$LIM_STOP
-	acct_fallback "$ACCT" "$1"
+	acct_fallback "$ACCT" "$1" $how
 	[[ -n $ACCT_FALLBACK ]] || return 0
 	acct_limits "$ACCT_FALLBACK" "$1"
 	[[ -z $LIM_STOP ]] && [[ -n $stop || -z $LIM_WARN ]] && ACCT=$ACCT_FALLBACK
@@ -501,6 +541,7 @@ cc-account - which claude.ai account a session runs on
                              sessions there start on it; running ones stay put (switch)
   cc-account use             the overrides still running
   cc-account use --end [dir] end the override covering dir now
+  cc-account moved           for a T3 agent that changed account: its own notes from before
   cc-account limits [dir]    every account's usage and the caps that apply in dir
   cc-account link            make or repair the account folders' links (setup.sh does)
   cc-account env [name] [--cwd dir] [--new]
@@ -522,11 +563,15 @@ Caps are ~/.claude/account-limits, one a line, every matching line applying:
   * ~/personal unlock Fri 17:00 [95]             no weekly cap there from then to the reset
                                                  (but 95% of the week, if given; 5h caps hold)
   work * fallback personal                       at a cap, move there rather than stop
+  work * fallback personal handover              the same, but only afresh from notes: T3
+                                                 agents and new sessions, no native resume
 At stop, hooks/cc-limits.sh refuses every prompt and tool call there and ends an override
 lending the folder to that account; at warn it toasts. Once a window, either way. With a
 fallback below its own caps, the session moves to it instead (cc-account switch, resumed
 in place) and carries on. A turn the server's usage limit kills moves the same way
-(StopFailure). A new session starts on the fallback already at warn, if that is below its.
+(StopFailure). A T3 agent goes on in its own thread, with a fresh context and its notes, if
+the fallback is also below its 5h target (cc-pace), and once in 5h; `off` in
+~/.config/wezterm/t3-move stops that. A new session starts on the fallback already at warn, if that is below its.
 USAGE
 }
 
@@ -839,6 +884,23 @@ for)
 	acct_start "${1:-$PWD}" new
 	echo "$ACCT"
 	;;
+# Internal, for fleet/t3_move.py: where a T3 agent of account $1 in $2 goes, `stay` once $1 has
+# room again, else nothing. $3 is hard or soft
+move-to)
+	[[ -n ${1:-} && -d ${2:-} ]] || die "need an account and a folder"
+	acct_load
+	acct_t3_limits
+	acct_move "$1" "$2" "${3:-hard}"
+	if [[ ${3:-hard} == hard && -z $LIM_STOP ]]; then
+		echo stay
+	else
+		echo "$ACCT_TO"
+	fi
+	;;
+moved)
+	src=$(readlink "${BASH_SOURCE[0]}" || echo "${BASH_SOURCE[0]}")
+	exec python3 -B "${src%/bin/*}/fleet/t3_move.py" note
+	;;
 # Internal preflight for a verified native Claude process. A prompt refused
 # by the cap hook stays in the editor and blocks subsequent reminders.
 receipt-stop)
@@ -848,7 +910,7 @@ receipt-stop)
 	acct_limits "$ACCT" "$2"
 	[[ -n $LIM_STOP ]] || exit 0
 	stop=$LIM_STOP
-	acct_fallback "$ACCT" "$2"
+	acct_fallback "$ACCT" "$2" resume
 	if [[ -n $ACCT_FALLBACK ]]; then
 		acct_limits "$ACCT_FALLBACK" "$2"
 		[[ -n $LIM_STOP ]] || exit 0

@@ -71,16 +71,17 @@ claude() {
 	fi
 	set -- "${original[@]}"
 	local -a args accts acct_env
-	local acct="" a
+	local acct="" a new=--new
 	accts=(${${(f)"$(<$HOME/.claude/accounts)"}%%[[:space:]]*}) 2>/dev/null
 	for a in "$@"; do
 		if [[ $a == --?* && ${accts[(Ie)${a#--}]} -gt 0 ]]; then
 			acct=${a#--}
 		else
 			args+=("$a")
+			[[ $a == --(resume|continue|from-pr)* || $a == -([a-z]|)[rc]* ]] && new=""
 		fi
 	done
-	acct_env=(${(f)"$("$HOME/.claude/bin/cc-account" env $acct --cwd "$PWD")"}) || return 1
+	acct_env=(${(f)"$("$HOME/.claude/bin/cc-account" env $acct $new --cwd "$PWD")"}) || return 1
 	env "${acct_env[@]}" TERM_PROGRAM=kitty FORCE_HYPERLINK=1 \
 		claude --dangerously-skip-permissions "${args[@]}"
 }

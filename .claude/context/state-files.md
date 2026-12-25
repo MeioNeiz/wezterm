@@ -15,7 +15,7 @@ another account, expired lines ignored and dropped on the next write. Shared by 
 machine, the repo's `account-limits` linked by setup.sh (a real file is moved aside):
 **`account-limits`** `<name|*> <folder|*> <5h|7d> <stop> [warn]`, stop a percentage or one
 a calendar day of the window (`11,23,47,65,90`); `<name|*> <folder|*> unlock <Mon..Sun>
-<HH:MM> [stop]` lifts the 7d ones there from then to the weekly reset, but for its own stop; 5h caps hold. `<name|*> <folder|*> fallback <account>` moves a session there
+<HH:MM> [stop]` lifts the 7d ones there from then to the weekly reset, but for its own stop; 5h caps hold. `<name|*> <folder|*> fallback <account> [handover]` moves a session there
 at a cap. `<account> <folder> no-spawn` blocks cc-spawn native Claude launches
 there, including resumes and replacements. Running sessions keep their caps.
 **`cache/limits/<acct>-<win>-<reset>-<level>`** marks a toast sent, once a
@@ -138,6 +138,13 @@ pruned after 8 days.
   <when>` once a window is 10 points ahead of an even burn (not in its first tenth) or,
   from 75%, on any burn that runs out before the reset; red when that is under a quarter
   of the window away; the 7d figure only then or past 75%
+- **`fleet/t3-move/<thread>/`** by `fleet/t3_move.py`: `asks` one JSON a line (at, kind, want,
+  here, to, sid, text) that cc-limits.sh blocked or cut; `sending.json` what T3 is being given,
+  resent as the same command if that was cut short; `state.json` the last move (from, to, sid,
+  used, until: no other move before it; stay: no soft one); `note.md` what `cc-account moved`
+  printed; `parked` waits for room
+  on any account (thread, here, cwd, since); `promise-*` notes of t3-finish meanwhile; `left-<epoch>` asks of a move that failed.
+  `cache/limits/compacted-<sid>` a T3 agent just compacted, taken by its next hook
 - **`cache/privacy-dots`** `time\tkind app, ...` by cc-privacy, one line per change in
   what holds the privacy dot or location, ignored apps left out; empty field is nothing on.
   Appended forever (a few lines a day). Reader: `cc-privacy`
