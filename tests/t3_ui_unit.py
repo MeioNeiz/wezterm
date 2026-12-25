@@ -3925,7 +3925,8 @@ class Recall(Busy):
         return [m['now'] for m in app.sending]
 
     def test_enter_is_for_this_turn_and_tab_for_the_next(self):
-        self.assertIn('enter sends · tab queues · ctrl-enter cuts in', self.running().footer(80))
+        self.assertIn('enter sends · tab queues · ctrl-enter cuts in', self.running().footer(120))
+        self.assertIn('enter sends · tab queues…', self.running().footer(80))
         for key, text, now in (('enter', 'turn left', True), ('tab', 'turn left', False),
                                ('enter', '/compact', False), ('enter', '/deploy it', False),
                                ('enter', '/home/x is it', True)):

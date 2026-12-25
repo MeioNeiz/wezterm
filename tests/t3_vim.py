@@ -15,7 +15,7 @@ import t3_ui  # noqa: E402
 import t3_vim  # noqa: E402
 from t3_demo import Demo, demo_id  # noqa: E402
 from t3_input import Editor  # noqa: E402
-from t3_view import ANSI  # noqa: E402
+from t3_view import ANSI, opening, width  # noqa: E402
 from t3_vim import Vim  # noqa: E402
 
 # Never the clipboard of whoever runs this
@@ -391,6 +391,42 @@ class InTheUi(unittest.TestCase):
         self.assertEqual(app.editor.text, text)
         press(app.key, 'kkk')
         self.assertEqual(app.editor.text, 'first')
+
+    def test_the_title_stands_beside_the_mode(self):
+        app = self.app()
+        title = app.thread.thread['title']
+        self.assertTrue(self.rows(app)[-1].startswith(f' -- INSERT -- {title} '), self.rows(app)[-1])
+        for w in range(20, 160, 7):
+            self.assertLessEqual(width(ANSI.sub('', app.footer(w))), w)
+        app.say('a warning ' * 10)
+        shown = ANSI.sub('', app.footer(120))
+        self.assertIn('a warning a warning', shown)
+        self.assertNotIn(title, shown)
+
+    def test_what_the_agent_said_last_follows_the_title(self):
+        app = self.app()
+        for w in range(20, 260, 7):
+            self.assertLessEqual(width(ANSI.sub('', app.footer(w))), w)
+        self.assertIn(' · Fixed both hands. The search keeps the better roll',
+                      ANSI.sub('', app.footer(200)))
+        self.assertIn('enter sends', ANSI.sub('', app.footer(110)))
+        self.assertNotIn('Fixed both', ANSI.sub('', app.footer(60)))
+        app.stash = 'kept'
+        self.assertTrue(ANSI.sub('', app.footer(110)).endswith(
+            '…  text put aside · ctrl-s brings it back'))
+
+    def test_the_start_of_a_message_as_plain_words(self):
+        for text, said in (
+                ('', ''), ('Done.', 'Done.'),
+                ('**It works.** See [the note](/a/b.md) and `x.py` for more. Then this.',
+                 'It works. See the note and x.py for more.'),
+                ('```sh\nrm x\n```\nThe first three checks passed: all of them.\n\n- one',
+                 'The first three checks passed'),
+                ('## What changed\n\n- the snake_case name is kept as it was',
+                 'What changed the snake_case name is kept as it was'),
+                ('```\nnever ended', '')):
+            with self.subTest(text=text):
+                self.assertEqual(opening(text), said)
 
     def test_the_mode_and_the_selection_show(self):
         app = self.app()

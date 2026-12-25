@@ -1224,6 +1224,19 @@ def subagent_block(item, limit, expanded):
 PADDED = re.compile(r'(?:\x1b\[9003m)?( *)(?:\x1b\[9004m)?\x1b\[0m\Z')
 
 
+def opening(text):
+    """How a message starts, as plain words: one sentence, or two when the first says little"""
+    text = re.sub(r'^\s*(```|~~~).*?(^\s*\1|\Z)', '', clean(text)[:2000], flags=re.M | re.S)
+    text = re.sub(r'!?\[([^\]\n]*)\]\([^)\n]*\)', r'\1', text)
+    text = re.sub(r'\*\*|__|`|^\s*(#+|>|[-*+]|\d+\.)\s+', '', text, flags=re.M)
+    said = ''
+    for part in re.split(r'(?<=[.!?:])\s+|\n+', text.strip()):
+        said = f'{said} {part}'.strip()
+        if len(said) >= 25:
+            break
+    return ' '.join(said.split()).rstrip(':')
+
+
 def timed(item, rows, limit, sent=None):
     """A message with when it was said at the right end of its last row, or below that. Not
     copied. A narrow pane has it only where there is room. sent: T3's item says when it was read"""

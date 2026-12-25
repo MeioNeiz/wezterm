@@ -50,7 +50,7 @@ from t3_vim import editor  # noqa: E402
 from t3_view import (  # noqa: E402
     ANSI, BLUE, BOLD, DIM, DONE, FAINT, GREEN, JOIN, SKIP, MAUVE, PEACH, RED, RESET, RULE,
     Shell, TEAL, TEXT, Thread, USER_BG, YELLOW, age, aside, clean, clip, cut, draw, epoch, fit, flow,
-    fold, from_agent, heard_lines, is_subagent, message_out, notice, result_tells,
+    fold, from_agent, heard_lines, is_subagent, message_out, notice, opening, result_tells,
     shell_state, spell, tabs, timed, trim, user_block, when, width, wrap)
 
 SPIN = '◐◓◑◒'
@@ -341,6 +341,7 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
         self.costs = self.back = False  # what the question about `cold` says it does
         self.wake = None, 0  # the cold thread alt-q was refused for, and till when it may ask again
         self.given, self.stop_next = set(), set()  # message ids
+        self.last_words = '', ''  # the agent's last message, and its start
         self.seeded = {}  # threads T3 is writing a title for: the one they have till then
         self.crossed = 0  # when ctrl-x was pressed: ctrl-s after it is send now
         self.last_key, self.asked_at, self.waved = 0, (None, 0), None  # see attend()
@@ -3259,9 +3260,46 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
             e = p['text'] if p['kind'] == 'new' and not p['field'] else None
         if e and e.status and not self.focus:
             # Always, whatever else it says: the same letter types or deletes
-            said = self.footnote(max(w - width(e.status) - 1, 4))
-            return f' {BOLD}{e.status}{RESET}{said}'
-        return self.footnote(w)
+            return f' {BOLD}{e.status}{RESET}{self.named_note(max(w - width(e.status) - 1, 4))}'
+        return self.named_note(w)
+
+    def named_note(self, w):
+        """The title as it is written, what the agent said last, then the note. Only the key hints
+        are cut for them, any other note is whole"""
+        said, t = self.footnote(w), self.thread
+        if not t or w < 40 or self.panel or self.seek or self.search or \
+                self.addressing is not None:
+            return said
+        meta = t.thread if t.loaded else self.shell.threads.get(t.id) or t.thread
+        title = fit(' '.join(clean(meta.get('title')).split()), min(w // 2, 48))
+        note = ANSI.sub('', self.footnote(999)).strip()
+        hints = self.key_hints()
+        room, few = w - width(title) - 2, 24
+        need = width(note) + 2
+        if note == ' · '.join(hints):
+            # As many of them as leave it a few words
+            sizes = [width(' · '.join(hints[:n])) + 3 for n in (2, 1)] + [few + 3]
+            need = next((n for n in sizes if room - n >= few + 3), min(sizes))
+        if not title or need > room:
+            return said
+        latest = fit(self.latest(), room - need - 3) if room - need >= few + 3 else ''
+        room -= width(latest) + 3 if latest else 0
+        latest = f'{FAINT} · {RESET}{DIM}{latest}{RESET}' if latest else ''
+        return f' {TEXT}{title}{RESET}{latest} {self.footnote(room)}'
+
+    def latest(self):
+        """No model is asked: the agent's own last words are the summary"""
+        text = next((i['text'] for i in reversed(self.thread.items())
+                     if i['type'] == 'assistant_message' and (i.get('text') or '').strip()), '')
+        if text != self.last_words[0]:
+            self.last_words = text, opening(text)
+        return self.last_words[1]
+
+    def key_hints(self):
+        return ['enter sends · tab queues · ctrl-enter cuts in' if self.reads_now() else
+                'enter queues' if self.thread.active() else
+                'tab takes the suggestion' if self.suggested() else 'enter sends',
+                'ctrl-p threads', '@ message · /id · ? shortcuts']
 
     def footnote(self, w):
         if self.copied_note():
@@ -3337,11 +3375,7 @@ class App(Setup, Select, Seek, Lists, Find, Far, Rewind, Reading, Update, Bang, 
         if self.editor.after_paste():
             text = 'paste again or click it to open it · enter sends all of it'
             return f' {DIM}{fit(text, w - 2)}{RESET}'
-        hints = ['enter sends · tab queues · ctrl-enter cuts in' if self.reads_now() else
-                 'enter queues' if t.active() else 'tab takes the suggestion' if self.suggested()
-                 else 'enter sends',
-                 'ctrl-p threads', '@ message · /id · ? shortcuts']
-        return f' {DIM}{fit(" · ".join(hints), w - 2)}{RESET}'
+        return f' {DIM}{fit(" · ".join(self.key_hints()), w - 2)}{RESET}'
 
     def thread_row(self, t, size, selected, detailed=False):
         here = self.thread and self.thread.id == t['id']

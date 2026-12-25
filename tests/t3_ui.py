@@ -47,7 +47,7 @@ class Reading(Case):
         u.send('\x10')
         u.until('type to filter')
         u.send('\x1b')
-        u.until('Listed the files.')
+        u.until(lambda s: 'type to filter' not in s and 'Listed the files.' in s)
         u.send('\x04')
         self.assertEqual(u.screen.unknown, [])
         self.assertEqual(u.close(), 0)
@@ -853,6 +853,7 @@ class Bang(Case):
             'what is that?'))
         # The fake says the tags again, the message itself has none
         shown = u.until('! ls; pwd; exit 3\n  ⎿  some file')
+        shown = shown.rstrip().rsplit('\n', 1)[0]  # but the line below the box, which has how it starts
         self.assertEqual(shown.count('<bash-input>'), shown.count('● Echo: <bash-input>'))
         u.send('\x1b[A')
         u.until('❯ what is that?')
